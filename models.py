@@ -1,0 +1,69 @@
+"""Perfiles estimados. Tamaños en GiB, coste de caché en KiB por token."""
+import json
+import re
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote
+from urllib.request import urlopen
+
+
+@dataclass(frozen=True)
+class Model:
+    name: str
+    repo: str
+    file: str
+    category: str
+    size: float
+    kv: int
+    limit: int
+    projection: str = ""
+
+    def memory(self, context, vision=False):
+        return self.size + max(2.4, self.size * .12) + context * self.kv / 1048576 + (1.2 if vision and self.projection else 0)
+
+    def context(self, available, vision=False, requested=0):
+        if self.projection and available < 48 and not requested:
+            requested = 32768 if self.memory(32768, vision) <= available else 0
+        options = [requested] if requested else [131072, 65536, 32768, 16384, 8192, 4096]
+        return next((n for n in options if n <= self.limit and self.memory(n, vision) <= available), 0)
+
+    def args(self, context, vision):
+        alias = re.sub("[^a-z0-9]+", "-", self.name.lower()).strip("-")[:44]
+        alias += "-" + hashlib.sha256((self.repo + "/" + self.file).encode()).hexdigest()[:7]
+        return ["up", "--existing", "--test-tools", "--tunnel", "ssh", "--provider", "colab",
+                "--repo", self.repo, "--model-file", self.file, "--alias", alias,
+                "--display-name", self.name + " · Colab", "--context", str(context),
+                "--output", str(min(16384, context // 2)), "--size-gib", str(self.size),
+                *(["--mmproj-file", self.projection] if vision and self.projection else ["--no-mmproj"])]
+
+
+def catalog(quant):
+    rows = json.loads(Path(__file__).with_name("catalog.json").read_text("utf-8-sig"))
+    for name, repo, category, q4, q6, kv, limit, *proj in rows:
+        size = q4 if quant == "Q4_K_M" else q6
+        if size:
+            file = repo.split("/")[1].removesuffix("-GGUF") + "-" + quant + ".gguf"
+            yield Model(name + " · " + quant, repo, file, category, size, kv, limit, *proj)
+
+
+def hf_json(path):
+    with urlopen("https://huggingface.co/api/models" + path, timeout=18) as response:
+        return json.loads(response.read(12000000))
+
+
+def search(query):
+    repo = query.removeprefix("https://huggingface.co/").strip("/")
+    if "/" not in repo:
+        return [r["id"] for r in hf_json("?filter=gguf&limit=18&search=" + quote(repo))]
+    repo = "/".join(repo.split("/")[:2])
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or ".." in repo:
+        raise ValueError("Repositorio no válido")
+    data = hf_json("/" + repo + "?blobs=true")
+    results = []
+    for item in data["siblings"]:
+        f = item["rfilename"]
+        if (re.fullmatch(r"[\w.+/-]+\.gguf", f, re.I) and not f.startswith(("/", "-"))
+                and ".." not in f and not re.search("mmproj|[0-9]-of-[0-9]", f, re.I) and item.get("size")):
+            results.append(Model(f[:-5], repo, f, "Externo", item["size"] / 2**30, 256, 8192))
+    return results

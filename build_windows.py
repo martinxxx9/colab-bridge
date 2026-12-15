@@ -1,0 +1,52 @@
+"""Build on Windows x64 with Python 3.12. Only explicit application files enter the ZIP."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import urllib.request
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+os.chdir(ROOT)
+OUT = ROOT / "dist" / "Colab-Bridge"
+RUN = OUT / "runtime"
+files = ["studio.py","models.py","catalog.json","colab_t3.py","colab.ico","remote/agent.py",
+         "LICENSE","THIRD_PARTY.md","README.md","Launcher.cs","requirements-win.txt","build_windows.py"]
+files.extend(["licenses/GPL-3.0.txt","licenses/LGPL-3.0.txt","licenses/colab-grab.txt",
+              "examples/chat.py","examples/chat.sh","docs/bridge.png"])
+
+if not RUN.exists():
+    if sys.version_info[:2] != (3,12):
+        raise SystemExit("Use Python 3.12 x64")
+    OUT.mkdir(parents=True,exist_ok=True)
+    data = urllib.request.urlopen("https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",timeout=120).read()
+    if hashlib.sha256(data).hexdigest() != "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3":
+        raise SystemExit("SHA256 del runtime incorrecto")
+    import io
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        archive.extractall(RUN)
+if not (RUN/"packages"/"colab_cli").exists():
+    subprocess.run([sys.executable,"-m","pip","install","--no-compile","--target",str(RUN/"packages"),"-r","requirements-win.txt"],check=True)
+(RUN/"python312._pth").write_text("python312.zip\n.\npackages\n..\nimport site\n",encoding="ascii")
+for name in files:
+    (OUT/name).parent.mkdir(parents=True,exist_ok=True)
+    shutil.copyfile(name,OUT/name)
+compiler=Path(os.environ["SystemRoot"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+subprocess.run([compiler,"/nologo","/target:winexe","/win32icon:colab.ico","/out:"+str(OUT/"Colab-Bridge.exe"),"Launcher.cs"],check=True)
+subprocess.run([RUN/"python.exe","-B","-c","import studio, colab_t3; assert colab_t3.PORTABLE"],cwd=OUT,check=True)
+subprocess.run([RUN/"python.exe","-B","-m","colab_cli.cli","version"],cwd=OUT,check=True)
+if "--prepare" not in sys.argv:
+    archive=OUT.parent/"Colab-Bridge-Windows-x64.zip"
+    with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED,compresslevel=4) as z:
+        def add(f):
+            z.write(f,f.relative_to(OUT.parent))
+        for name in [*files,"Colab-Bridge.exe"]:
+            add(OUT/name)
+        for f in RUN.rglob("*"):
+            if f.is_relative_to(RUN/"packages/tornado/test"):
+                continue
+            if f.is_file() and "__pycache__" not in f.parts and f.parent!=RUN/"packages/bin" and f.suffix!=".pyc":
+                add(f)
+    print(archive,hashlib.sha256(archive.read_bytes()).hexdigest())

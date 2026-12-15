@@ -1,0 +1,402 @@
+"""Pruebas unitarias de colab-t3 (sin red, sin GPU, sin tocar ~/.config)."""
+
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path, PurePosixPath
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import colab_t3 as ct  # noqa: E402
+
+
+def load_agent_module():
+    spec = importlib.util.spec_from_file_location("colab_t3_agent", ROOT / "remote" / "agent.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestJsonc(unittest.TestCase):
+    def test_comments_and_trailing_commas(self):
+        raw = """
+        {
+          // comentario de linea con "comillas"
+          "$schema": "https://opencode.ai/config.json", /* bloque */
+          "url": "https://ejemplo.test/a//b",
+          "lista": [1, 2, ],
+        }
+        """
+        data = json.loads(ct.strip_jsonc(raw))
+        self.assertEqual(data["url"], "https://ejemplo.test/a//b")
+        self.assertEqual(data["lista"], [1, 2])
+
+    def test_plain_json_with_urls_is_untouched(self):
+        raw = '{"a": "https://x.test/v1", "b": "no // es comentario"}'
+        self.assertEqual(json.loads(ct.strip_jsonc(raw)), json.loads(raw))
+
+
+class TestOpenCodeConfig(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="colab-t3-test-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.cfg = self.tmp / "opencode.jsonc"
+
+    def test_add_preserves_other_providers_and_creates_backup(self):
+        self.cfg.write_text(json.dumps({
+            "$schema": "https://opencode.ai/config.json",
+            "model": "deepseek/deepseek-flash",
+            "providers": {"colab-l4": {"name": "otro", "models": {"x": {}}}},
+        }, indent=2), encoding="utf-8")
+        entry = ct.build_provider_entry(
+            base_url="http://127.0.0.1:18080/v1", api_key="k",
+            model_key="qwen4-35b-a3b-cyber", served_model_id="qwen4-35b-a3b-cyber",
+            display_name="Qwen (Colab A100)", context=32768, output=16384, has_vision=True,
+        )
+        changed, backup = ct.update_opencode_provider(self.cfg, "colab-a100", entry)
+        self.assertTrue(changed)
+        self.assertTrue(backup and backup.exists())
+        doc = json.loads(self.cfg.read_text(encoding="utf-8"))
+        self.assertIn("colab-l4", doc["providers"])
+        self.assertEqual(doc["model"], "deepseek/deepseek-flash")
+        p = doc["providers"]["colab-a100"]
+        self.assertEqual(p["package"], "@opencode/ai/providers/openai-compatible")
+        self.assertEqual(p["settings"]["baseURL"], "http://127.0.0.1:18080/v1")
+        m = p["models"]["qwen4-35b-a3b-cyber"]
+        self.assertEqual(m["capabilities"]["input"], ["text", "image"])
+        self.assertTrue(m["capabilities"]["tools"])
+        self.assertEqual(m["limit"], {"context": 32768, "output": 16384})
+        self.assertEqual(m["modelID"], "qwen4-35b-a3b-cyber")
+        # El backup conserva la configuracion anterior.
+        self.assertNotIn("colab-a100", json.loads(backup.read_text(encoding="utf-8"))["providers"])
+
+        # Idempotente: misma entrada no reescribe.
+        changed2, backup2 = ct.update_opencode_provider(self.cfg, "colab-a100", entry)
+        self.assertFalse(changed2)
+        self.assertIsNone(backup2)
+
+    def test_update_and_remove(self):
+        entry1 = ct.build_provider_entry(
+            base_url="http://127.0.0.1:18080/v1", api_key="k",
+            model_key="m", served_model_id="m", display_name="M",
+            context=32768, output=8192, has_vision=False,
+        )
+        ct.update_opencode_provider(self.cfg, "colab-a100", entry1)
+        entry2 = dict(entry1, settings={"baseURL": "https://x.test/v1", "apiKey": "k"})
+        changed, _ = ct.update_opencode_provider(self.cfg, "colab-a100", entry2)
+        self.assertTrue(changed)
+        doc = json.loads(self.cfg.read_text(encoding="utf-8"))
+        self.assertEqual(doc["providers"]["colab-a100"]["settings"]["baseURL"], "https://x.test/v1")
+        self.assertEqual(doc["providers"]["colab-a100"]["models"]["m"]["capabilities"]["input"], ["text"])
+        changed, _ = ct.update_opencode_provider(self.cfg, "colab-a100", None)
+        self.assertTrue(changed)
+        doc = json.loads(self.cfg.read_text(encoding="utf-8"))
+        self.assertNotIn("colab-a100", doc["providers"])
+
+    def test_load_jsonc(self):
+        self.cfg.write_text('{\n // c\n "providers": {"a": {}},\n}\n', encoding="utf-8")
+        self.assertEqual(ct.load_opencode_doc(self.cfg)["providers"], {"a": {}})
+
+
+class TestOptions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="colab-t3-test-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.cfg = str(self.tmp / "opencode.jsonc")
+
+    def parse(self, argv):
+        parser = ct.build_parser()
+        return parser.parse_args(["up", "--opencode-config", self.cfg] + argv)
+
+    def test_defaults_for_qwen4(self):
+        o = ct.resolve_up_options(self.parse([]), {})
+        self.assertEqual(o["session"], "t3-a100")
+        # Preset por defecto: pide A100, H100 y G4 (Colab puede sustituir G4 por A100/H100).
+        self.assertEqual(o["gpu"], "A100,H100,G4")
+        self.assertEqual(o["repo"], "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF")
+        self.assertEqual(o["model_file"], "Qwen4-35B-A3B-Cyber-Q4_K_M.gguf")
+        self.assertEqual(o["mmproj_file"], "mmproj-Qwen4-35B-A3B-BF16.gguf")
+        self.assertEqual(o["alias"], "qwen4-35b-a3b-cyber")
+        self.assertEqual(o["provider"], "colab-a100")
+        self.assertEqual(o["context_requested"], 0)
+        self.assertEqual(o["output"], 16384)
+        self.assertEqual(o["local_port"], 18080)
+        self.assertEqual(o["remote_port"], 8090)
+        self.assertEqual(o["tunnel"], "auto")
+        self.assertEqual(o["every"], 90)
+        self.assertTrue(o["configure"] and o["smoke"] and not o["restart"])
+        self.assertTrue(o["api_key"])
+
+    def test_quant_derives_file_name(self):
+        o = ct.resolve_up_options(self.parse(["--quant", "Q5_K_M"]), {})
+        self.assertEqual(o["model_file"], "Qwen4-35B-A3B-Cyber-Q5_K_M.gguf")
+
+    def test_custom_repo_requires_model_file(self):
+        with self.assertRaises(ct.ToolError):
+            ct.resolve_up_options(self.parse(["--repo", "org/otro-GGUF"]), {})
+        o = ct.resolve_up_options(self.parse([
+            "--repo", "org/otro-GGUF", "--model-file", "model.gguf", "--no-mmproj",
+        ]), {})
+        self.assertEqual(o["model_file"], "model.gguf")
+        self.assertEqual(o["mmproj_file"], "")
+
+    def test_state_is_reused_for_same_session(self):
+        prev = {"session": "t3-a100", "api_key": "clave-vieja", "context_requested": 32768,
+                "output": 8192, "local_port": 18081, "alias": "qwen4-35b-a3b-cyber",
+                "provider": "colab-a100", "tunnel_mode": "cloudflared", "tunnel_pref": "ssh",
+                "mmproj_file": "", "repo": ct.DEFAULT_REPO, "quant": ct.DEFAULT_QUANT, "gpu": "A100"}
+        o = ct.resolve_up_options(self.parse([]), prev)
+        self.assertEqual(o["api_key"], "clave-vieja")
+        self.assertEqual(o["context_requested"], 32768)
+        self.assertEqual(o["output"], 8192)
+        self.assertEqual(o["local_port"], 18081)
+        self.assertEqual(o["mmproj_file"], "")
+        self.assertEqual(o["tunnel"], "ssh")
+        # Otra sesion no hereda la configuracion de la anterior.
+        o2 = ct.resolve_up_options(self.parse(["--session", "otra"]), prev)
+        self.assertNotEqual(o2["api_key"], "clave-vieja")
+        self.assertEqual(o2["context_requested"], 0)
+
+    def test_output_clamped_to_context(self):
+        o = ct.resolve_up_options(self.parse(["--context", "8192"]), {})
+        self.assertEqual(o["output"], 4096)
+
+    def test_gpu_validation(self):
+        self.assertEqual(ct.parse_gpus("a100, l4,a100"), "A100,L4")
+        # Preset de las tres GPU grandes y sus alias.
+        self.assertEqual(ct.parse_gpus("A100,H100,G4"), "A100,H100,G4")
+        self.assertEqual(ct.parse_gpus("premium"), "A100,H100,G4")
+        self.assertEqual(ct.parse_gpus("PREMIUM"), "A100,H100,G4")
+        self.assertEqual(ct.parse_gpus("a100-h100-g4"), "A100,H100,G4")
+        o = ct.resolve_up_options(self.parse(["--gpu", "premium"]), {})
+        self.assertEqual(o["gpu"], "A100,H100,G4")
+        # Pedir solo A100 sigue siendo posible.
+        o = ct.resolve_up_options(self.parse(["--gpu", "A100"]), {})
+        self.assertEqual(o["gpu"], "A100")
+        with self.assertRaises(ct.ToolError):
+            ct.parse_gpus("A100,V100")
+        with self.assertRaises(ct.ToolError):
+            ct.resolve_up_options(self.parse(["--every", "10"]), {})
+
+    def test_every_below_sixty_is_rejected(self):
+        with self.assertRaises(ct.ToolError):
+            ct.resolve_up_options(self.parse(["--every", "59"]), {})
+
+
+class TestColabParsing(unittest.TestCase):
+    def test_parse_sessions(self):
+        out = (
+            "[t3-a100] https://example.test | Hardware: A100 | Shape: Standard | Variant: GPU\n"
+            "[?] https://otra.test | Hardware: L4 | Shape: Standard | Variant: GPU\n"
+        )
+        sessions = ct.parse_sessions(out)
+        self.assertIn("t3-a100", sessions)
+        self.assertEqual(sessions["t3-a100"]["hardware"], "A100")
+        self.assertIn("?", sessions)
+
+
+class TestTunnelCommand(unittest.TestCase):
+    def test_proxy_command_windows_and_posix(self):
+        win = ct.make_proxy_command(Path(r"C:\Users\A B\.colab-t3\venv\Scripts\python.exe"),
+                                    "t3-a100", Path(r"C:\Users\A B\.ssh\id_ed25519"), win=True)
+        self.assertIn("C:/Users/A B/.colab-t3/venv/Scripts/python.exe", win)
+        self.assertIn("ssh --proxy-mode -s t3-a100 --identity", win)
+        posix = ct.make_proxy_command(PurePosixPath("/home/u/.colab-t3/venv/bin/python"),
+                                     "t3-a100", PurePosixPath("/home/u/.ssh/id_ed25519"), win=False)
+        self.assertTrue(posix.startswith("/home/u/.colab-t3/venv/bin/python -m colab_cli.cli ssh --proxy-mode"))
+        self.assertIn("--identity /home/u/.ssh/id_ed25519", posix)
+        self.assertNotIn("--force", posix)
+        forced = ct.make_proxy_command("/home/u/python", "t3-a100", "/home/u/key", win=False, force=True)
+        self.assertTrue(forced.endswith("--force"))
+
+    def test_ssh_args(self):
+        args = ct.build_ssh_tunnel_args("ssh", "PROXY CMD", Path("/k"), 18080, 8080)
+        self.assertIn("-N", args)
+        self.assertIn("ProxyCommand=PROXY CMD", args)
+        self.assertIn("-o", args)
+        self.assertTrue(any(a.startswith("ExitOnForwardFailure=") or "ExitOnForwardFailure" in a for a in args))
+        self.assertEqual(args[args.index("-L") + 1], "127.0.0.1:18080:127.0.0.1:8080")
+        self.assertEqual(args[-1], "root@colab-runtime")
+        self.assertIn("-i", args)
+
+
+class _FakeLlama(BaseHTTPRequestHandler):
+    api_key = "secret"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path in ("/health", "/v1/health"):
+            self._send(200, {"status": "ok"})
+        elif self.path == "/v1/models":
+            if self.headers.get("Authorization") != "Bearer " + self.api_key:
+                self._send(401, {"error": "unauthorized"})
+            else:
+                self._send(200, {"object": "list", "data": [{"id": "qwen4-35b-a3b-cyber"}]})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        payload = json.loads(self.rfile.read(length) or b"{}")
+        if self.path != "/v1/chat/completions":
+            self._send(404, {"error": "not found"})
+            return
+        if self.headers.get("Authorization") != "Bearer " + self.api_key:
+            self._send(401, {"error": "unauthorized"})
+            return
+        self._send(200, {
+            "id": "chatcmpl-test",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"},
+                         "finish_reason": "stop"}],
+            "model": payload.get("model"),
+        })
+
+
+class TestHttpChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeLlama)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.port}/v1"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_check_endpoint_ok(self):
+        chk = ct.check_endpoint(self.base, "secret", "qwen4-35b-a3b-cyber")
+        self.assertTrue(chk["ok"])
+        self.assertEqual(chk["models"], ["qwen4-35b-a3b-cyber"])
+
+    def test_check_endpoint_wrong_key_or_model(self):
+        self.assertFalse(ct.check_endpoint(self.base, "mala", "qwen4-35b-a3b-cyber")["ok"])
+        self.assertFalse(ct.check_endpoint(self.base, "secret", "otro-modelo")["ok"])
+
+    def test_smoke_chat(self):
+        good, detail = ct.smoke_chat(self.base, "secret", "qwen4-35b-a3b-cyber")
+        self.assertTrue(good, detail)
+        self.assertIn("OK", detail)
+        good2, _ = ct.smoke_chat(self.base, "mala", "qwen4-35b-a3b-cyber")
+        self.assertFalse(good2)
+
+
+class TestRemoteAgent(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent = load_agent_module()
+
+    def test_auto_context_by_vram(self):
+        f = "Qwen4-35B-A3B-Cyber-Q4_K_M.gguf"
+        rc = self.agent.resolve_context
+        self.assertEqual(rc({"model_file": f, "context": 0}, {"vram_mib": 81920}), 131072)  # A100 80 GB
+        self.assertEqual(rc({"model_file": f, "context": 0}, {"vram_mib": 40960}), 32768)   # A100 40 GB
+        self.assertEqual(rc({"model_file": f, "context": 65536}, {"vram_mib": 81920}), 65536)
+        with self.assertRaises(RuntimeError):
+            rc({"model_file": f, "context": 0}, {"vram_mib": 23028})  # L4 24 GB: no cabe
+
+    def test_expected_config(self):
+        params = {"repo": "org/model", "alias": "m", "model_file": "f.gguf", "mmproj_file": "mm.gguf",
+                  "port": 8080, "api_key": "k", "llama_tag": "b13335"}
+        cfg = self.agent.expected_config(params, 32768)
+        self.assertEqual(cfg, {"repo": "org/model", "alias": "m", "model_file": "f.gguf", "mmproj_file": "mm.gguf",
+                               "context": 32768, "port": 8080, "api_key": "k", "llama_tag": "b13335"})
+        params2 = dict(params, mmproj_file="")
+        self.assertEqual(self.agent.expected_config(params2, 1)["mmproj_file"], "")
+
+    def test_agent_source_with_injected_params_compiles(self):
+        params = {"action": "status", "port": 8080, "api_key": "k"}
+        source = "import json as _colat3_json\nPARAMS = _colat3_json.loads(" + repr(json.dumps(params)) + ")\n"
+        source += (ROOT / "remote" / "agent.py").read_text(encoding="utf-8")
+        compile(source, "remote_with_params.py", "exec")
+        ns = {}
+        exec("import json\nPARAMS = json.loads(" + repr(json.dumps(params)) + ")", ns)
+        self.assertEqual(ns["PARAMS"]["action"], "status")
+
+
+class TestCmdUpFlow(unittest.TestCase):
+    """Flujo completo de `up` con las partes externas simuladas."""
+
+    def test_up_end_to_end_offline(self):
+        with tempfile.TemporaryDirectory(prefix="colab-t3-flow-") as td:
+            home = Path(td)
+            cfg = home / "opencode.jsonc"
+            cfg.write_text(json.dumps({
+                "$schema": "https://opencode.ai/config.json",
+                "providers": {"colab-l4": {"name": "otro", "models": {"my-ai": {}}}},
+                "model": "deepseek/deepseek-flash",
+            }, indent=2), encoding="utf-8")
+            args = ct.build_parser().parse_args([
+                "up", "--session", "t3-a100", "--opencode-config", str(cfg),
+            ])
+            fake_bootstrap = {
+                "ok": True, "reused": False,
+                "gpu_name": "NVIDIA A100-SXM4-40GB", "vram_gib": 40.0, "driver": "580.1",
+                "context": 32768, "output": 16384, "alias": "qwen4-35b-a3b-cyber",
+                "served_model_id": "qwen4-35b-a3b-cyber", "port": 8090,
+            }
+            env_patch = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(home / "state")})
+            env_patch.start()
+            self.addCleanup(env_patch.stop)
+            with mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                 mock.patch.object(ct, "grab_gpu", return_value="A100") as grabbed, \
+                 mock.patch.object(ct, "get_sessions", side_effect=[{}, {"t3-a100": {"hardware": "A100", "shape": "Standard", "variant": "GPU"}}]), \
+                 mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
+                 mock.patch.object(ct, "run_remote", return_value=(0, "", fake_bootstrap)) as remote, \
+                 mock.patch.object(ct, "open_ssh_tunnel", return_value=("http://127.0.0.1:18080/v1", 4321)) as tunnel, \
+                 mock.patch.object(ct, "check_endpoint", return_value={"ok": True, "health_status": 200, "models_status": 200, "models": ["qwen4-35b-a3b-cyber"], "detail": ""}), \
+                 mock.patch.object(ct, "smoke_chat", return_value=(True, "0.4s; 'OK'")) as smoke, \
+                 mock.patch.object(ct, "reload_opencode_service") as reloaded, \
+                 mock.patch.object(ct, "verify_opencode_model", return_value=True):
+                rc = ct.cmd_up(args)
+            self.assertEqual(rc, 0)
+            grabbed.assert_called_once()
+            self.assertEqual(remote.call_args.args[2]["action"], "bootstrap")
+            self.assertEqual(remote.call_args.args[2]["model_file"], "Qwen4-35B-A3B-Cyber-Q4_K_M.gguf")
+            self.assertEqual(remote.call_args.args[2]["mmproj_file"], "mmproj-Qwen4-35B-A3B-BF16.gguf")
+            tunnel.assert_called_once()
+            smoke.assert_called_once()
+
+            state = json.loads((home / "state" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["tunnel_url"], "http://127.0.0.1:18080/v1")
+            self.assertEqual(state["tunnel_mode"], "ssh")
+            self.assertEqual(state["tunnel_pid"], 4321)
+            self.assertEqual(state["context"], 32768)
+            self.assertEqual(state["output"], 16384)
+            self.assertEqual(state["gpu_name"], "NVIDIA A100-SXM4-40GB")
+            self.assertTrue(state["active"])
+
+            doc = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertIn("colab-l4", doc["providers"])
+            self.assertEqual(doc["model"], "deepseek/deepseek-flash")
+            entry = doc["providers"]["colab-a100"]
+            self.assertEqual(entry["settings"]["baseURL"], "http://127.0.0.1:18080/v1")
+            self.assertEqual(entry["settings"]["apiKey"], state["api_key"])
+            model = entry["models"]["qwen4-35b-a3b-cyber"]
+            self.assertEqual(model["limit"], {"context": 32768, "output": 16384})
+            self.assertEqual(model["modelID"], "qwen4-35b-a3b-cyber")
+            self.assertTrue((home / "opencode.jsonc.colab-t3.bak").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,9 @@
+﻿[
+ ["Qwen4 35B A3B Cyber","sergiogmn/Qwen4-35B-A3B-Cyber-GGUF","Programación",30.63,40.75,48,131072,"mmproj-Qwen4-35B-A3B-BF16.gguf"],
+ ["Qwen3 Coder 30B A3B","unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF","Programación",17.28,23.37,48,131072],
+ ["Qwen2.5 Coder 32B","bartowski/Qwen2.5-Coder-32B-Instruct-GGUF","Programación",18.49,25.04,256,32768],
+ ["Qwen2.5 Coder 14B","bartowski/Qwen2.5-Coder-14B-Instruct-GGUF","Programación",8.37,11.29,192,32768],
+ ["Qwen2.5 Coder 7B","bartowski/Qwen2.5-Coder-7B-Instruct-GGUF","Programación",4.36,5.82,56,32768],
+ ["Qwen3 8B","unsloth/Qwen3-8B-GGUF","Razonamiento",4.68,6.26,144,32768],
+ ["Llama 3.3 70B","bartowski/Llama-3.3-70B-Instruct-GGUF","General",39.60,null,320,131072]
+]
