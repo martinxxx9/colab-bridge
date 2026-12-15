@@ -38,8 +38,9 @@ class Model:
                 *(["--mmproj-file", self.projection] if vision and self.projection else ["--no-mmproj"])]
 
 
-def catalog(quant):
-    rows = json.loads(Path(__file__).with_name("catalog.json").read_text("utf-8-sig"))
+def catalog(quant, path=None):
+    source = path if path and path.is_file() else Path(__file__).with_name("catalog.json")
+    rows = json.loads(source.read_text("utf-8-sig"))
     for name, repo, category, q4, q6, kv, limit, *proj in rows:
         size = q4 if quant == "Q4_K_M" else q6
         if size:

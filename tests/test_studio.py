@@ -83,7 +83,7 @@ class Desktop(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = patch.dict(os.environ,COLAB_T3_HOME=tmp.name)
+        env = patch.dict(os.environ,COLAB_T3_HOME=tmp.name,BRIDGE_OFFLINE="1")
         env.start()
         self.addCleanup(env.stop)
         self.w = studio.Studio()
@@ -114,11 +114,47 @@ class Desktop(unittest.TestCase):
             w.show_page(1)
             w.action.click()
             self.assertIn("--no-configure",run.call_args.args[0])
-            self.assertFalse(w.aux[2].isEnabled())
+            self.assertFalse(w.config_action.isEnabled())
             with patch.object(cli,"load_state",return_value={"tunnel_url":"http://127.0.0.1:18080/v1","resolved_model_id":"demo"}):
                 w.show_page(2)
             self.assertIn("Copiar",w.action.text())
             self.assertNotIn("API key",w.hint.text())
+
+    def test_clients(self):
+        for name in studio.bridge.CLIENTS:
+            self.w.destination.setCurrentText(name)
+            self.assertEqual(self.w.api_only,name not in ("T3 Code","OpenCode"))
+            self.assertIn(name,studio.bridge.guide(name,3))
+        self.w.destination.setCurrentText("OpenCode")
+        self.w.info=dict(gpu_name="T4",vram_gib=15,free_gib=14)
+        self.w.show_page(1)
+        with patch.object(self.w,"run") as run:
+            self.w.next()
+            self.assertIn("--secure",run.call_args.args[0])
+            self.assertNotIn("--no-configure",run.call_args.args[0])
+
+    def test_recover_then_reconnect(self):
+        w=self.w
+        st=dict(client="OpenCode",display_name="Prueba",repo="a/b",model_file="a.gguf",context=8192)
+        with patch.object(w,"run") as run:
+            w.result("recover",(st,dict(gpu_name="T4"),False))
+            self.assertEqual(w.page,2)
+            self.assertEqual(w.action.text(),"Abrir OpenCode")
+            run.assert_called_once_with(["reconnect"])
+
+    def test_auto_down(self):
+        self.w.info=dict(gpu_name="T4")
+        self.w.preference("auto_down",True)
+        with patch.object(self.w,"run") as run:
+            self.w.closeEvent(Mock())
+            self.assertEqual(run.call_args.args[0][0],"down")
+            self.assertTrue(self.w.exit_after_down)
+
+    def test_dark(self):
+        self.w.preference("dark",True)
+        self.assertTrue(self.w.property("dark"))
+        self.w.preference("dark",False)
+        self.assertFalse(self.w.property("dark"))
 
     def test_t4_suggestion(self):
         w = self.w

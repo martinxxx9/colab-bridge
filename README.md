@@ -13,6 +13,25 @@ Ejecuta un modelo GGUF en una GPU de Google Colab y úsalo desde tu PC. El asist
 
 Necesitas Internet y una cuenta con acceso a la GPU solicitada y saldo de unidades de cómputo que permita SSH. Consulta las [restricciones de Colab](https://research.google.com/colaboratory/faq.html). Usa el programa para trabajo interactivo personal. Las máquinas son temporales y la disponibilidad de cada GPU varía.
 
+## Linux y macOS · experimental
+
+Descarga el código fuente, extrae el archivo y ejecuta `sh run-bridge.sh` desde esa carpeta. Necesitas Python 3.12, OpenSSH y un llavero del sistema desbloqueado. En Linux instala también el soporte de entorno virtual de Python y un servicio de secretos compatible con Secret Service. El lanzador crea un entorno local e instala Qt y keyring. Abre **Opciones → Preparar** antes del primer uso. Estas plataformas se distribuyen como código fuente y están pendientes de pruebas en equipos nativos.
+
+## Guía paso a paso
+
+Pulsa **Guía paso a paso** en cualquier pantalla. La flecha indica dónde estás. Puedes consultar otro cliente sin cambiar el destino de tu sesión.
+
+| Momento | Tu intervención | Qué hace Colab Bridge |
+|---|---|---|
+| Cuenta | Autoriza Google y pega el código cuando se solicite | Comprueba la cuenta y consulta el saldo |
+| Reserva | Elige GPU, conexión y espera máxima | Solicita una VM y mide la memoria |
+| Modelo | Selecciona un perfil o activa la selección automática | Descarga los pesos e inicia llama.cpp |
+| Drive opcional | Revisa el permiso en Google y pulsa Enviar al terminar | Monta Drive y conserva los pesos en MyDrive/ColabBridge/models |
+| Cliente | Sigue la guía del cliente elegido y envía un mensaje | Verifica el chat, prueba herramientas y abre el túnel SSH |
+| Fin | Pulsa Liberar GPU o activa la liberación al cerrar | Solicita la parada y muestra cualquier fallo |
+
+Drive concede acceso a la VM y usa espacio de tu cuenta. Actívalo solo si confías en el código y los archivos de esa máquina. Si falla, vuelve a Gráficas y desmarca Drive. Al usar la caché se reutilizan pesos del mismo nombre. Borra la copia de Drive si necesitas forzar otra descarga.
+
 ## Primera sesión
 
 1. Pulsa **Conectar Google**, autoriza la cuenta en el navegador y pega el código en el campo del asistente si se solicita.
@@ -24,11 +43,19 @@ Necesitas Internet y una cuenta con acceso a la GPU solicitada y saldo de unidad
 
 ## Conectar una aplicación
 
-### T3 Code y OpenCode
+### T3 Code
 
 El asistente añade o sustituye el proveedor `colab` en la configuración local de OpenCode. Antes de reescribir un archivo existente crea una copia `.colab-t3.bak`. La reescritura elimina comentarios JSONC. Abre T3 Code, entra en **Settings → Providers → OpenCode → Refresh provider status** y selecciona el modelo de Colab. Si cambias de modelo, vuelve a actualizar la lista.
 
 El chat y las llamadas a herramientas son pruebas distintas. Si aparece «Herramientas sin confirmar», comprueba el modelo con una tarea sencilla antes de confiarle cambios. En una T4, Qwen3 8B Q4_K_M completó una lectura de archivo desde OpenCode. Los demás perfiles son estimaciones, sin garantía de compatibilidad.
+
+### OpenCode independiente
+
+Selecciona **OpenCode**. Tras la instalación pulsa **Abrir OpenCode**, elige tu proyecto y selecciona el modelo con `/models`. En macOS ejecuta `opencode` en la terminal que se abre. También puedes copiar un comando de prueba para ejecutarlo en tu proyecto. No necesitas instalar T3 Code.
+
+### Cline, Continue y Open WebUI
+
+Estos perfiles muestran los pasos para configurar cada cliente manualmente. Cline usa OpenAI Compatible. En Continue usa el proveedor openai con apiBase, apiKey y model. En Open WebUI configura una conexión OpenAI local. Desde un contenedor, localhost puede apuntar al propio contenedor. Evita exponer el túnel a Internet.
 
 ### API compatible con OpenAI
 
@@ -48,9 +75,17 @@ bash examples/chat.sh
 
 Ambos ejemplos solicitan el identificador y la clave de forma interactiva y envían una operación aritmética a `/v1/chat/completions`. La API implementa las funciones que admite llama.cpp. Cada cliente puede requerir opciones distintas.
 
+## Sesión y opciones
+
+El panel consulta VRAM, temperatura y uso cuando la GPU los expone. La velocidad corresponde a la última generación medida. **Probar chat** envía los mensajes al modelo y conserva en memoria hasta seis intercambios para el contexto. El saldo y la tasa son los de toda la cuenta. Las horas estimadas dependen del consumo actual y no garantizan la duración de la VM.
+
+Al abrir, el asistente comprueba si puede recuperar el modelo anterior. Si el servidor sigue activo y cae SSH, intenta restablecerlo sin solicitar otra máquina. **Opciones** permite desactivar los reintentos, cambiar el tema y activar **Liberar GPU al cerrar**. Esta opción requiere un cierre normal con sesión detectada. Si hay una tarea en marcha, cancélala y confirma después la parada. Un bloqueo del equipo o el cierre forzoso pueden dejar la sesión activa.
+
+Al iniciar se consulta GitHub para actualizar el catálogo y detectar versiones nuevas. Se conserva el catálogo local si falla la conexión. En Windows, al aceptar una actualización se descarga, verifica y extrae el ZIP en una carpeta nueva. Cierra la versión anterior y abre el nuevo ejecutable. En Linux y macOS consulta la nueva versión en GitHub. Puedes desactivar ambas comprobaciones en **Opciones**.
+
 ## Privacidad y diagnóstico
 
-- Los datos de sesión se guardan en `~/.colab-t3` por compatibilidad con el cliente anterior. El estado y, si usas OpenCode, su configuración pueden contener la clave en texto claro. No los compartas. El historial del portapapeles puede conservar la clave copiada.
+- La interfaz genera una clave nueva al instalar el modelo y la guarda en el llavero del sistema. Los perfiles T3 Code y OpenCode también escriben una copia en su configuración local. Al liberar la GPU se retira la entrada si aún contiene esa clave. No compartas la configuración, sus copias de seguridad, el historial del portapapeles ni la carpeta `~/.colab-t3`. El cliente de terminal sin `--secure` y versiones anteriores pueden guardar claves en el estado local.
 - La GUI usa SSH privado. El cliente de terminal conserva una opción Cloudflare que puede generar una URL pública. Especifica `--tunnel ssh` al usar la terminal para limitar la conexión al túnel local.
 - Si no hay capacidad, cambia de GPU o inténtalo más tarde. Si falla la descarga, revisa **Registros** y el espacio en la VM. El buscador admite repositorios públicos con GGUF completos de un solo archivo. Comprueba la licencia del modelo antes de usarlo.
 

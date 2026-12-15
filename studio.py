@@ -1,4 +1,4 @@
-"""Asistente de escritorio para Colab Bridge."""
+﻿"""Asistente de escritorio para Colab Bridge."""
 import codecs
 import json
 import os
@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFram
     QScrollArea, QMessageBox, QFileDialog, QSizePolicy)
 import colab_t3 as cli
 import models
+import bridge
+from PySide6.QtWidgets import QDialog, QTextBrowser, QMenu
 
 ROOT = Path(__file__).resolve().parent
 PY = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
@@ -172,6 +174,8 @@ class Tile(QPushButton):
             font.setPixelSize(size)
             font.setBold(size != 13)
             p.setFont(font)
+            if self.window().property("dark"):
+                tint = ["#eef4ff","#b5c7e5","#92b6ff"][[29,55,80].index(y)]
             p.setPen(QColor(tint if self.isEnabled() else "#8694aa"))
             p.drawText(16, y, p.fontMetrics().elidedText(text, Qt.ElideRight, self.width() - (55 if y==29 else 29)))
         if self.bars:
@@ -188,6 +192,7 @@ class Studio(QWidget):
     finished = Signal(int)
     found = Signal(int, object)
     stats = Signal(dict)
+    completed = Signal(str,object)
 
     def __init__(self):
         super().__init__()
@@ -206,6 +211,16 @@ class Studio(QWidget):
         self.page, self.tiles = 0, []
         self.pending = self.cancelled = False
         self.api_only = False
+        self.client = self.prefs.value("client","T3 Code")
+        if self.client not in bridge.CLIENTS:
+            self.client = "T3 Code"
+        self.api_only = self.client not in ("T3 Code","OpenCode")
+        self.exit_after_down = False
+        self.retry_at = 0
+        self.transcript = []
+        self.tasks = set()
+        self.completed.connect(self.result)
+        self.catalog_path = cli.state_dir()/"catalog.json"
         self.remote, self.serial, self.polling = None, 0, False
         self.session = cli.load_state().get("session") or cli.DEFAULT_SESSION
         self.started = None
@@ -217,7 +232,7 @@ class Studio(QWidget):
         h.addStretch()
         self.balance = label("")
         h.addWidget(self.balance)
-        self.back = button("Gr?ficas", self.back_to_gpu, "flat")
+        self.back = button("Gráficas", self.back_to_gpu, "flat")
         h.addWidget(self.back)
         self.login = button("Conectar Google",lambda:self.run(["login"]))
         h.addWidget(self.login)
@@ -247,7 +262,8 @@ class Studio(QWidget):
         self.auth.setPlaceholderText("Pega el código de Google")
         self.auth.returnPressed.connect(self.send)
         self.authbar, a = panel(True)
-        a.addWidget(button("Abrir Google",lambda:QDesktopServices.openUrl(QUrl(self.url))))
+        self.google_link=button("Abrir Google",lambda:QDesktopServices.openUrl(QUrl(self.url)))
+        a.addWidget(self.google_link)
         a.addWidget(self.auth)
         a.addWidget(button("Enviar",self.send))
         self.authbar.hide()
@@ -260,10 +276,25 @@ class Studio(QWidget):
         self.log.hide()
         self.layout_.addWidget(self.log)
         self.details = button("Ver actividad",self.toggle,"flat")
-        self.aux = []
-        for title, cmd in [("Estado","status"),("Registros","logs"),("Configurar","configure"),("Diagnóstico","doctor"),("Preparar","setup")]:
-            self.aux.append(button(title,lambda c=cmd:self.extra(c),"flat"))
-        self.layout_.addLayout(row(self.details,None,*self.aux,None))
+        self.help_btn = button("Guía paso a paso",self.guide,"flat")
+        self.options = QPushButton("Opciones")
+        menu = QMenu(self.options)
+        self.options.setMenu(menu)
+        for title, cmd in [("Estado","status"),("Registros","logs"),("Configurar OpenCode","configure"),("Diagnóstico","doctor"),("Preparar","setup")]:
+            menu.addAction(title,lambda checked=False,c=cmd:self.extra(c))
+        self.config_action = menu.actions()[2]
+        menu.addSeparator()
+        for title,key,default in [("Tema oscuro","dark",False),("Liberar GPU al cerrar","auto_down",False),
+                                  ("Reconectar SSH","reconnect",True),("Buscar versiones al abrir","updates",True),
+                                  ("Actualizar catálogo al abrir","catalog",True)]:
+            action=menu.addAction(title)
+            action.setCheckable(True)
+            action.setChecked(self.prefs.value(key,default,type=bool))
+            action.toggled.connect(lambda checked,k=key:self.preference(k,checked))
+        menu.addAction("Actualizar catálogo",lambda:self.sync(False))
+        menu.addAction("Buscar actualizaciones",lambda:self.check_version(False))
+        self.layout_.addLayout(row(self.details,self.help_btn,None,self.options))
+        self.preference("dark",self.prefs.value("dark",False,type=bool))
         self.output.connect(self.consume)
         self.finished.connect(self.done)
         self.found.connect(self.results)
@@ -272,6 +303,173 @@ class Studio(QWidget):
         self.timer.timeout.connect(self.tick)
         self.timer.start(1000)
         self.show_page(0)
+        if self.prefs.value("updates",True,type=bool) and not os.getenv("BRIDGE_OFFLINE"):
+            QTimer.singleShot(100,lambda:self.check_version(True))
+        if self.prefs.value("catalog",True,type=bool) and not os.getenv("BRIDGE_OFFLINE"):
+            QTimer.singleShot(200,lambda:self.sync(True))
+        previous=cli.load_state()
+        if previous.get("active") and previous.get("tunnel_mode")=="ssh" and previous.get("api_key"):
+            self.hint.setText("Comprobando la sesión anterior…")
+            self.recover(previous)
+        elif self.prefs.value("reserved",False,type=bool):
+            self.pending=True
+            self.hint.setText("Posible VM pendiente. Pulsa Buscar GPU para reutilizarla o comprueba Estado en Opciones.")
+
+    def preference(self,key,value):
+        self.prefs.setValue(key,value)
+        if key=="dark":
+            self.setProperty("dark",value)
+            self.setStyleSheet(STYLE + ("""
+                QWidget {color:#ebf1ff}
+                QWidget#window,QScrollArea,QWidget#body,QDialog {background:#101827}
+                QFrame#panel,QFrame#header,QMenu,QMenu::item,QTextBrowser,QPlainTextEdit,QLineEdit,QComboBox,QPushButton,QComboBox QAbstractItemView {background:#1b283f;color:#e3ecff;border-color:#374761}
+                QLabel#small,QPushButton#flat {color:#bacbe4}
+                QLabel#tag {color:#98baff}
+                QPushButton#danger {color:#ffa798}
+                QPushButton#tile:checked,QPushButton:hover,QMenu::item:selected,QComboBox#wait:hover,QComboBox#wait:focus,QComboBox#wait:on,QComboBox:hover,QLineEdit:focus {background:#263e65;color:white}
+                QPushButton:disabled {background:#202c40;color:#8896ab}
+            """ if value else ""))
+
+    def choose_client(self,name):
+        self.client=name
+        self.api_only=name not in ("T3 Code","OpenCode")
+        self.tip.setText(bridge.CLIENTS[name])
+        self.controls()
+
+    def guide(self):
+        dialog=QDialog(self)
+        dialog.setWindowTitle("Guía paso a paso · Cuándo intervienes tú")
+        dialog.resize(570,530)
+        layout=QVBoxLayout(dialog)
+        picker=combo(list(bridge.CLIENTS))
+        picker.setCurrentText(self.client)
+        layout.addWidget(picker)
+        body=QTextBrowser()
+        layout.addWidget(body)
+        def display():
+            body.setPlainText(bridge.guide(picker.currentText(),[int(self.login.text()=="Google conectado"),2,3][self.page]))
+        picker.currentTextChanged.connect(display)
+        display()
+        layout.addWidget(button("Entendido",dialog.accept,"primary"))
+        dialog.exec()
+
+    def background(self,kind,fn):
+        if kind in self.tasks:
+            return
+        self.tasks.add(kind)
+        def worker():
+            try:
+                data=fn()
+            except Exception as exc:
+                data=exc
+            self.completed.emit(kind,data)
+        threading.Thread(target=worker,daemon=True).start()
+
+    def sync(self,silent):
+        self.background("catalog" if silent else "catalog-manual",lambda:bridge.sync_catalog(self.catalog_path))
+
+    def check_version(self,silent):
+        self.background("version" if silent else "version-manual",lambda:bridge.latest(cli.VERSION))
+
+    def recover(self,st):
+        def check():
+            exe=cli.colab_exe()
+            if not exe.exists():
+                raise ValueError("Falta el cliente de Colab.")
+            res=cli.run_capture(cli.colab_command(exe,"sessions"),env=cli.colab_env(),timeout=30)
+            if res.returncode or st["session"] not in cli.parse_sessions(res.stdout):
+                raise ValueError("No se pudo confirmar la sesión anterior. Comprueba Estado.")
+            _,_,info=cli.run_remote(cli.REMOTE_AGENT,st["session"],{"action":"status"},exe,timeout=45,echo=False)
+            if not info or not info.get("server_running") or st.get("resolved_model_id") not in info.get("model_ids",[]):
+                raise ValueError("Vuelve a elegir un modelo en la VM activa.")
+            return st,info,cli.check_endpoint(st["tunnel_url"],st["api_key"],st["alias"])["ok"]
+        self.background("recover",check)
+
+    def result(self,kind,data):
+        self.tasks.discard(kind)
+        if kind=="chat":
+            self.chat_send.setEnabled(True)
+            if isinstance(data,Exception):
+                self.history.appendPlainText("Error de chat. Comprueba la conexión y vuelve a intentarlo.")
+                return
+            reply,speed=data
+            self.history.appendPlainText("Modelo · "+reply)
+            self.transcript.extend([{"role":"user","content":self.last_question},{"role":"assistant","content":reply}])
+            self.transcript=self.transcript[-12:]
+            if speed:
+                self.speed=f"{speed:.1f} tokens/s en el chat"
+            return
+        if isinstance(data,Exception):
+            if kind not in ("catalog","version"):
+                self.error(str(data))
+            return
+        if kind=="recover" and not self.job and self.page==0 and not self.pending:
+            st,self.info,online=data
+            self.client=st.get("client","T3 Code")
+            if self.client not in bridge.CLIENTS:
+                self.client="T3 Code"
+            self.api_only=self.client not in ("OpenCode","T3 Code")
+            self.started=time.monotonic()
+            self.selected=(models.Model(st["display_name"],st["repo"],st["model_file"],"Recuperado",0,0,st["context"]),st["context"])
+            self.buffer="TOOLS=ok" if st.get("tools_ok") else ""
+            self.show_page(2)
+            self.hint.setText("Sesión recuperada. "+bridge.CLIENTS[self.client])
+            if not online:
+                self.server_label.setText("Túnel sin confirmar")
+                if self.prefs.value("reconnect",True,type=bool):
+                    self.run(["reconnect"])
+        elif kind=="catalog-manual":
+            self.hint.setText(f"Catálogo actualizado · {data} perfiles. Vuelve a abrir el catálogo.")
+        elif kind.startswith("version"):
+            if data and not self.job:
+                if os.name!="nt":
+                    QDesktopServices.openUrl(QUrl("https://github.com/"+bridge.REPO+"/releases/latest"))
+                elif QMessageBox.question(self,"Nueva versión",f"¿Descargar y verificar {data['tag_name']} en una carpeta nueva?")==QMessageBox.Yes:
+                    self.hint.setText("Descargando actualización…")
+                    self.background("download",lambda:bridge.download(data))
+            elif kind=="version-manual":
+                self.hint.setText("Estás al día · "+cli.VERSION)
+        elif kind=="download":
+            self.hint.setText("Actualización verificada. Cierra esta versión y abre el nuevo ejecutable.")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(data)))
+
+    def chat(self):
+        if "chat" in self.tasks:
+            return self.chat_dialog.show()
+        dialog=self.chat_dialog=QDialog(self)
+        dialog.setWindowTitle("Prueba de chat · "+self.client)
+        dialog.resize(550,420)
+        layout=QVBoxLayout(dialog)
+        self.history=QPlainTextEdit()
+        self.history.setReadOnly(True)
+        for msg in self.transcript:
+            self.history.appendPlainText(msg["role"]+" · "+msg["content"])
+        layout.addWidget(self.history)
+        question=QLineEdit()
+        question.setPlaceholderText("Mensaje para la VM de Colab")
+        def submit():
+            if not question.text().strip() or "chat" in self.tasks:
+                return
+            self.last_question=question.text().strip()
+            self.history.appendPlainText("Tú · "+self.last_question)
+            question.clear()
+            self.chat_send.setEnabled(False)
+            st=self.connection
+            payload={"messages":self.transcript+[{"role":"user","content":self.last_question}],
+                     "model":st["resolved_model_id"],"max_tokens":1024,"stream":False}
+            def send():
+                status,body,_=cli.http_json(st["tunnel_url"].rstrip("/")+"/chat/completions",st["api_key"],timeout=240,method="POST",payload=payload)
+                if status!=200:
+                    raise ValueError("Chat sin respuesta")
+                reply=body["choices"][0]["message"]["content"]
+                if not reply:
+                    raise ValueError("Respuesta vacía")
+                return reply,(body.get("timings") or {}).get("predicted_per_second")
+            self.background("chat",send)
+        self.chat_send=button("Enviar",submit,"primary")
+        question.returnPressed.connect(submit)
+        layout.addLayout(row(question,self.chat_send))
+        dialog.exec()
 
     def toggle(self):
         self.log.setVisible(self.log.isHidden())
@@ -341,9 +539,14 @@ class Studio(QWidget):
         self.destination = WaitCombo()
         self.destination.clear()
         self.destination.setAccessibleName("Conexión")
-        self.destination.addItems(["T3 Code / OpenCode", "API compatible con OpenAI"])
-        self.destination.setCurrentIndex(int(self.api_only))
+        self.destination.addItems(list(bridge.CLIENTS))
+        self.destination.setCurrentText(self.client)
+        self.destination.currentTextChanged.connect(self.choose_client)
         l.addLayout(row(label("Conexión","section"),self.destination,None))
+        self.tip = label(bridge.CLIENTS[self.client],"small",True)
+        l.addWidget(self.tip)
+        self.drive = QCheckBox("Montar Google Drive y conservar los modelos allí")
+        l.addWidget(self.drive)
         l.addWidget(label("La sesión consume unidades desde la asignación. Si ya existe la sesión "+self.session+", se reutilizará.", "small",True))
         self.automatic = QCheckBox("Instalar el modelo sugerido sin preguntarme al recibir la GPU")
         l.addWidget(self.automatic)
@@ -431,7 +634,7 @@ class Studio(QWidget):
                 t.clicked.connect(lambda checked=False,r=repo:self.open_repo(r))
                 self.tiles.append(t)
         else:
-            items = self.remote or list(models.catalog(self.quant.currentText()))
+            items = self.remote or list(models.catalog(self.quant.currentText(),self.catalog_path))
             # Perfil verificado con una lectura real desde OpenCode en una T4.
             if not self.remote and "T4" in self.info["gpu_name"].split() and self.quant.currentText()=="Q4_K_M":
                 items.sort(key=lambda m: m.repo != "unsloth/Qwen3-8B-GGUF")
@@ -472,7 +675,8 @@ class Studio(QWidget):
         for i in range(3):
             self.grid.setColumnStretch(i,int(i<cols))
         self.balance.setVisible(self.width()>815)
-        self.aux[-1].setVisible(self.width()>660 or not cli.PORTABLE)
+        self.back.setText("Gráficas" if self.width()>700 else "←")
+        self.login.setVisible(self.width()>700 or self.page==0)
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
@@ -494,7 +698,8 @@ class Studio(QWidget):
         l.addWidget(self.gauge)
         self.elapsed = label("")
         l.addWidget(self.elapsed)
-        l.addWidget(label(f"Contexto  {st.get('context','—')} tokens     ·     Chat verificado     ·     Herramientas " +
+        chat_status="Chat verificado" if st.get("chat_ok") else "Chat por comprobar"
+        l.addWidget(label(f"Contexto  {st.get('context','—')} tokens     ·     {chat_status}     ·     Herramientas " +
                           ("verificadas" if "TOOLS=ok" in self.buffer else "sin confirmar"),"small",True))
         if self.api_only:
             self.action.setText("Copiar URL de la API")
@@ -508,9 +713,19 @@ class Studio(QWidget):
                         button("Copiar clave",lambda:self.copy_field("api_key")),None))
         l.addLayout(row(button("Cambiar modelo",lambda:self.show_page(1)),button("Actualizar datos",self.poll),None))
         self.box.addWidget(card)
+        self.hardware = label("Consultando temperatura y uso…","small",True)
+        l.addWidget(self.hardware)
+        self.cost = label("Consumo de la cuenta pendiente","small",True)
+        l.addWidget(self.cost)
+        self.box.addWidget(label(bridge.CLIENTS[self.client],"small",True))
+        self.box.addLayout(row(button("Probar chat",self.chat),button("Recuperar SSH",lambda:self.run(["reconnect"])),None))
         self.hint.setText("En T3 Code, actualiza OpenCode en Settings → Providers y selecciona el modelo de Colab.")
         if self.api_only:
             self.hint.setText("Pega la URL base, el modelo y la clave en tu cliente local. OpenCode queda sin cambios.")
+        elif self.client=="OpenCode":
+            self.action.setText("Abrir OpenCode")
+            self.hint.setText("Elige la carpeta de tu proyecto. En OpenCode escribe /models y selecciona Colab.")
+            l.addWidget(button("Copiar comando de prueba",self.copy_test))
         self.poll()
 
     def copy_field(self,field):
@@ -537,6 +752,7 @@ class Studio(QWidget):
             try:
                 exe = cli.colab_exe()
                 usage = cli.run_capture(cli.colab_command(exe,"usage"),timeout=20,env=cli.colab_env())
+                data["usage"]=bridge.usage(usage.stdout)
                 m = re.search(r"balance:\s*([\d.]+)",usage.stdout)
                 if m:
                     data["balance"] = m[1]
@@ -556,10 +772,17 @@ class Studio(QWidget):
             self.balance.setText(data["balance"]+" unidades")
         if self.page!=2 or self.job:
             return
+        if data.get("usage"):
+            self.cost.setText(data["usage"]+" · estimación de la cuenta")
         if "online" in data:
             self.subtitle.setText(self.selected[0].name if data["online"] else "Sin respuesta del servidor. Comprueba el estado.")
             self.server_label.setText("Servidor conectado" if data["online"] else "Conexión sin confirmar")
         info = data.get("info",{})
+        if not data.get("online") and info.get("server_running") and self.prefs.value("reconnect",True,type=bool) and time.monotonic()>self.retry_at:
+            self.retry_at=time.monotonic()+90
+            self.run(["reconnect"])
+        if info.get("temperature") is not None:
+            self.hardware.setText(f"Temperatura  {info['temperature']} °C     ·     GPU  {info['utilization']} %")
         if info.get("vram_gib") and info.get("free_gib") is not None:
             self.info = info
             total = info["vram_gib"]
@@ -571,7 +794,7 @@ class Studio(QWidget):
         if self.job:
             self.hint.setText(self.stage + f"   ·   {int(time.monotonic()-self.since)} s")
         elif self.page==2:
-            secs = int(time.monotonic() - self.started)
+            secs = int(time.monotonic() - (self.started or time.monotonic()))
             self.elapsed.setText(f"Tiempo desde la detección   {secs//3600:02}:{secs//60%60:02}:{secs%60:02}    ·    {self.speed}")
             if secs%60==0:
                 self.poll()
@@ -583,26 +806,71 @@ class Studio(QWidget):
                 return
             self.last_wait,self.last_ram = self.wait.currentText(),self.ram.isChecked()
             self.install_auto = self.automatic.isChecked()
-            self.api_only = self.destination.currentIndex() == 1
+            self.choose_client(self.destination.currentText())
+            self.use_drive = self.drive.isChecked()
+            if self.use_drive and QMessageBox.question(self,"Autorizar Google Drive",
+                    "La VM tendrá acceso a tu Drive. Los modelos ocuparán espacio en MyDrive/ColabBridge. ¿Continuar?")!=QMessageBox.Yes:
+                return
+            self.prefs.setValue("client",self.client)
             self.prefs.setValue("gpu",GPUS[self.gpu][2])
             self.prefs.setValue("wait",self.last_wait)
             self.prefs.setValue("ram",self.last_ram)
             self.pending = True
+            self.prefs.setValue("reserved",True)
+            self.prefs.sync()
             self.run(["reserve","--gpu",GPUS[self.gpu][2],"--max-wait",self.last_wait,
                       *(["--high-mem"] if self.last_ram else [])])
         elif self.page==1 and self.selected:
             m,ctx = self.selected
             args = m.args(ctx,self.vision.isChecked())
+            args.extend(["--secure","--client",self.client])
+            if getattr(self,"use_drive",False):
+                args.append("--drive")
             if self.api_only:
                 args.append("--no-configure")
             self.run(args)
         elif self.page==2:
-            if self.api_only:
+            if self.client=="OpenCode":
+                self.open_opencode()
+            elif self.api_only:
                 self.copy_field("tunnel_url")
             else:
                 self.open_t3()
 
+    def copy_test(self):
+        QApplication.clipboard().setText('opencode run -m colab/'+self.connection["alias"]+' "Calcula 17 por 3"')
+        self.hint.setText("Comando copiado. Ejecútalo en una terminal del proyecto.")
+
+    def open_opencode(self):
+        exe=shutil.which("opencode")
+        if not exe:
+            return self.error("Instala OpenCode y reinicia Colab Bridge para detectarlo.")
+        directory=QFileDialog.getExistingDirectory(self,"Proyecto para OpenCode")
+        if not directory:
+            return
+        try:
+            if os.name=="nt":
+                subprocess.Popen([exe],cwd=directory,creationflags=subprocess.CREATE_NEW_CONSOLE)
+            elif sys.platform=="darwin":
+                subprocess.Popen(["open","-a","Terminal",directory])
+                self.hint.setText("En Terminal ejecuta opencode y selecciona el modelo con /models.")
+            else:
+                terminal=shutil.which("x-terminal-emulator") or shutil.which("xterm")
+                if not terminal:
+                    return self.error("Abre una terminal en tu proyecto y ejecuta opencode.")
+                subprocess.Popen([terminal,"-e",exe],cwd=directory)
+        except OSError as exc:
+            self.error(str(exc))
+
     def open_t3(self):
+        if os.name!="nt":
+            if sys.platform=="darwin":
+                subprocess.Popen(["open","-a","T3 Code"])
+            elif shutil.which("t3code"):
+                subprocess.Popen(["t3code"])
+            else:
+                self.error("Abre T3 Code desde el menú de aplicaciones.")
+            return
         folder = Path(os.getenv("LOCALAPPDATA","."))/"Programs"/"t3code"
         exe = next(folder.glob("T3 Code*.exe"),None) or shutil.which("t3code")
         if not exe:
@@ -619,9 +887,10 @@ class Studio(QWidget):
         self.back.setVisible(self.page!=0)
         self.back.setEnabled(not busy)
         self.body.setEnabled(not busy)
-        for w in [*self.aux,self.login,self.release]:
+        for w in [self.login,self.release]:
             w.setEnabled(not busy)
-        self.aux[2].setEnabled(not busy and not self.api_only)
+        self.config_action.setEnabled(not busy and not self.api_only)
+        self.options.setEnabled(not busy)
         self.action.setVisible(not busy)
         self.action.setEnabled(self.page!=1 or bool(self.selected))
         self.cancel.setVisible(busy)
@@ -647,7 +916,8 @@ class Studio(QWidget):
             try:
                 self.proc = subprocess.Popen([str(PY),"-u",str(ROOT/"colab_t3.py"),*args],
                     cwd=ROOT,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-                    env=cli.colab_env(),creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+                    env=cli.colab_env(),creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
+                    start_new_session=os.name!="nt")
                 with self.proc as proc:
                     decoder = codecs.getincrementaldecoder("utf-8")("replace")
                     while chunk := proc.stdout.read1(8192):
@@ -661,6 +931,21 @@ class Studio(QWidget):
     def consume(self,text):
         text = cli.ANSI_RE.sub("",text)
         self.buffer += text
+        prompt="Press Enter after you have granted access"
+        if prompt in self.buffer:
+            self.buffer=self.buffer.replace(prompt,"")
+            links=re.findall(r"https://[\w.-]+\.google\.com/\S+",self.buffer)
+            if links:
+                self.url=links[-1]
+                self.authbar.show()
+                self.auth.setEnabled(False)
+                self.auth.setPlaceholderText("Tras autorizar Drive, pulsa Enviar")
+                self.stage="Autoriza Drive en el navegador y pulsa Enviar"
+            else:
+                self.google_link.hide()
+                self.error("Abre el enlace de Drive en Ver actividad y pulsa Enviar tras autorizar.")
+                self.authbar.show()
+                self.auth.setEnabled(False)
         self.log.moveCursor(QTextCursor.End)
         self.log.insertPlainText(re.sub(r"https://accounts\.google\.com/\S+", "[Google OAuth]", text))
         if "Enter the authorization code:" in self.buffer:
@@ -685,11 +970,12 @@ class Studio(QWidget):
             value = float(transfer[-1])
             self.stage = f"Descarga parcial   ·   {value:.1f} GiB"
             self.progress.setRange(0,100)
-            self.progress.setValue(min(99,round(100*value/size)))
+            if size:
+                self.progress.setValue(min(99,round(100*value/size)))
         self.tick()
 
     def send(self):
-        if self.proc and self.auth.text().strip():
+        if self.proc and (self.auth.text().strip() or not self.auth.isEnabled()):
             try:
                 self.proc.stdin.write((self.auth.text().strip()+"\n").encode())
                 self.proc.stdin.flush()
@@ -697,6 +983,8 @@ class Studio(QWidget):
             except OSError:
                 self.error("Google no recibió el código. Vuelve a conectar.")
             self.auth.clear()
+            self.auth.setEnabled(True)
+            self.auth.setPlaceholderText("Pega el código de Google")
             self.authbar.hide()
 
     def error(self,text):
@@ -705,11 +993,15 @@ class Studio(QWidget):
 
     def done(self,code):
         job,self.job,self.proc = self.job,None,None
+        self.google_link.show()
+        self.auth.setEnabled(True)
+        self.auth.setPlaceholderText("Pega el código de Google")
         self.auth.clear()
         self.authbar.hide()
         self.controls()
         self.hint.setText("Consulta la actividad para ver los detalles.")
         if code or self.cancelled:
+            self.exit_after_down=False
             detail = self.buffer.split("ERROR: ")[-1].strip().splitlines()
             msg = "Operación cancelada." if self.cancelled else (detail[0][:175] if detail else "Operación fallida.")
             if job in ("up","reserve","down"):
@@ -729,14 +1021,24 @@ class Studio(QWidget):
             else:
                 self.poll()
         elif job=="up":
+            self.transcript=[]
             speed = re.findall(r"SPEED=([\d.]+)",self.buffer)
             self.speed = (speed[-1]+" tokens/s en la prueba") if speed else "Velocidad no disponible"
             self.show_page(2)
         elif job=="down":
             self.info = None
             self.pending = False
+            self.prefs.setValue("reserved",False)
+            self.connection={}
+            self.transcript=[]
+            if self.exit_after_down:
+                self.close()
+                return
             self.show_page(0)
             self.hint.setText("Sesión detenida en Colab.")
+        elif job=="reconnect":
+            self.hint.setText("Túnel recuperado.")
+            self.poll()
         elif job=="login":
             self.login.setText("Google conectado")
             self.hint.setText("Cuenta vinculada. Ya puedes buscar una GPU.")
@@ -757,13 +1059,19 @@ class Studio(QWidget):
             if os.name=="nt":
                 threading.Thread(target=lambda:cli.run_capture(["taskkill","/PID",str(pid),"/T","/F"]),daemon=True).start()
             else:
-                self.proc.terminate()
+                import signal
+                os.killpg(pid,signal.SIGTERM)
 
     def closeEvent(self,event):
         if self.job:
             self.stop()
             event.ignore()
         elif self.pending or self.info or cli.load_state().get("active"):
+            if self.prefs.value("auto_down",False,type=bool) and (self.info or cli.load_state().get("active")):
+                event.ignore()
+                self.exit_after_down=True
+                self.run(["down","--session",self.session])
+                return
             if QMessageBox.question(self,"Sesión de Colab","¿Cerrar y mantener la sesión activa? Puede consumir unidades. Elige No para volver y liberarla.")!=QMessageBox.Yes:
                 event.ignore()
 

@@ -262,7 +262,7 @@ def detect_gpu():
         raise RuntimeError("nvidia-smi no existe: la sesion de Colab no tiene GPU.")
     try:
         proc = run(
-            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,driver_version",
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,driver_version,temperature.gpu,utilization.gpu",
              "--format=csv,noheader,nounits"],
             quiet=True, timeout=30,
         )
@@ -279,6 +279,8 @@ def detect_gpu():
         "vram_mib": int(float(parts[1])),
         "vram_free_mib": int(float(parts[2])),
         "driver": parts[3] if len(parts) > 3 else "?",
+        "temperature": parts[4] if len(parts)>4 else "—",
+        "utilization": parts[5] if len(parts)>5 else "—",
     }
 
 
@@ -445,6 +447,12 @@ def ensure_model(repo, filename):
     except Exception:
         pass
     folder = MODELS / repo
+    cached=folder/filename
+    if str(MODELS).startswith("/content/drive/") and cached.is_file() and cached.stat().st_size>1048576:
+        with cached.open("rb") as stream:
+            if stream.read(4)==b"GGUF":
+                log("Reutilizando GGUF de Google Drive.")
+                return cached
     folder.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
     started = time.time()
@@ -550,6 +558,13 @@ def stop_server(state=None):
 
 
 def action_bootstrap(params):
+    global MODELS
+    if params.get("drive"):
+        drive = Path("/content/drive/MyDrive")
+        if not drive.is_dir() or not os.path.ismount("/content/drive"):
+            raise RuntimeError("Monta Google Drive en esta VM desde Colab o desactiva la caché de Drive.")
+        MODELS = drive / "ColabBridge" / "models"
+        MODELS.mkdir(parents=True,exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     gpu = detect_gpu()
     log(f"GPU: {gpu['name']} | VRAM: {gpu['vram_mib'] / 1024:.1f} GiB | driver {gpu['driver']}")
@@ -579,7 +594,7 @@ def action_bootstrap(params):
         stop_server(old)
 
     # 3) Espacio en disco antes de descargar nada.
-    free = shutil.disk_usage("/content").free
+    free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
     model_cached = (MODELS / cfg["repo"] / cfg["model_file"]).is_file()
     needed = 8.0 if model_cached else float(params.get("size_gib") or 34) + 8.0
     if free / 1024**3 < needed:
@@ -764,6 +779,8 @@ def action_status(params):
         "gpu_name": gpu["name"] if gpu else None,
         "vram_gib": round(gpu["vram_mib"] / 1024.0, 1) if gpu else None,
         "gpu_error": gpu_error,
+        "temperature": gpu["temperature"] if gpu else None,
+        "utilization": gpu["utilization"] if gpu else None,
         "free_gib": round(gpu["vram_free_mib"] / 1024, 2) if gpu else None,
         "server_running": bool(alive and state.get("pid") and pid_alive(state.get("pid"))),
         "health_status": health_status,

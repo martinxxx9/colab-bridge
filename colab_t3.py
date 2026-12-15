@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "1.1.0"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -226,7 +226,10 @@ def _is_ssh_pid(pid):
         first = (res.stdout or "").splitlines()[0] if (res.stdout or "").strip() else ""
         return "ssh" in first.lower()
     try:
-        cmdline = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode("utf-8", "replace")
+        if sys.platform=="darwin":
+            cmdline=run_capture(["ps","-p",str(int(pid)),"-o","command="],timeout=5).stdout
+        else:
+            cmdline = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode("utf-8", "replace")
     except OSError:
         return False
     return "ssh" in cmdline and "colab-runtime" in cmdline
@@ -284,7 +287,15 @@ def state_path():
 def load_state():
     try:
         data = json.loads(state_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data,dict):
+            return {}
+        if data.get("credential"):
+            try:
+                import keyring
+                data["api_key"] = keyring.get_password("Colab Bridge",data["credential"])
+            except Exception:
+                data["api_key"] = None
+        return data
     except (OSError, ValueError):
         return {}
 
@@ -293,7 +304,15 @@ def save_state(state):
     directory = state_dir()
     directory.mkdir(parents=True, exist_ok=True)
     tmp = state_path().with_name("state.tmp")
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    disk = dict(state)
+    if disk.get("secure") and disk.get("api_key"):
+        try:
+            import keyring
+            keyring.set_password("Colab Bridge",disk["session"],disk.pop("api_key"))
+            disk["credential"] = disk["session"]
+        except Exception as exc:
+            raise ToolError("Desbloquea el llavero del sistema o instala keyring.") from exc
+    tmp.write_text(json.dumps(disk, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(str(tmp), str(state_path()))
 
 
@@ -440,7 +459,7 @@ def load_opencode_doc(path):
     return data
 
 
-def update_opencode_provider(path, provider_id, entry=None):
+def update_opencode_provider(path, provider_id, entry=None, backup_enabled=True):
     """Anade/actualiza (entry != None) o elimina (entry is None) un proveedor.
 
     Devuelve (cambiado, ruta_backup|None). Conserva el resto del archivo, pero
@@ -466,7 +485,7 @@ def update_opencode_provider(path, provider_id, entry=None):
         providers[provider_id] = entry
 
     backup = None
-    if path.exists():
+    if path.exists() and backup_enabled:
         backup = path.with_name(path.name + ".colab-t3.bak")
         try:
             shutil.copy2(str(path), str(backup))
@@ -971,7 +990,7 @@ def grab_gpu(session, gpus, every, max_wait, high_mem):
     """Ejecuta el colab-grab de GodGMN para conseguir la GPU."""
     if every < 60:
         raise ToolError("--every debe ser >= 60 segundos (limite de cortesia de colab-grab).")
-    if PORTABLE:
+    if PORTABLE or os.name!="nt":
         return portable_grab(session, gpus, every, max_wait, high_mem)
     bash = find_bash()
     if not bash:
@@ -1387,7 +1406,7 @@ def _save_opencode(state, *, base_url, context, output, served_model_id):
 def cmd_setup(args):
     emit("== colab-t3 setup ==")
     colab = ensure_colab_cli()
-    grab = "integrado" if PORTABLE else ensure_colab_grab()
+    grab = "integrado" if PORTABLE or os.name!="nt" else ensure_colab_grab()
     bash = find_bash()
     identity = ensure_ssh_identity(None)
     ssh = _ssh_exe()
@@ -1562,7 +1581,7 @@ def cmd_up(args):
 
     emit(f"== colab-t3 up  (sesion: {session}) ==")
     colab = ensure_colab_cli()
-    if args.command == "reserve" and not PORTABLE and not find_bash():
+    if args.command == "reserve" and not PORTABLE and os.name=="nt" and not find_bash():
         raise ToolError("Para ejecutar desde el codigo fuente instala Git Bash o usa el ZIP portable.")
 
     # 1) Sesion de Colab: reutilizar si existe; si no, captarla con colab-grab.
@@ -1587,12 +1606,20 @@ def cmd_up(args):
         emit("GPU_INFO=" + json.dumps(info))
         return 0
 
+    if getattr(args,"drive",False):
+        step("Montando Google Drive. Autoriza el acceso solo si confías en esta VM.")
+        rc,_=run_stream(colab_command(colab,"drivemount","-s",session),env=colab_env())
+        if rc:
+            raise ToolError("No se pudo montar Drive. Desactiva la caché y vuelve a instalar.")
     # 2) Clave SSH (solo si el tunel puede necesitarla).
     identity = None
     if opts["tunnel"] in ("auto", "ssh"):
         identity = ensure_ssh_identity(opts["identity"] or None)
 
     state = _provisional_state(opts, previous)
+    if getattr(args,"secure",False):
+        state.update(secure=True,active=False,tunnel_url=None,client=args.client,configured=opts["configure"],chat_ok=False,tools_ok=False)
+        opts["api_key"] = state["api_key"] = secrets.token_urlsafe(32)
     if identity:
         state["identity"] = str(identity)
     state["gpu_grabbed"] = sessions.get(session, {}).get("hardware") or opts["gpu"]
@@ -1605,6 +1632,7 @@ def cmd_up(args):
     params = {
         "action": "bootstrap",
         "size_gib": getattr(args, "size_gib", None),
+        "drive": getattr(args, "drive", False),
         "repo": opts["repo"],
         "model_file": opts["model_file"],
         "mmproj_file": opts["mmproj_file"],
@@ -1733,13 +1761,15 @@ def cmd_up(args):
                 + "\nLa sesion y el tunel siguen activos. Revisa `colab-t3 logs`, "
                   "o prueba `colab-t3 up --no-smoke` para saltar esta prueba."
             )
+        state["chat_ok"]=True
         ok("Smoke test correcto (" + detail + ").")
     else:
         emit("[--] Smoke test omitido (--no-smoke).")
 
     if getattr(args, "test_tools", False):
         step("Validando herramientas...")
-        emit("TOOLS=" + ("ok" if test_tools(base_url, opts["api_key"], served_id) else "unknown"))
+        state["tools_ok"] = test_tools(base_url, opts["api_key"], served_id)
+        emit("TOOLS=" + ("ok" if state["tools_ok"] else "unknown"))
 
     # 6) Configurar OpenCode.
     if opts["configure"]:
@@ -1750,7 +1780,9 @@ def cmd_up(args):
 
     state["updated_at"] = _utc_now()
     save_state(state)
-    if opts["configure"]:
+    if opts["configure"] and state.get("client")=="OpenCode":
+        ok("OpenCode: opencode run -m "+state["provider"]+"/"+state["alias"]+' "Calcula 17 por 3"')
+    elif opts["configure"]:
         print_t3_instructions(state)
     else:
         ok(f"API disponible en {base_url} | modelo {served_id}")
@@ -1843,6 +1875,21 @@ def cmd_logs(args):
     return 0
 
 
+def cmd_reconnect(args):
+    state = load_state()
+    if not state.get("active") or not state.get("api_key") or state.get("tunnel_mode") != "ssh":
+        raise ToolError("Sin conexión SSH recuperable. Vuelve a seleccionar la GPU y el modelo.")
+    colab = ensure_colab_cli()
+    session = state["session"]
+    if session not in get_sessions(colab):
+        raise ToolError("La VM ya no está disponible.")
+    url, pid = open_ssh_tunnel(state,colab,session,Path(state["identity"]),
+        state["local_port"],state["remote_port"],state["api_key"],state["resolved_model_id"])
+    state.update(tunnel_url=url,tunnel_pid=pid)
+    save_state(state)
+    ok("Túnel SSH comprobado.")
+
+
 def cmd_down(args):
     state = load_state()
     session = args.session or state.get("session") or DEFAULT_SESSION
@@ -1877,6 +1924,23 @@ def cmd_down(args):
         except ToolError as exc:
             warn(str(exc))
 
+    if state.get("secure"):
+        if state.get("configured"):
+            try:
+                path = Path(state["opencode_config"])
+                entry = load_opencode_doc(path).get("providers",{}).get(state["provider"],{})
+                if state.get("api_key") and entry.get("settings",{}).get("apiKey")==state["api_key"]:
+                    update_opencode_provider(path,state["provider"],None,backup_enabled=False)
+                    reload_opencode_service()
+            except (OSError,ToolError) as exc:
+                warn(str(exc))
+        try:
+            import keyring
+            keyring.delete_password("Colab Bridge",session)
+        except Exception:
+            warn("Comprueba el llavero del sistema.")
+        state.pop("credential",None)
+        state.pop("api_key",None)
     state.update({"tunnel_pid": None, "tunnel_url": None, "active": False, "updated_at": _utc_now()})
     save_state(state)
     emit("")
@@ -1935,7 +1999,11 @@ def build_parser():
     p.add_argument("--existing", action="store_true", help="Exigir que la VM siga activa.")
     p.add_argument("--test-tools", action="store_true")
     p.add_argument("--size-gib", type=float)
+    p.add_argument("--secure", action="store_true")
+    p.add_argument("--drive", action="store_true")
+    p.add_argument("--client", default="T3 Code")
     p.set_defaults(func=cmd_up)
+    sub.add_parser("reconnect").set_defaults(func=cmd_reconnect)
     p = sub.add_parser("reserve", help="Reservar y consultar GPU sin instalar modelos.")
     add_up_arguments(p)
     p.set_defaults(func=cmd_up)
