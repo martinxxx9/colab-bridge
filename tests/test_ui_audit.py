@@ -130,3 +130,43 @@ class DesktopRegression(unittest.TestCase):
         for _ in range(3):
             self.app.processEvents()
         self.assertLessEqual(w.body.width(), w.scroll.viewport().width())
+
+    def test_activity_clear_mid_url_and_complete_long_line(self):
+        w = self.window()
+        w.append_log("https://accounts.google.com/auth?")
+        w.clear_log()
+        w.append_log("fixture=value\n" + "x" * 17000 + "\nOK\n")
+        text = w.log.toPlainText()
+        self.assertNotIn("fixture", text)
+        self.assertLess(len(text), 100)
+        self.assertIn("OK", text)
+
+    def test_obsolete_metrics_do_not_reconnect(self):
+        w = self.window()
+        w.page = 2
+        w.polling = True
+        with patch.object(w, "run") as run:
+            for meta in ({"generation": -1}, {"page": 1}):
+                w.metrics(dict(meta, online=False, info={"server_running": True}))
+            run.assert_not_called()
+        self.assertFalse(w.polling)
+        self.assertEqual(w.next_poll, 0)
+
+    def test_busy_close_and_vanished_process(self):
+        w = self.window()
+        w.job = "login"
+        w.proc = Mock(pid=999)
+        w.proc.poll.return_value = None
+        event = Mock()
+        with patch.object(studio.QMessageBox, "question", return_value=studio.QMessageBox.Yes), \
+                patch.object(os, "name", "posix"), \
+                patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+            w.closeEvent(event)
+        event.ignore.assert_called_once()
+
+    def test_second_instance_refused(self):
+        lock_path = str(studio.cli.state_dir() / "studio.lock")
+        first, second = studio.QLockFile(lock_path), studio.QLockFile(lock_path)
+        self.assertTrue(first.tryLock(0))
+        self.addCleanup(first.unlock)
+        self.assertFalse(second.tryLock(0))

@@ -486,5 +486,32 @@ class TestLifecycle(unittest.TestCase):
             self.assertEqual(state["opencode_config"], "test.json")
 
 
+
+class FileRegression(unittest.TestCase):
+    def test_locked_config_preserves_backup_and_unrelated_tmp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "configuraci\u00f3n local.json"
+        original = '{"name": "caf\u00e9"}'.encode("utf-8-sig")
+        path.write_bytes(original)
+        other = path.with_suffix(".json.tmp")
+        other.write_bytes(b"other")
+        with mock.patch.object(ct.os, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+            ct.update_opencode_provider(path, "example", {"name": "fixture"})
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(other.read_bytes(), b"other")
+        self.assertEqual(path.with_suffix(".json.colab-t3.bak").read_bytes(), original)
+        self.assertEqual(len(list(root.iterdir())), 3)
+        ct.update_opencode_provider(path, "example", {"name": "fixture"})
+        self.assertEqual(json.loads(path.read_text("utf8"))["name"], "caf\u00e9")
+
+    def test_log_tail_unicode_blocks_and_invalid_bytes(self):
+        agent = load_agent_module()
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "log"
+        self.assertEqual(agent.tail_file(path), "(sin salida)")
+        line = "\u00f1" * 17000
+        path.write_bytes(b"ignore\r\n" + line.encode() + b"\r\n" + "caf\u00e9".encode("cp1252"))
+        self.assertEqual(agent.tail_file(path, 2), line + "\ncaf\ufffd")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

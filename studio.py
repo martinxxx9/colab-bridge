@@ -460,6 +460,7 @@ class Studio(QWidget):
         self.completed.connect(self.result)
         self.catalog_path = cli.state_dir() / "catalog.json"
         self.remote, self.serial, self.polling = None, 0, False
+        self.poll_generation = 0
         previous = cli.load_state()
         self.session = previous.get("session") or cli.DEFAULT_SESSION
         self.pending = bool(previous.get("active"))
@@ -866,7 +867,8 @@ class Studio(QWidget):
         self.log_pending = lines.pop()
         for line in lines:
             if not self.discard_log_line:
-                self._insert_log_line(self.mask_log(line))
+                self._insert_log_line(self.mask_log(line) if len(line) <= 16384 else
+                                      self.t("[Long line omitted]", "[Línea larga omitida]"))
             self.discard_log_line = False
         if self.discard_log_line or len(self.log_pending) > 16384:
             if not self.discard_log_line:
@@ -896,6 +898,7 @@ class Studio(QWidget):
 
     def clear_log(self):
         self.log.clear()
+        self.discard_log_line |= bool(self.log_pending)
         self.log_pending = ""
 
     def copy_log(self):
@@ -1447,9 +1450,9 @@ class Studio(QWidget):
             return
         self.polling = True
         self.next_poll = time.monotonic() + 60
-        page = self.page
+        page, generation, session = self.page, self.poll_generation, self.session
         def read():
-            data = {}
+            data = {"generation": generation, "page": page}
             exe = cli.colab_exe()
             try:
                 usage = cli.run_capture(cli.colab_command(exe, "usage"), timeout=20, env=cli.colab_env())
@@ -1458,7 +1461,7 @@ class Studio(QWidget):
                 data["usage_unavailable"] = True
             if page in (1, 2):
                 try:
-                    _, _, info = cli.run_remote(cli.REMOTE_AGENT, self.session, {"action": "status"}, exe, timeout=45, echo=False)
+                    _, _, info = cli.run_remote(cli.REMOTE_AGENT, session, {"action": "status"}, exe, timeout=45, echo=False)
                     data["info"] = info or {}
                 except Exception:
                     data["info"] = {}
@@ -1473,6 +1476,10 @@ class Studio(QWidget):
 
     def metrics(self, data):
         self.polling = False
+        if (data.get("generation", self.poll_generation) != self.poll_generation
+                or data.get("page", self.page) != self.page):
+            self.next_poll = 0
+            return
         self.usage_raw = data.get("usage_raw", "")
         self.refresh_balance()
         if self.has_gpu() and "info" in data and not self.job:
@@ -1490,7 +1497,7 @@ class Studio(QWidget):
             self.server_label.setText(self.t("Server connected", "Servidor conectado") if data["online"]
                                       else self.t("Connection not confirmed", "Conexión sin confirmar"))
         info = data.get("info", {})
-        if not data.get("online") and info.get("server_running") and self.prefs.value("reconnect", True, type=bool) and time.monotonic() > self.retry_at:
+        if data.get("online") is False and info.get("server_running") and self.prefs.value("reconnect", True, type=bool) and time.monotonic() > self.retry_at:
             self.retry_at = time.monotonic() + 90
             self.run(["reconnect"])
         if info.get("temperature") is not None:
@@ -1660,6 +1667,7 @@ class Studio(QWidget):
     def run(self, args):
         if self.job:
             return
+        self.poll_generation += 1
         self.job = args[0]
         if self.job in ("reserve", "up", "down"):
             self.recovery_superseded = True
@@ -1893,7 +1901,10 @@ class Studio(QWidget):
                 threading.Thread(target=lambda: cli.run_capture(["taskkill", "/PID", str(pid), "/T", "/F"]), daemon=True).start()
             else:
                 import signal
-                os.killpg(pid, signal.SIGTERM)
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
 
     def closeEvent(self, event):
         if self.job:

@@ -28,8 +28,15 @@ if not RUN.exists():
     import io
     with zipfile.ZipFile(io.BytesIO(data)) as runtime_zip:
         runtime_zip.extractall(RUN)
-if not (RUN/"packages"/"colab_cli").exists():
+stamp = RUN.parent / ".requirements.sha256"
+fingerprint = hashlib.sha256(Path("requirements-win.txt").read_bytes()).hexdigest()
+if (RUN / "packages").exists():
+    if (not stamp.is_file() or stamp.read_text(encoding="ascii") != fingerprint
+            or not (RUN / "packages" / "colab_cli").is_dir()):
+        raise SystemExit("Dependencias incompletas o distintas. Compila en una copia limpia.")
+else:
     subprocess.run([sys.executable,"-m","pip","install","--no-compile","--target",str(RUN/"packages"),"-r","requirements-win.txt"],check=True)
+    stamp.write_text(fingerprint, encoding="ascii")
 (RUN/"python312._pth").write_text("python312.zip\n.\npackages\n..\nimport site\n",encoding="ascii")
 for name in files:
     (OUT/name).parent.mkdir(parents=True,exist_ok=True)

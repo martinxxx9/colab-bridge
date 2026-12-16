@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -300,10 +300,25 @@ def load_state():
         return {}
 
 
+def _replace_json(path, data):
+    # A unique sibling keeps replacement atomic even across CLI processes.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         delete=False) as stream:
+            tmp = Path(stream.name)
+            json.dump(data, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def save_state(state):
     directory = state_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    tmp = state_path().with_name("state.tmp")
     disk = dict(state)
     if disk.get("secure") and disk.get("api_key"):
         try:
@@ -312,8 +327,7 @@ def save_state(state):
             disk["credential"] = disk["session"]
         except Exception as exc:
             raise ToolError("Desbloquea el llavero del sistema o instala keyring.") from exc
-    tmp.write_text(json.dumps(disk, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(str(tmp), str(state_path()))
+    _replace_json(state_path(), disk)
 
 
 def venv_dir():
@@ -492,9 +506,7 @@ def update_opencode_provider(path, provider_id, entry=None, backup_enabled=True)
         except OSError as exc:
             raise ToolError(f"No se pudo respaldar {path}: {exc}") from exc
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    _replace_json(path, doc)
     return True, backup
 
 

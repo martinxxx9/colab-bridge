@@ -113,7 +113,24 @@ def read_text(path):
 
 
 def tail_file(path, lines=40):
-    text = read_text(path)
+    if lines <= 0:
+        return "\n".join(read_text(path).splitlines()[-lines:]) or "(sin salida)"
+    # Read backwards until the first retained line is complete.
+    try:
+        with Path(path).open("rb") as stream:
+            pos = stream.seek(0, 2)
+            chunks = []
+            remaining = lines + 1
+            while pos and remaining > 0:
+                size = min(pos, 16384)
+                pos -= size
+                stream.seek(pos)
+                chunk = stream.read(size)
+                chunks.append(chunk)
+                remaining -= chunk.count(b"\n")
+        text = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
+    except OSError:
+        return "(sin salida)"
     if not text:
         return "(sin salida)"
     return "\n".join(text.splitlines()[-lines:])
