@@ -6,7 +6,7 @@ Run a GGUF model on a Google Colab GPU and use it from your PC. The Windows assi
 
 ![Step-by-step guide in the app](docs/guide.png)
 
-> **Interface, language, and theme:** the app opens by default in **English** and **dark theme**. You can switch to Spanish in **Options → Language → Español** and toggle the theme in **Options → Dark theme**. Light theme screenshot available at `docs/bridge-light.png`.
+> **Interface, language, and theme:** the app opens by default in **English** and **dark theme**. You can choose **Español** or **Galego** in **Options → Language** and toggle the theme in **Options → Dark theme**. Light theme screenshot available at `docs/bridge-light.png`.
 
 ## Windows x64 installation
 
@@ -25,7 +25,7 @@ Download the source code, extract the archive, and run `sh run-bridge.sh` from t
 
 The app guide opens automatically once per local profile, including the first launch after upgrading from an earlier version. To reopen it, click **Step-by-step guide** on any screen and choose from the dropdown:
 
-- **The app · Colab Bridge**: explains how the app itself works, screen by screen (connect Google, choose GPU, model, connection, monitor and release, options and language).
+- **The app · Colab Bridge**: opens at the current step. Click any step to expand its instructions (connect Google, choose GPU, model, connection, monitor and release, options and language).
 - **Connect: T3 Code**, **OpenCode**, **Cline**, **Continue**, **Open WebUI**, **Python**, **curl**, and **OpenAI-compatible API**: steps for each connection, including any manual action each one requires.
 
 The card highlighted with "▶ You are here" shows the step you are on. You can look at another guide without changing your session's target.
@@ -90,7 +90,9 @@ The dashboard queries VRAM, temperature, and usage when the GPU exposes them. Th
 
 On startup, the assistant checks whether it can recover the previous model. If the server is still running and SSH drops, it tries to reconnect without requesting another machine. The Colab session is named `colab-bridge` by default. The **Release GPU** button is enabled only when a VM is actually in use: `colab sessions` is queried at startup and, after canceling a search, it checks whether the VM was actually created. The red **Cancel search** button stops the local wait and checks the real session status.
 
-**Options** lets you disable retries, switch between **English** and **Español**, toggle dark or light theme, update the catalog, and enable **Release GPU on close**. This option requires a normal close with a detected session. If a task is running, cancel it and then confirm shutdown. A computer lock or forced close can leave the session active.
+**Model details** shows the full filename, repository, context limit and estimated VRAM, even for models that do not fit. **More models** lists 11 additional repositories. Available GGUF variants are fetched from Hugging Face when selected. Check the license and compatibility before installation.
+
+**Options** lets you disable retries, choose **English**, **Español** or **Galego**, toggle dark or light theme, update the catalog, and enable **Release GPU on close**. This option requires a normal close with a detected session. If a task is running, cancel it and then confirm shutdown. A computer lock or forced close can leave the session active.
 
 **View activity** opens the **CLI ACTIVITY** console with a dark background, monospaced text, line-type colors (steps, confirmations, and errors), and **Copy** and **Clear** buttons. The console can be shown or hidden without losing its contents and is the recommended way to review what the program is doing.
 

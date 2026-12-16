@@ -9,6 +9,22 @@ from urllib.parse import quote
 from urllib.request import urlopen
 
 
+# Resolve filenames and sizes on demand, like a pasted Hugging Face URL.
+EXTRA_REPOS = (
+    "sergiogmn/Inkling-2-Mini-Cyber-GGUF",
+    "rayanupc/Llama-3.2-3B-Cyber-Abliterated-GGUF",
+    "mradermacher/Qwen3.5-9B-CyberSecurity-Abliterated-i1-GGUF",
+    "mradermacher/GPT-OSS-Cybersecurity-20B-Merged-advanced-abliterated-GGUF",
+    "mradermacher/GPT-OSS-Cybersecurity-20B-Merged-informed-abliterated-GGUF",
+    "IMPERUM/Imperum-CybersecurityLLM-v1.0-GGUF",
+    "unsloth/Qwen3.5-4B-GGUF",
+    "unsloth/Qwen3.5-9B-GGUF",
+    "unsloth/Qwen3.5-27B-GGUF",
+    "unsloth/gpt-oss-20b-GGUF",
+    "unsloth/Qwen3-Coder-Next-GGUF",
+)
+
+
 @dataclass(frozen=True)
 class Model:
     name: str
