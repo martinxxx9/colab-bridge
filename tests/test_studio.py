@@ -341,6 +341,37 @@ class Desktop(unittest.TestCase):
         self.assertIn("Estás aquí", html_es)
         self.assertIn("Elige una tarjeta de GPU", html_es)
 
+    def test_model_details_and_extra_repos(self):
+        w = self.w
+        self.assertFalse(w.login.icon().isNull())
+        self.assertEqual(len(models.EXTRA_REPOS), len(set(models.EXTRA_REPOS)))
+        self.assertFalse(set(models.EXTRA_REPOS).intersection(m.repo for m in models.catalog("Q4_K_M")))
+        w.info = {"gpu_name": "T4", "vram_gib": 15, "free_gib": 14}
+        w.show_page(1)
+        tile = next(t for t in w.tiles if not t.isEnabled())
+        selection = w.selected
+        with patch.object(w, "model_details") as details:
+            tile.info_button.click()
+            details.assert_called_once()
+            self.assertEqual(details.call_args.args[1], 0)
+        self.assertEqual(w.selected, selection)
+        content = w.guide_html("Guide", bridge.app_steps(), 0, expanded=1)
+        self.assertIn('href="step:1"', content)
+        self.assertIn("Billing starts", content)
+        self.assertNotIn("paste the code", content)
+
+    def test_galego(self):
+        w = self.w
+        w.set_language("gl")
+        self.assertEqual(w.prefs.value("lang"), "gl")
+        self.assertIn("Opcións", w.options.text())
+        self.assertEqual(w.category_label("General"), "Xeral")
+        self.assertEqual(bridge.app_steps("gl")[1][0], "Escoller gráfica")
+        for client in bridge.CLIENTS:
+            self.assertEqual(bridge.client_steps(client, "gl")[0][0], "A túa conta")
+            self.assertNotEqual(bridge.client_text(client, "gl"), bridge.client_text(client))
+        w.set_language("en")
+
     def test_api_only(self):
         w = self.w
         w.destination.setCurrentIndex(1)

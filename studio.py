@@ -13,7 +13,7 @@ from pathlib import Path
 from math import cos, tau
 from string import Template
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile
+from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile
 from PySide6.QtGui import (QColor, QDesktopServices, QPainter, QPen, QPolygonF, QTextCursor, QIcon,
                            QImage, QTextCharFormat, QActionGroup)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFrame, QGridLayout,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFram
 import colab_t3 as cli
 import models
 import bridge
+import galician
 
 ROOT = Path(__file__).resolve().parent
 PY = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
@@ -387,7 +388,7 @@ class Tile(QPushButton):
             font.setBold(bold)
             p.setFont(font)
             p.setPen(QColor(tint))
-            p.drawText(18, y, p.fontMetrics().elidedText(text, Qt.ElideRight, self.width() - (58 if y == 32 else 34)))
+            p.drawText(18, y, p.fontMetrics().elidedText(text, Qt.ElideRight, self.width() - (58 if y == 31 else 34)))
         if self.bars:
             p.setPen(Qt.NoPen)
             width = (self.width() - 36) / 12
@@ -421,7 +422,7 @@ class Studio(QWidget):
         super().__init__()
         self.prefs = QSettings(str(cli.state_dir() / "studio.ini"), QSettings.IniFormat)
         lang = str(self.prefs.value("lang", "en") or "en").lower()
-        self.lang = lang if lang in ("en", "es") else "en"
+        self.lang = lang if lang in bridge.LANGUAGES else "en"
         self.dark = self.prefs.value("dark", True, type=bool)
         self.setObjectName("window")
         self.setWindowTitle("Colab Bridge")
@@ -503,6 +504,15 @@ class Studio(QWidget):
         self.back = button(self.t("←  GPUs", "←  Gráficas"), self.back_to_gpu, "flat")
         h.addWidget(self.back)
         self.login = button(self.t("Connect Google", "Conectar Google"), lambda: self.run(["login"]))
+        # Google Identity asset from developers.google.com/static/identity/images/g-logo.png
+        self.login.setIcon(QIcon(str(ROOT / "google-g.png")))
+        self.login.setIconSize(QSize(20, 20))
+        self.login.setStyleSheet("""
+            QPushButton { background: white; color: #202124; border: 1px solid #747775; border-radius: 20px; }
+            QPushButton:hover { background: #edf4ff; border-color: #4285f4; }
+            QPushButton:pressed { background: #d3e3fd; }
+            QPushButton:disabled { background: #dedede; color: #666; }
+        """)
         h.addWidget(self.login)
         self.release = button(self.t("Release GPU", "Liberar GPU"), self.down, "danger")
         h.addWidget(self.release)
@@ -614,16 +624,16 @@ class Studio(QWidget):
             self.probe()
 
     # ------------------------------------------------------------------ i18n y tema
-    def t(self, en, es):
+    def t(self, en, es, gl=None):
+        if self.lang == "gl":
+            return gl if gl is not None else galician.TEXT.get(es, es)
         return es if self.lang == "es" else en
 
     def category_label(self, value):
-        if self.lang == "es":
-            return value
-        return CATEGORY_EN.get(value, value)
+        return self.t(CATEGORY_EN.get(value, value), value)
 
     def set_language(self, code):
-        if code not in ("en", "es") or code == self.lang or self.job:
+        if code not in bridge.LANGUAGES or code == self.lang or self.job:
             return
         self.lang = code
         self.prefs.setValue("lang", code)
@@ -752,7 +762,7 @@ class Studio(QWidget):
             return 2
         return 4 if app else 3
 
-    def guide_html(self, title, steps, active):
+    def guide_html(self, title, steps, active, expanded=None):
         c = colors()
         arrow = "▶ " + self.t("You are here", "Estás aquí")
         cards = []
@@ -762,10 +772,16 @@ class Studio(QWidget):
             bar = c["accent"] if is_active else c["guide_border"]
             badge = (f'<span style="color:{c["accent"]}; font-size:11px; font-weight:700;">&nbsp;&nbsp;{arrow}</span>'
                      if is_active else "")
+            heading = f"{i + 1}. {html.escape(step_title)}"
+            if expanded is not None:
+                marker = "−" if expanded == i else "+"
+                heading = f'<a style="color:{c["guide_text"]}; text-decoration:none" href="step:{i}">{marker} &nbsp; {heading}</a>'
+                if expanded != i:
+                    body = ""
             cards.append(
                 f'<table width="100%" cellspacing="0" cellpadding="12" border="0" bgcolor="{bg}">'
                 f'<tr><td width="4" bgcolor="{bar}"></td><td>'
-                f'<div style="font-size:15px; font-weight:700; color:{c["guide_text"]};">{i + 1}. {html.escape(step_title)}{badge}</div>'
+                f'<div style="font-size:15px; font-weight:700; color:{c["guide_text"]};">{heading}{badge}</div>'
                 f'<div style="font-size:13px; color:{c["guide_muted"]}; margin-top:5px;">{html.escape(body)}</div>'
                 f'</td></tr></table>'
                 f'<p style="margin:0; font-size:9px;">&nbsp;</p>')
@@ -795,19 +811,29 @@ class Studio(QWidget):
         layout.addWidget(picker)
         body = QTextBrowser()
         body.setObjectName("guideBody")
-        body.setOpenExternalLinks(True)
+        body.setOpenLinks(False)
         layout.addWidget(body, 1)
-        def display():
+        def display(index=None, *, expanded=None):
             key = picker.currentData()
             if key == "__app__":
                 steps = bridge.app_steps(self.lang)
                 title = self.t("Using Colab Bridge", "Uso de Colab Bridge")
                 active = self.guide_stage(app=True)
+                if expanded is None:
+                    expanded = active
+                title += self.t(" · Click a step", " · Pulsa un paso")
             else:
                 steps = bridge.client_steps(key, self.lang)
                 title = self.t("Connecting ", "Conectar ") + key
                 active = self.guide_stage()
-            body.setHtml(self.guide_html(title, steps, active))
+            body.setProperty("expanded", expanded)
+            body.setHtml(self.guide_html(title, steps, active, expanded))
+
+        def toggle_step(url):
+            step = int(url.path())
+            display(expanded=-1 if body.property("expanded") == step else step)
+
+        body.anchorClicked.connect(toggle_step)
         picker.currentIndexChanged.connect(display)
         display()
         layout.addWidget(button(self.t("Got it", "Entendido"), dialog.accept, "primary"))
@@ -973,7 +999,8 @@ class Studio(QWidget):
                     QDesktopServices.openUrl(QUrl("https://github.com/" + bridge.REPO + "/releases/latest"))
                 elif QMessageBox.question(self, self.t("New version", "Nueva versión"),
                                           self.t(f"Download and verify {data['tag_name']} into a new folder?",
-                                                 f"¿Descargar y verificar {data['tag_name']} en una carpeta nueva?")) == QMessageBox.Yes:
+                                                 f"¿Descargar y verificar {data['tag_name']} en una carpeta nueva?",
+                                                 f"Descargar e verificar {data['tag_name']} nun cartafol novo?")) == QMessageBox.Yes:
                     self.hint.setText(self.t("Downloading update…", "Descargando actualización…"))
                     self.background("download", lambda: bridge.download(data))
             elif kind == "version-manual":
@@ -1061,7 +1088,7 @@ class Studio(QWidget):
 
     # ------------------------------------------------------------------ páginas
     def gpu_options(self):
-        return [(g[1] if self.lang == "es" else g[0], g[2], g[3]) for g in GPU_OPTIONS]
+        return [(self.t(g[0], g[1]), g[2], g[3]) for g in GPU_OPTIONS]
 
     def intro_hint(self):
         return self.t("First time: connect your Google account. You will need Colab compute units.",
@@ -1174,7 +1201,8 @@ class Studio(QWidget):
             "Autorizarás el acceso en el navegador."))
         l.addWidget(self.drive)
         note = (self.t(f"The session uses units from the moment it is assigned. If the session '{self.session}' already exists, it will be reused.",
-                       f"La sesión consume unidades desde la asignación. Si ya existe la sesión {self.session}, se reutilizará."))
+                       f"La sesión consume unidades desde la asignación. Si ya existe la sesión {self.session}, se reutilizará.",
+                       f"A sesión consume unidades desde a asignación. Se xa existe a sesión {self.session}, reutilizarase."))
         self.session_note = label(note, "small", True)
         l.addWidget(self.session_note)
         self.automatic = QCheckBox(self.t("Auto-install the suggested model", "Instalar solo el modelo sugerido"))
@@ -1195,7 +1223,8 @@ class Studio(QWidget):
                                          "Se probarán A100, H100 y G4 en ese orden. Recibirás una sola GPU."))
         else:
             self.subtitle.setText(self.t(f"A {name} will be requested. We will check the real VRAM before installing.",
-                                         f"Solicitarás una {name}. Comprobaremos la VRAM real antes de instalar."))
+                                         f"Solicitarás una {name}. Comprobaremos la VRAM real antes de instalar.",
+                                         f"Solicitarase unha {name}. Comprobaremos a VRAM real antes de instalar."))
 
     def model_page(self):
         self.selected = None
@@ -1207,7 +1236,7 @@ class Studio(QWidget):
                               self.t("Context", "Contexto"))
         self.category = Select()
         for en, es, value in CATEGORIES:
-            self.category.add_option(en if self.lang != "es" else es, value)
+            self.category.add_option(self.t(en, es), value)
         self.category.setAccessibleName(self.t("Category", "Categoría"))
         self.vision = QCheckBox(self.t("Vision", "Visión"))
         self.vision.setChecked(True)
@@ -1229,10 +1258,16 @@ class Studio(QWidget):
         self.query.setPlaceholderText(self.t("Search Hugging Face or paste a GGUF repository URL",
                                              "Buscar en Hugging Face o pegar URL de repositorio GGUF"))
         self.query.returnPressed.connect(self.lookup)
+        more = button(self.t("More models", "Más modelos"), lambda: None)
+        menu = QMenu(more)
+        for repo in models.EXTRA_REPOS:
+            name = repo.split("/")[1].removesuffix("-GGUF").replace("-", " ")
+            menu.addAction(name, lambda checked=False, r=repo: self.open_repo(r))
+        more.setMenu(menu)
         self.box.addLayout(row(self.query, button(self.t("Search", "Buscar"), self.lookup),
                                button(self.t("Catalog", "Catálogo"), self.reset)))
         self.note = label("", "small", True)
-        self.box.addWidget(self.note)
+        self.box.addLayout(row(self.note, more))
         self.box.addLayout(self.grid)
         for w in [self.quant, self.context, self.category]:
             w.currentIndexChanged.connect(self.refresh)
@@ -1280,6 +1315,10 @@ class Studio(QWidget):
 
     def refresh(self):
         for tile in self.tiles:
+            if hasattr(tile, "info_button"):
+                tile.info_button.hide()
+                self.grid.removeWidget(tile.info_button)
+                tile.info_button.deleteLater()
             self.grid.removeWidget(tile)
             tile.hide()
             tile.deleteLater()
@@ -1326,6 +1365,10 @@ class Studio(QWidget):
                     badge = self.t("Suggested   ·   ", "Sugerido   ·   ") + badge
                 t = Tile(m.name, f"{m.size:.2f} GiB   ·   {self.category_label(m.category)}", badge=badge)
                 t.setEnabled(bool(ctx))
+                t.info_button = button(self.t("Model details", "Ficha del modelo"),
+                                       lambda model=m, context=ctx: self.model_details(model, context))
+                t.info_button.setAccessibleName(t.info_button.text() + " · " + m.name)
+                t.info_button.setToolTip(m.repo + "\n" + m.file)
                 t.clicked.connect(lambda checked=False, n=len(self.tiles), model=m, c=ctx: self.choose(n, model, c))
                 self.tiles.append(t)
             if first:
@@ -1335,6 +1378,38 @@ class Studio(QWidget):
                     "No model fits these settings. Try Auto context, a smaller model or another category.",
                     "Ningún modelo cabe con estos ajustes. Prueba el contexto Auto, un modelo más pequeño u otra categoría."))
         self.reflow()
+
+    def model_details(self, model, ctx):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.t("Model details", "Ficha del modelo"))
+        dialog.resize(min(560, self.width() - 40), 480)
+        layout = QVBoxLayout(dialog)
+        view = QTextBrowser()
+        view.setObjectName("guideBody")
+        vision = bool(model.projection and self.vision.isChecked())
+        fields = [
+            ("Hugging Face", model.repo),
+            (self.t("File", "Archivo"), model.file),
+            (self.t("Weights", "Pesos"), f"{model.size:.2f} GiB"),
+            (self.t("Profile context limit", "Límite de contexto del perfil"), f"{model.limit:,} tokens"),
+            (self.t("Available VRAM", "VRAM disponible"), f"{self.available():.1f} GiB"),
+            (self.t("Estimated VRAM", "VRAM estimada"),
+             f"{model.memory(ctx, vision):.1f} GiB · {ctx:,} tokens" if ctx else
+             self.t("Does not fit or exceeds context", "No cabe o supera el contexto")),
+        ]
+        if model.projection:
+            fields.append((self.t("Vision", "Visión"), model.projection))
+        if not model.quant:
+            fields.append((self.t("External profile", "Perfil externo"),
+                           self.t("Estimated limits. Check compatibility and license.",
+                                  "Límites estimados. Revisa la compatibilidad y la licencia.")))
+        view.setHtml(f"<h2>{html.escape(model.name)}</h2>" + "".join(
+            f"<p><b>{key}</b><br>{html.escape(value)}</p>" for key, value in fields))
+        layout.addWidget(view)
+        layout.addLayout(row(button("Hugging Face ↗", lambda: QDesktopServices.openUrl(
+            QUrl("https://huggingface.co/" + model.repo))),
+            button(self.t("Close", "Cerrar"), dialog.accept, "primary")))
+        dialog.exec()
 
     def open_repo(self, repo):
         self.query.setText(repo)
@@ -1360,7 +1435,11 @@ class Studio(QWidget):
                 direction = QHBoxLayout.Direction
                 self.gpu_cells.setDirection(direction.TopToBottom if compact else direction.LeftToRight)
         for i, t in enumerate(self.tiles):
-            self.grid.addWidget(t, i // cols, i % cols)
+            line = i // cols
+            if hasattr(t, "info_button"):
+                line *= 2
+                self.grid.addWidget(t.info_button, line + 1, i % cols)
+            self.grid.addWidget(t, line, i % cols)
         for i in range(3):
             self.grid.setColumnStretch(i, int(i < cols))
         self.balance.setVisible(self.width() > 880 and bool(self.balance.text()))
@@ -1882,7 +1961,8 @@ class Studio(QWidget):
             return
         if QMessageBox.question(self, self.t("Release GPU", "Liberar GPU"),
                 self.t(f"Stop the session '{self.session}' on Colab? Temporary files on the VM will be lost.",
-                       f"¿Detener la sesión '{self.session}' en Colab? Se perderán los archivos temporales de la VM.")) == QMessageBox.Yes:
+                       f"¿Detener la sesión '{self.session}' en Colab? Se perderán los archivos temporales de la VM.",
+                       f"Deter a sesión '{self.session}' en Colab? Perderanse os ficheiros temporais da VM.")) == QMessageBox.Yes:
             self.run(["down", "--session", self.session])
 
     def stop(self):
