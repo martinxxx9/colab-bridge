@@ -1,0 +1,30 @@
+name: Colab Bridge
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-win.txt
+      - run: python -m pip install -r requirements-win.txt
+      - run: python -m unittest discover -s tests
+        env:
+          BRIDGE_OFFLINE: '1'
+          QT_QPA_PLATFORM: offscreen
+          COLAB_T3_HOME: ${{ runner.temp }}/colab-bridge-test
