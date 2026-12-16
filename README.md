@@ -115,4 +115,8 @@ py -3.12 -m venv .venv
 
 The **Prepare** button installs the client in an isolated environment and downloads [colab-grab](https://github.com/GodGMN/colab-grab) to run from source. The portable version adapts the algorithm to Python. To build the ZIP, run `.\.venv\Scripts\python.exe build_windows.py` with .NET Framework 4 and Internet access. Build in a clean folder with no previous `dist` directory.
 
+## Credits
+
+- GPU reservation logic adapted from [GodGMN/colab-grab](https://github.com/GodGMN/colab-grab) by Sergio, used under the MIT License. See [licenses/colab-grab.txt](licenses/colab-grab.txt).
+
 See the [MIT license](LICENSE) and [third-party notices](THIRD_PARTY.md). Independent project, not affiliated with Google.

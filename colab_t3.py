@@ -952,6 +952,7 @@ def parse_gpus(value):
     return ",".join(dict.fromkeys(parts))
 
 
+# Adapted from GodGMN/colab-grab (MIT, (c) 2026 Sergio) -- see licenses/colab-grab.txt
 def portable_grab(session, gpus, every, max_wait, high_mem):
     """Adaptacion de GodGMN/colab-grab para Windows sin Bash (ver THIRD_PARTY.md)."""
     unit = {"h": 3600, "m": 60, "s": 1}.get(max_wait[-1], 1)
