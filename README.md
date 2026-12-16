@@ -46,7 +46,7 @@ Drive grants access to the VM and uses space in your account. Enable it only if 
 1. Click **Connect Google**, authorize the account in your browser, and paste the code into the assistant's field if prompted.
 2. Choose GPU and connection. The first card tries A100, H100, and G4 in order until it gets a machine. You can request a specific GPU. Extended RAM affects system memory.
 3. Click **Find GPU**. The app opens idle. If the named session already exists, it reuses it. **Billing starts as soon as Colab assigns the machine**, even while you choose the model. While searching, the red **Cancel search** button stops the wait.
-4. The assistant queries the actual VRAM with `nvidia-smi`. Choose a model, quantization, and context. The estimated memory includes weights, cache, and margin. If memory is short, reduce the context or choose a smaller model. The automatic installation checkbox skips this step.
+4. The assistant queries the actual VRAM with `nvidia-smi`. Choose a model, quantization, and context. Enable **Fits in VRAM** to hide models that exceed the selected context limit or available memory. The estimated memory includes weights, cache, and margin. If memory is short, reduce the context or choose a smaller model. The automatic installation checkbox skips this step.
 5. Click **Install and connect**. The VM downloads llama.cpp with CUDA and the weights from Hugging Face. The program starts the server, opens a local SSH tunnel, and tests the chat and a dummy function call. You can see details in **View activity**.
 6. When finished, click **Release GPU** and confirm. Canceling an operation or closing the window can leave the VM running. If shutdown fails, check your sessions in Colab. Releasing the GPU discards the VM's temporary files.
 
@@ -94,7 +94,7 @@ On startup, the assistant checks whether it can recover the previous model. If t
 
 **View activity** opens the **CLI ACTIVITY** console with a dark background, monospaced text, line-type colors (steps, confirmations, and errors), and **Copy** and **Clear** buttons. The console can be shown or hidden without losing its contents and is the recommended way to review what the program is doing.
 
-On startup, GitHub is queried to update the catalog and check for new versions. The local catalog is kept if the connection fails. On Windows, accepting an update downloads, verifies, and extracts the ZIP into a new folder. Close the previous version and open the new executable. On Linux and macOS it checks the new version on GitHub. You can disable both checks in **Options**.
+On startup, GitHub is queried to update the catalog and check for new versions. The local catalog is kept if the connection fails. On Windows, accepting an update downloads, verifies, and extracts the ZIP into a new folder. The temporary ZIP is removed automatically. Close the previous version and open the new executable. On Linux and macOS it checks the new version on GitHub. You can disable both checks in **Options**.
 
 ## Privacy and diagnostics
 
@@ -113,7 +113,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe studio.py
 ```
 
-The **Prepare** button installs the client in an isolated environment and downloads [colab-grab](https://github.com/GodGMN/colab-grab) to run from source. The portable version adapts the algorithm to Python. To build the ZIP, run `.\.venv\Scripts\python.exe build_windows.py` with .NET Framework 4 and Internet access. Build in a clean folder with no previous `dist` directory.
+The **Prepare** button installs the client in an isolated environment and downloads [colab-grab](https://github.com/GodGMN/colab-grab) to run from source. The portable version adapts the algorithm to Python. To build the ZIP, run `.\.venv\Scripts\python.exe build_windows.py` with .NET Framework 4 and Internet access. The Windows ZIP includes only the Qt components needed for the Widgets interface. The build extracts the ZIP and checks that the interface renders and the Colab CLI starts. Build in a clean folder with no previous `dist` directory.
 
 ## Credits
 

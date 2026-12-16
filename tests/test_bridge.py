@@ -1,4 +1,6 @@
+import hashlib
 import io
+from zipfile import ZipFile
 import json
 import os
 import tempfile
@@ -11,6 +13,28 @@ import colab_t3 as cli
 
 
 class Features(unittest.TestCase):
+    def test_update_keeps_only_verified_installation(self):
+        name = "Colab-Bridge-Windows-x64.zip"
+        url = f"https://github.com/{bridge.REPO}/releases/download/v2.0.0/{name}"
+        buf = io.BytesIO()
+        with ZipFile(buf, "w") as archive:
+            archive.writestr("Colab-Bridge/Colab-Bridge.exe", b"fixture")
+        raw = buf.getvalue()
+        asset = dict(name=name, browser_download_url=url, digest="sha256:wrong")
+        release = dict(tag_name="v2.0.0", assets=[asset])
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(bridge, "urlopen", side_effect=lambda *a, **k: io.BytesIO(raw)):
+            with self.assertRaises(ValueError):
+                bridge.download(release)
+            asset["digest"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+            with patch.object(ZipFile, "extractall", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    bridge.download(release)
+            self.assertEqual(list(Path(home).iterdir()), [])
+            root = bridge.download(release)
+            self.assertEqual((root / "Colab-Bridge.exe").read_bytes(), b"fixture")
+            self.assertEqual(list(root.parent.iterdir()), [root])
+
     def test_usage(self):
         self.assertIn("5.0 h", bridge.usage("Current balance: 10 compute units\nUsage rate: 2.00/hr"))
         self.assertNotIn("h de saldo",bridge.usage("Current balance: 10\nUsage rate: 0.00/hr"))

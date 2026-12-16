@@ -3,6 +3,7 @@ import json
 import re
 import hashlib
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import urlopen
@@ -23,7 +24,7 @@ class Model:
         return self.size + max(2.4, self.size * .12) + context * self.kv / 1048576 + (1.2 if vision and self.projection else 0)
 
     def context(self, available, vision=False, requested=0):
-        if self.projection and available < 48 and not requested:
+        if self.projection and available < 48 and not requested and self.limit >= 32768:
             requested = 32768 if self.memory(32768, vision) <= available else 0
         options = [requested] if requested else [131072, 65536, 32768, 16384, 8192, 4096]
         return next((n for n in options if n <= self.limit and self.memory(n, vision) <= available), 0)
@@ -38,9 +39,16 @@ class Model:
                 *(["--mmproj-file", self.projection] if vision and self.projection else ["--no-mmproj"])]
 
 
+@lru_cache(maxsize=4)
+def _catalog_rows(source, mtime_ns, size, inode):
+    # sync_catalog replaces the file atomically. Invalidate even for same-size updates.
+    return json.loads(source.read_text("utf-8-sig"))
+
+
 def catalog(quant, path=None):
     source = path if path and path.is_file() else Path(__file__).with_name("catalog.json")
-    rows = json.loads(source.read_text("utf-8-sig"))
+    stat = source.stat()
+    rows = _catalog_rows(source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
     for name, repo, category, q4, q6, kv, limit, *proj in rows:
         size = q4 if quant == "Q4_K_M" else q6
         if size:

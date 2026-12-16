@@ -1079,6 +1079,7 @@ class Studio(QWidget):
         self.category.setAccessibleName(self.t("Category", "Categoría"))
         self.vision = QCheckBox(self.t("Vision", "Visión"))
         self.vision.setChecked(True)
+        self.fits_only = QCheckBox(self.t("Fits in VRAM", "Cabe en VRAM"))
         filters = QGridLayout()
         filters.setHorizontalSpacing(10)
         filters.setVerticalSpacing(10)
@@ -1087,6 +1088,7 @@ class Studio(QWidget):
         filters.addWidget(self.vision, 0, 2)
         filters.addWidget(label(self.t("Context", "Contexto"), "section"), 1, 0, Qt.AlignLeft)
         filters.addWidget(self.context, 1, 1, Qt.AlignLeft)
+        filters.addWidget(self.fits_only, 1, 2)
         filters.setColumnStretch(0, 1)
         filters.setColumnStretch(1, 1)
         filters.setColumnStretch(2, 0)
@@ -1103,6 +1105,7 @@ class Studio(QWidget):
         for w in [self.quant, self.context, self.category]:
             w.currentIndexChanged.connect(self.refresh)
         self.vision.toggled.connect(self.refresh)
+        self.fits_only.toggled.connect(self.refresh)
         self.refresh()
 
     def available(self):
@@ -1155,7 +1158,9 @@ class Studio(QWidget):
                          if not self.remote else
                          self.t("External results, unverified. Only public single-file GGUF repos. Check the license before installing.",
                                 "Resultados externos sin validar. Solo GGUF públicos de un archivo. Revisa la licencia antes de instalar."))
-        if self.remote and isinstance(self.remote[0], str):
+        browsing_repos = bool(self.remote and isinstance(self.remote[0], str))
+        self.fits_only.setEnabled(not browsing_repos)
+        if browsing_repos:
             for repo in self.remote:
                 t = Tile(repo.split("/")[-1], repo.split("/")[0], badge=self.t("View files  →", "Ver archivos  →"))
                 t.clicked.connect(lambda checked=False, r=repo: self.open_repo(r))
@@ -1172,6 +1177,8 @@ class Studio(QWidget):
                     continue
                 requested = 0 if not self.context.currentIndex() else int(self.context.currentText())
                 ctx = m.context(self.available(), self.vision.isChecked(), requested)
+                if not ctx and self.fits_only.isChecked():
+                    continue
                 badge = (self.t("Does not fit or exceeds context", "No cabe o supera el contexto") if not ctx else
                          f"{ctx:,} tokens" + (self.t("   ·   Vision", "   ·   Visión") if m.projection and self.vision.isChecked() else ""))
                 if ctx and first is None and not self.remote:
@@ -1183,6 +1190,10 @@ class Studio(QWidget):
                 self.tiles.append(t)
             if first:
                 self.choose(*first)
+            if not any(tile.isEnabled() for tile in self.tiles):
+                self.hint.setText(self.t(
+                    "No model fits these settings. Try Auto context, a smaller model or another category.",
+                    "Ningún modelo cabe con estos ajustes. Prueba el contexto Auto, un modelo más pequeño u otra categoría."))
         self.reflow()
 
     def open_repo(self, repo):

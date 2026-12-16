@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from urllib.request import urlopen
@@ -152,16 +153,20 @@ def download(release):
     url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
     if asset["browser_download_url"] != url or not asset.get("digest"):
         raise ValueError("Paquete sin verificación")
-    folder = Path(tempfile.mkdtemp(prefix="ColabBridge-", dir=Path.home()))
-    target = folder / name
     digest = hashlib.sha256()
-    with urlopen(url, timeout=60) as response, target.open("wb") as out:
-        while chunk := response.read(1048576):
-            digest.update(chunk)
-            out.write(chunk)
-    if "sha256:" + digest.hexdigest() != asset["digest"]:
-        target.unlink()
-        raise ValueError("SHA-256 incorrecto")
-    with ZipFile(target) as z:
-        z.extractall(folder)
+    with tempfile.TemporaryFile() as out:
+        with urlopen(url, timeout=60) as response:
+            while chunk := response.read(1048576):
+                digest.update(chunk)
+                out.write(chunk)
+        if "sha256:" + digest.hexdigest() != asset["digest"]:
+            raise ValueError("SHA-256 incorrecto")
+        with ZipFile(out) as z:
+            z.getinfo("Colab-Bridge/Colab-Bridge.exe")
+            folder = Path(tempfile.mkdtemp(prefix="ColabBridge-", dir=Path.home()))
+            try:
+                z.extractall(folder)
+            except Exception:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise
     return folder / "Colab-Bridge"

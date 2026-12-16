@@ -146,12 +146,13 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
     """Peticion HTTP local. Devuelve (status|None, body|None, raw)."""
     headers = {}
     data = None
-    if api_key:
-        headers["Authorization"] = "Bearer " + api_key
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    if api_key:
+        # La clave pertenece al endpoint original, nunca al destino de una redirección.
+        req.add_unredirected_header("Authorization", "Bearer " + api_key)
     opener = LOCAL_OPENER if ("127.0.0.1" in url or "localhost" in url) else urllib.request.build_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:

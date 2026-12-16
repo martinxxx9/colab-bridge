@@ -327,6 +327,28 @@ class Desktop(unittest.TestCase):
         self.assertEqual(w.category.currentText(), "Programación")
         self.assertEqual(w.selected[0].category, w.category.currentData())
 
+    def test_vram_filter(self):
+        w = self.w
+        w.info = dict(gpu_name="Tesla T4", free_gib=14.56, vram_gib=15)
+        w.show_page(1)
+        count = sum(tile.isEnabled() for tile in w.tiles)
+        self.assertGreater(count, 0)
+        self.assertLess(count, len(w.tiles))
+        w.fits_only.setChecked(True)
+        self.assertEqual(len(w.tiles), count)
+        self.assertTrue(all(tile.isEnabled() for tile in w.tiles))
+        self.assertTrue(w.tiles[0].isChecked())
+        w.info["free_gib"] = 0.1
+        w.refresh()
+        self.assertFalse(w.tiles)
+        self.assertFalse(w.action.isEnabled())
+        self.assertIn("Auto", w.hint.text())
+        w.results(w.serial, ["example/model"])
+        self.assertFalse(w.fits_only.isEnabled())
+        self.assertEqual(len(w.tiles), 1)
+        w.reset()
+        self.assertTrue(w.fits_only.isEnabled())
+
     def test_flow(self):
         w = self.w
         w.install_auto = False

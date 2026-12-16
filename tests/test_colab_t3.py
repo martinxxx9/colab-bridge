@@ -243,7 +243,11 @@ class _FakeLlama(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path in ("/health", "/v1/health"):
+        if self.path == "/v1/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/v1/models")
+            self.end_headers()
+        elif self.path in ("/health", "/v1/health"):
             self._send(200, {"status": "ok"})
         elif self.path == "/v1/models":
             if self.headers.get("Authorization") != "Bearer " + self.api_key:
@@ -292,6 +296,12 @@ class TestHttpChecks(unittest.TestCase):
     def test_check_endpoint_wrong_key_or_model(self):
         self.assertFalse(ct.check_endpoint(self.base, "mala", "qwen4-35b-a3b-cyber")["ok"])
         self.assertFalse(ct.check_endpoint(self.base, "secret", "otro-modelo")["ok"])
+
+    def test_redirect_does_not_forward_api_key(self):
+        for client in (ct, load_agent_module()):
+            with self.subTest(client=client.__name__):
+                self.assertEqual(client.http_json(self.base + "/models", "secret")[0], 200)
+                self.assertEqual(client.http_json(self.base + "/redirect", "secret")[0], 401)
 
     def test_smoke_chat(self):
         good, detail = ct.smoke_chat(self.base, "secret", "qwen4-35b-a3b-cyber")

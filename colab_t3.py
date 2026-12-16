@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -573,12 +573,13 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
     """Devuelve (status|None, data|None, raw_text)."""
     headers = {}
     data = None
-    if api_key:
-        headers["Authorization"] = "Bearer " + api_key
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    if api_key:
+        # La clave pertenece al endpoint original, nunca al destino de una redirección.
+        req.add_unredirected_header("Authorization", "Bearer " + api_key)
     handlers = []
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     if host in ("127.0.0.1", "localhost", "::1"):
