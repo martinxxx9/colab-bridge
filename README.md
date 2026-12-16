@@ -23,7 +23,7 @@ Download the source code, extract the archive, and run `sh run-bridge.sh` from t
 
 ## Step-by-step guide
 
-Click **Step-by-step guide** on any screen and choose from the dropdown:
+The app guide opens automatically once per local profile, including the first launch after upgrading from an earlier version. To reopen it, click **Step-by-step guide** on any screen and choose from the dropdown:
 
 - **The app · Colab Bridge**: explains how the app itself works, screen by screen (connect Google, choose GPU, model, connection, monitor and release, options and language).
 - **Connect: T3 Code**, **OpenCode**, **Cline**, **Continue**, **Open WebUI**, **Python**, **curl**, and **OpenAI-compatible API**: steps for each connection, including any manual action each one requires.

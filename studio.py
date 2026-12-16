@@ -669,6 +669,10 @@ class Studio(QWidget):
                 f'<div style="font-size:19px; font-weight:700; color:{c["guide_hi"]}; margin-bottom:10px;">{html.escape(title)}</div>'
                 + "".join(cards) + "</body></html>")
 
+    def show_first_run_guide(self):
+        if self.isVisible() and not self.prefs.value("app_guide_seen", False, type=bool):
+            self.guide()
+
     def guide(self):
         dialog = QDialog(self)
         dialog.setWindowTitle(self.t("Step-by-step guide · Where you step in", "Guía paso a paso · Cuándo intervienes tú"))
@@ -703,6 +707,8 @@ class Studio(QWidget):
         picker.currentIndexChanged.connect(display)
         display()
         layout.addWidget(button(self.t("Got it", "Entendido"), dialog.accept, "primary"))
+        self.prefs.setValue("app_guide_seen", True)
+        self.prefs.sync()
         dialog.exec()
 
     def background(self, kind, fn):
@@ -1774,6 +1780,7 @@ def main():
         return 0
     window = Studio()
     window.show()
+    QTimer.singleShot(0, window.show_first_run_guide)
     return app.exec()
 
 

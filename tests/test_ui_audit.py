@@ -33,6 +33,20 @@ class DesktopRegression(unittest.TestCase):
         self.addCleanup(w.timer.stop)
         return w
 
+    def test_first_run_guide_only_once_per_profile(self):
+        with patch.object(studio.QDialog, "exec", return_value=0) as opened:
+            first = self.window()
+            first.show_first_run_guide()
+            opened.assert_called_once()
+            picker = first.findChild(studio.QDialog).findChild(studio.Select)
+            self.assertEqual(picker.currentData(), "__app__")
+            first.hide()
+            second = self.window()
+            second.show_first_run_guide()
+            opened.assert_called_once()
+            second.help_btn.click()
+            self.assertEqual(opened.call_count, 2)
+
     def test_chat_submission_history_and_errors(self):
         w = self.window()
         w.connection = {"resolved_model_id": "test"}
