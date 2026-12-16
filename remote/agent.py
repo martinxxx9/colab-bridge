@@ -762,6 +762,27 @@ def action_cloudflared(params):
 # status / logs / stop
 # ---------------------------------------------------------------------------
 
+def vm_resources():
+    resources = {}
+    try:
+        memory = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in ("MemTotal", "MemAvailable"):
+                memory[key] = int(value.split()[0])
+        total = memory["MemTotal"]
+        available = memory["MemAvailable"]
+        resources.update(ram_total=total * 1024, ram_used=(total - available) * 1024)
+    except (OSError, KeyError, ValueError, IndexError):
+        pass
+    try:
+        disk = shutil.disk_usage("/content")
+        resources.update(disk_total=disk.total, disk_used=disk.used)
+    except OSError:
+        pass
+    return resources
+
+
 def action_status(params):
     gpu = None
     gpu_error = None
@@ -778,6 +799,7 @@ def action_status(params):
     alive, health_status, _body = server_health(port)
     ids = served_model_ids(port, api_key) if alive else []
     return {
+        **vm_resources(),
         "action": "status",
         "gpu_name": gpu["name"] if gpu else None,
         "vram_gib": round(gpu["vram_mib"] / 1024.0, 1) if gpu else None,

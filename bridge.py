@@ -104,13 +104,21 @@ def app_guide(stage, lang="en"):
                        for i, (title, body) in enumerate(steps))
 
 
-def usage(text, lang="en"):
-    balance = re.search(r"balance:\s*([\d.]+)", text, re.I)
-    rate = re.search(r"usage rate:\s*([\d.]+)", text, re.I)
+def usage(text, lang="en", *, compact=False):
+    balance = re.search(r"balance:\s*(\d+(?:\.\d+)?)(?![\d.])", text, re.I)
+    rate = re.search(r"usage rate:\s*(\d+(?:\.\d+)?)(?![\d.])", text, re.I)
     if not balance:
         return ""
     units = float(balance[1])
     cost = float(rate[1]) if rate else 0
+    if compact:
+        suffix = " unidades" if lang == "es" else " units"
+        result = f"{units:.2f}{suffix}"
+        if rate:
+            result += f"   ·   {cost:g}{suffix}/h"
+            if not re.search(r"Active assignments:\s*1\b", text, re.I):
+                result += " total"
+        return result
     if lang == "es":
         return f"{units:.2f} unidades" + (f"   ·   {cost:g}/h   ·   ≈ {units/cost:.1f} h de saldo" if cost else "")
     return f"{units:.2f} units" + (f"   ·   {cost:g}/h   ·   ≈ {units/cost:.1f} h left" if cost else "")

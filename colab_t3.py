@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 

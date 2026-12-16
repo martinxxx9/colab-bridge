@@ -17,7 +17,7 @@ from PySide6.QtGui import (QColor, QDesktopServices, QPainter, QPen, QPolygonF, 
                            QImage, QTextCharFormat, QActionGroup)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFrame, QGridLayout,
     QVBoxLayout, QHBoxLayout, QComboBox, QCheckBox, QLineEdit, QPlainTextEdit, QTextEdit, QProgressBar,
-    QScrollArea, QMessageBox, QFileDialog, QSizePolicy, QDialog, QTextBrowser, QMenu)
+    QScrollArea, QMessageBox, QFileDialog, QSizePolicy, QDialog, QTextBrowser, QMenu, QWidgetAction)
 import colab_t3 as cli
 import models
 import bridge
@@ -438,6 +438,28 @@ class Studio(QWidget):
         self.balance = label("", "balance")
         self.balance.hide()
         h.addWidget(self.balance)
+        self.vm = QPushButton("VM")
+        self.vm.setCursor(Qt.PointingHandCursor)
+        self.vm.setMinimumWidth(72)
+        self.vm_menu = QMenu(self.vm)
+        self.vm.setMenu(self.vm_menu)
+        card, rows = panel()
+        card.setMinimumWidth(310)
+        self.vm_title = label("", "strong")
+        rows.addWidget(self.vm_title)
+        self.vm_rows = {}
+        for key in ("GPU", "VRAM", "RAM", "Disk"):
+            caption, bar = label(""), QProgressBar()
+            bar.setTextVisible(False)
+            rows.addWidget(caption)
+            rows.addWidget(bar)
+            self.vm_rows[key] = caption, bar
+        item = QWidgetAction(self.vm_menu)
+        item.setDefaultWidget(card)
+        self.vm_menu.addAction(item)
+        self.vm_refresh = self.vm_menu.addAction("")
+        self.vm_refresh.triggered.connect(self.poll)
+        h.addWidget(self.vm)
         self.back = button(self.t("←  GPUs", "←  Gráficas"), self.back_to_gpu, "flat")
         h.addWidget(self.back)
         self.login = button(self.t("Connect Google", "Conectar Google"), lambda: self.run(["login"]))
@@ -560,7 +582,41 @@ class Studio(QWidget):
         self.prefs.sync()
         self.apply_language()
 
+    def update_vm(self, info):
+        self.vm.setToolTip(self.t("VM resources", "Recursos de la VM"))
+        self.vm_refresh.setText(self.t("Refresh", "Actualizar"))
+        self.vm_title.setText(info.get("gpu_name") or self.t("VM resources", "Recursos de la VM"))
+        for key, (caption, bar) in self.vm_rows.items():
+            name = self.t("Local disk", "Disco local") if key == "Disk" else key
+            try:
+                if key == "GPU":
+                    used, total = float(info["utilization"]), 100
+                    detail = f"{used:g} %"
+                else:
+                    if key == "VRAM":
+                        total = info["vram_gib"]
+                        used = max(0, total - info["free_gib"])
+                    else:
+                        total = info[key.lower() + "_total"] / 2**30
+                        used = info[key.lower() + "_used"] / 2**30
+                    detail = f"{used:.1f} / {total:.1f} GiB"
+                percent = round(100 * used / total)
+            except (KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError):
+                detail, percent = "—", 0
+            caption.setText(f"{name}    {detail}")
+            bar.setAccessibleName(name)
+            bar.setValue(min(100, max(0, percent)))
+            bar.setVisible(detail != "—")
+
+    def refresh_balance(self):
+        self.balance.setText(bridge.usage(getattr(self, "usage_raw", ""), self.lang, compact=True))
+        self.balance.setToolTip(self.t("Hourly usage across all Colab sessions",
+                                       "Consumo por hora de todas las sesiones de Colab"))
+        self.balance.setVisible(self.width() > 880 and bool(self.balance.text()))
+
     def apply_language(self):
+        self.update_vm(self.info or {})
+        self.refresh_balance()
         self.back.setText(self.t("←  GPUs", "←  Gráficas"))
         self.release.setText(self.t("Release GPU", "Liberar GPU"))
         self.login.setText(self.t("Google connected", "Google conectado") if self.google_connected
@@ -964,6 +1020,7 @@ class Studio(QWidget):
     def show_page(self, page):
         self.serial += 1
         self.page = page
+        self.update_vm(self.info or {})
         self.tiles = []
         self.alert.hide()
         self.body = QWidget()
@@ -1349,18 +1406,16 @@ class Studio(QWidget):
             exe = cli.colab_exe()
             try:
                 usage = cli.run_capture(cli.colab_command(exe, "usage"), timeout=20, env=cli.colab_env())
-                data["usage"] = bridge.usage(usage.stdout, self.lang)
-                m = re.search(r"balance:\s*([\d.]+)", usage.stdout)
-                if m:
-                    data["balance"] = m[1]
+                data["usage_raw"] = usage.stdout
             except (OSError, subprocess.SubprocessError, cli.ToolError, ValueError):
                 data["usage_unavailable"] = True
-            if page == 2:
+            if page in (1, 2):
                 try:
                     _, _, info = cli.run_remote(cli.REMOTE_AGENT, self.session, {"action": "status"}, exe, timeout=45, echo=False)
                     data["info"] = info or {}
                 except Exception:
                     data["info"] = {}
+            if page == 2:
                 try:
                     st = cli.load_state()
                     data["online"] = bool(st.get("tunnel_url") and cli.check_endpoint(st["tunnel_url"], st["api_key"], st["alias"])["ok"])
@@ -1371,14 +1426,16 @@ class Studio(QWidget):
 
     def metrics(self, data):
         self.polling = False
-        if data.get("balance"):
-            self.balance.setText(data["balance"] + self.t(" units", " unidades"))
-            self.balance.setVisible(self.width() > 880)
+        self.usage_raw = data.get("usage_raw", "")
+        self.refresh_balance()
+        if self.has_gpu() and "info" in data and not self.job:
+            self.update_vm(data["info"])
         if self.page != 2 or self.job:
             return
-        if data.get("usage"):
-            self.cost.setText(data["usage"] + " · " + self.t("account estimate", "estimación de la cuenta"))
-        elif data.get("usage_unavailable"):
+        usage = bridge.usage(self.usage_raw, self.lang)
+        if usage:
+            self.cost.setText(usage + " · " + self.t("account estimate", "estimación de la cuenta"))
+        else:
             self.cost.setText(self.t("Usage unavailable", "Consumo no disponible"))
         if "online" in data:
             self.subtitle.setText((self.selected[0].name if self.selected else "Colab Bridge") if data["online"]
@@ -1416,8 +1473,8 @@ class Studio(QWidget):
         elif self.page == 2 and hasattr(self, "elapsed"):
             secs = int(time.monotonic() - (self.started or time.monotonic()))
             self.elapsed.setText(f"{self.t('Time since detection', 'Tiempo desde la detección')}   {secs // 3600:02}:{secs // 60 % 60:02}:{secs % 60:02}    ·    {self.speed_text()}")
-            if time.monotonic() >= self.next_poll:
-                self.poll()
+        if self.page in (1, 2) and time.monotonic() >= self.next_poll:
+            self.poll()
 
     # ------------------------------------------------------------------ acciones
     def set_reserved(self, value):
@@ -1524,6 +1581,8 @@ class Studio(QWidget):
         self.back.setEnabled(not busy)
         self.body.setEnabled(not busy)
         self.login.setEnabled(not busy)
+        self.vm.setVisible(self.has_gpu())
+        self.vm_refresh.setEnabled(not busy and self.page in (1, 2))
         self.release.setEnabled(not busy and self.has_gpu())
         self.release.setToolTip(self.t("Stop the Colab VM and release the GPU", "Detener la VM de Colab y liberar la GPU")
                                 if self.has_gpu() else self.t("No GPU in use", "No hay ninguna GPU en uso"))
@@ -1695,6 +1754,7 @@ class Studio(QWidget):
                                   "No se pudo leer la GPU. Comprueba la sesión o libérala."))
                 return
             self.info = json.loads(rows[-1])
+            self.update_vm(self.info)
             self.started = time.monotonic()
             self.show_page(1)
             if self.install_auto and self.selected:
@@ -1714,7 +1774,10 @@ class Studio(QWidget):
             if self.exit_after_down:
                 self.close()
                 return
+            self.usage_raw = ""
+            self.refresh_balance()
             self.show_page(0)
+            self.poll()
             self.hint.setText(self.t("Session stopped on Colab.", "Sesión detenida en Colab."))
         elif job == "reconnect":
             self.hint.setText(self.t("Tunnel restored.", "Túnel recuperado."))

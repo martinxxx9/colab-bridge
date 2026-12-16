@@ -11,6 +11,13 @@ import models
 
 
 class Logic(unittest.TestCase):
+    def test_hourly_balance(self):
+        raw = "Current balance: 12.50 compute units\nUsage rate: 3.25/hr\nActive assignments: "
+        self.assertEqual(bridge.usage(raw + "1", "es", compact=True), "12.50 unidades   ·   3.25 unidades/h")
+        self.assertIn("3.25 units/h total", bridge.usage(raw + "2", compact=True))
+        self.assertEqual(bridge.usage("balance: 0", compact=True), "0.00 units")
+
+
     def test_reserve_does_not_install(self):
         with patch.object(cli, "PORTABLE", True), patch.object(cli, "ensure_colab_cli"), \
              patch.object(cli, "get_sessions", side_effect=[{}, {"colab-bridge": {"hardware": "G4"}}]), \
@@ -99,6 +106,17 @@ class Desktop(unittest.TestCase):
         self.w.poll = Mock()
         self.w.show()
         self.addCleanup(self.w.hide)
+
+    def test_vm_resources(self):
+        from remote import agent
+        with patch.object(agent.Path, "read_text", return_value="MemTotal: 4194304 kB\nMemAvailable: 1048576 kB"), \
+                patch.object(agent.shutil, "disk_usage", return_value=Mock(total=10 << 30, used=2 << 30)):
+            data = agent.vm_resources()
+        w = self.w
+        w.update_vm(dict(data, utilization="42", vram_gib=40, free_gib=20))
+        self.assertEqual([bar.value() for _, bar in w.vm_rows.values()], [42, 50, 75, 20])
+        w.update_vm({})
+        self.assertTrue(all(bar.isHidden() for _, bar in w.vm_rows.values()))
 
     def test_late_tick_and_usage_timeout(self):
         import subprocess
