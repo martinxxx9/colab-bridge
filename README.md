@@ -25,7 +25,7 @@ Download the source code, extract the archive, and run `sh run-bridge.sh` from t
 
 The app guide opens automatically once per local profile, including the first launch after upgrading from an earlier version. To reopen it, click **Step-by-step guide** on any screen and choose from the dropdown:
 
-- **The app · Colab Bridge**: opens at the current step. Click any step to expand its instructions (connect Google, choose GPU, model, connection, monitor and release, options and language).
+- **The app · Colab Bridge**: opens at the current step with every section already expanded, so no extra clicks are needed to read the instructions (connect Google, choose GPU, model, connection, monitor and release, options and language).
 - **Connect: T3 Code**, **OpenCode**, **Cline**, **Continue**, **Open WebUI**, **Python**, **curl**, and **OpenAI-compatible API**: steps for each connection, including any manual action each one requires.
 
 The card highlighted with "▶ You are here" shows the step you are on. You can look at another guide without changing your session's target.
@@ -88,7 +88,7 @@ Both examples prompt for the model ID and key interactively and send an arithmet
 
 The dashboard queries VRAM, temperature, and usage when the GPU exposes them. The speed reflects the last measured generation. **Test chat** sends messages to the model and keeps up to six exchanges in memory for context. The balance and rate belong to the entire account. Estimated hours depend on current usage and do not guarantee the VM's duration.
 
-On startup, the assistant checks whether it can recover the previous model. If the server is still running and SSH drops, it tries to reconnect without requesting another machine. The Colab session is named `colab-bridge` by default. The **Release GPU** button is enabled only when a VM is actually in use: `colab sessions` is queried at startup and, after canceling a search, it checks whether the VM was actually created. The red **Cancel search** button stops the local wait and checks the real session status.
+On startup, the assistant checks whether it can recover the previous model. If the server is still running and SSH drops, it tries to reconnect without requesting another machine. The Colab session is named `colab-bridge` by default. The **Release GPU** button is enabled only when a VM is actually in use: `colab sessions` is queried at startup and, after canceling a search, it checks whether the VM was actually created. The red **Cancel search** button stops the local wait and checks the real session status. While a search is running, the selected GPU card stays highlighted and the card currently being requested shows a **SEARCHING…** marker. GPU capacity requests repeat in rounds every 60–90 seconds (60 s base plus up to 50 % random jitter); 60 s is the courtesy floor set by `colab-grab` and the app never goes below it. During the search **Options** remains available for theme, language, catalog, and update checks; direct CLI actions (Status, Logs, etc.) are disabled until the job ends.
 
 **Model details** shows the full filename, repository, context limit and estimated VRAM, even for models that do not fit. **More models** lists 11 additional repositories. Available GGUF variants are fetched from Hugging Face when selected. Check the license and compatibility before installation.
 

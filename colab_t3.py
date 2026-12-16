@@ -40,6 +40,12 @@ REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
 DEFAULT_SESSION = "colab-bridge"
 DEFAULT_GPU = "A100,H100,G4"
+# colab-grab fija 60 s como suelo de cortesia (con jitter de hasta +50 %).
+# Usamos 60 s como base por defecto (rondas de 60-90 s) en vez de los 90 s
+# historicos, sin bajar nunca del suelo.
+MIN_EVERY = 60
+DEFAULT_EVERY = 60
+LEGACY_DEFAULT_EVERY = 90
 VALID_GPUS = ("T4", "L4", "G4", "H100", "A100")
 # Alias para pedir las tres GPU grandes en un solo --gpu. Colab puede asignar
 # una GPU distinta de la solicitada (p. ej. responder a G4 con una A100/H100).
@@ -1004,8 +1010,8 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
 
 def grab_gpu(session, gpus, every, max_wait, high_mem):
     """Ejecuta el colab-grab de GodGMN para conseguir la GPU."""
-    if every < 60:
-        raise ToolError("--every debe ser >= 60 segundos (limite de cortesia de colab-grab).")
+    if every < MIN_EVERY:
+        raise ToolError(f"--every debe ser >= {MIN_EVERY} segundos (limite de cortesia de colab-grab).")
     if PORTABLE or os.name!="nt":
         return portable_grab(session, gpus, every, max_wait, high_mem)
     bash = find_bash()
@@ -1284,9 +1290,15 @@ def resolve_up_options(args, previous):
         f"Qwen4 35B A3B Cyber {quant} (Colab A100)" if repo == DEFAULT_REPO else f"{alias} (Colab A100)"
     )
     gpu = parse_gpus(args.gpu if args.gpu is not None else (base.get("gpu") or DEFAULT_GPU))
-    every = int(args.every) if args.every is not None else int(base.get("every") or 90)
-    if every < 60:
-        raise ToolError("--every debe ser >= 60 segundos (limite de cortesia de colab-grab).")
+    if args.every is not None:
+        every = int(args.every)
+    elif base.get("every") not in (None, "") and int(base.get("every")) != LEGACY_DEFAULT_EVERY:
+        every = int(base["every"])
+    else:
+        # Estado nuevo o guardado con el antiguo valor por defecto (90 s).
+        every = DEFAULT_EVERY
+    if every < MIN_EVERY:
+        raise ToolError(f"--every debe ser >= {MIN_EVERY} segundos (limite de cortesia de colab-grab).")
     max_wait = str(args.max_wait or base.get("max_wait") or "3h")
     if not re.fullmatch(r"\d+[hms]?", max_wait):
         raise ToolError("--max-wait debe tener el formato 30m, 2h o 5400s (por ejemplo).")
@@ -1976,7 +1988,8 @@ def add_up_arguments(parser):
     parser.add_argument("--gpu", "--gpus", dest="gpu", default=None,
                         help=("GPU o lista ordenada separada por comas; alias 'premium' = A100,H100,G4 "
                               f"(por defecto {DEFAULT_GPU})."))
-    parser.add_argument("--every", type=int, default=None, help="Segundos entre reintentos de colab-grab (min. 60, por defecto 90).")
+    parser.add_argument("--every", type=int, default=None,
+                        help=f"Segundos base entre reintentos de colab-grab (min. {MIN_EVERY}, por defecto {DEFAULT_EVERY}; se suma hasta un 50 % aleatorio).")
     parser.add_argument("--max-wait", default=None, help="Tiempo maximo esperando GPU: 30m, 2h, 5400s (por defecto 3h).")
     parser.add_argument("--high-mem", action="store_true", help="Pasar --high-mem a colab new (requiere entitlement).")
     parser.add_argument("--repo", default=None, help=f"Repo GGUF en Hugging Face (por defecto {DEFAULT_REPO}).")

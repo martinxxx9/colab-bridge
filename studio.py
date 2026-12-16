@@ -15,7 +15,7 @@ from string import Template
 
 from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile
 from PySide6.QtGui import (QColor, QDesktopServices, QPainter, QPen, QPolygonF, QTextCursor, QIcon,
-                           QImage, QTextCharFormat, QActionGroup)
+                           QImage, QPixmap, QTextCharFormat, QActionGroup)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFrame, QGridLayout,
     QVBoxLayout, QHBoxLayout, QComboBox, QCheckBox, QLineEdit, QPlainTextEdit, QTextEdit, QProgressBar,
     QScrollArea, QMessageBox, QFileDialog, QSizePolicy, QDialog, QTextBrowser, QMenu, QWidgetAction)
@@ -116,8 +116,7 @@ QLabel { background: transparent; }
 QLabel#brand { font-size: 20px; font-weight: 700; color: $strong; }
 QLabel#title { font-size: 30px; font-weight: 700; color: $strong; }
 QLabel#section { font-size: 15px; font-weight: 700; color: $strong; }
-QLabel#jobTime { color: $pill_text; background: $pill_bg; border-radius: 6px; padding: 8px; font-family: Consolas, monospace; font-size: 15px; font-weight: 600; }
-QLabel#jobStatus { color: $strong; background: $pill_bg; border-left: 4px solid $accent; border-radius: 6px; padding: 8px 12px; font-size: 15px; font-weight: 600; }
+QLabel#jobTime { color: $pill_text; background: $pill_bg; border-radius: 10px; padding: 8px 10px; font-family: Consolas, monospace; font-size: 15px; font-weight: 600; }
 QLabel#small { color: $muted; font-size: 13px; }
 QLabel#tag { color: $tag; font-weight: 800; font-size: 12px; letter-spacing: 1.5px; }
 QLabel#pill { color: $pill_text; background: $pill_bg; border-radius: 13px; padding: 6px 14px; font-weight: 600; font-size: 13px; }
@@ -299,6 +298,52 @@ class WaitCombo(Select):
         self.setObjectName("wait")
 
 
+class HintLabel(QLabel):
+    """Pie del asistente. Ocupado: barra redondeada con acento y texto con margen real."""
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setObjectName("small")
+        self.setWordWrap(True)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._busy = False
+
+    def set_busy(self, busy):
+        busy = bool(busy)
+        self._busy = busy
+        self.setObjectName("jobStatus" if busy else "small")
+        self.setWordWrap(not busy)
+        self.setIndent(0)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.updateGeometry()
+        self.update()
+
+    def paintEvent(self, event):
+        if not self._busy:
+            super().paintEvent(event)
+            return
+        c = colors()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(0.5, 0.5, max(1, self.width() - 1), max(1, self.height() - 1))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(c["pill_bg"]))
+        p.drawRoundedRect(rect, 10, 10)
+        p.setBrush(QColor(c["accent"]))
+        p.drawRoundedRect(QRectF(9, 8, 4, max(8.0, rect.height() - 16)), 2, 2)
+        font = p.font()
+        font.setPixelSize(15)
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor(c["strong"]))
+        text_rect = rect.adjusted(24, 0, -14, 0)
+        text = p.fontMetrics().elidedText(self.text().replace("\n", " "), Qt.ElideRight, max(0, int(text_rect.width())))
+        p.drawText(text_rect, int(Qt.AlignLeft | Qt.AlignVCenter), text)
+        p.end()
+
+
 def row(*items):
     layout = QHBoxLayout()
     layout.setSpacing(10)
@@ -361,6 +406,17 @@ class Tile(QPushButton):
         self.setFixedHeight(self.height_)
         self.setStyleSheet(f"min-height:{self.height_}px;max-height:{self.height_}px;")
         self.title, self.detail, self.bars, self.badge = title, detail, bars, badge
+        self.gpu_value = None
+        self.searching = False
+        self.search_label = ""
+
+    def set_searching(self, searching, label=""):
+        searching = bool(searching)
+        if self.searching == searching and (not searching or self.search_label == label):
+            return
+        self.searching = searching
+        self.search_label = label
+        self.update()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -368,21 +424,27 @@ class Tile(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         enabled = self.isEnabled()
-        color = c["ring_checked"] if self.isChecked() else c["ring"]
+        searching = self.searching and enabled
+        active = (self.isChecked() or searching) and enabled
+        color = c["tile_checked_border"] if active else c["ring"]
         if not enabled:
             color = c["tile_disabled"]
         p.setPen(QPen(QColor(color), 1.6))
         cx, cy = self.width() - 24, 25
         p.drawEllipse(QPointF(cx, cy), 8, 8)
-        if self.isChecked() and enabled:
+        if active:
             p.setBrush(QColor(color))
             p.drawEllipse(QPointF(cx, cy), 4, 4)
         title_c = c["tile_title"] if enabled else c["tile_disabled"]
         detail_c = c["tile_detail"] if enabled else c["tile_disabled"]
         badge_c = c["tile_badge"] if enabled else c["tile_disabled"]
+        badge_text = self.badge
+        if searching:
+            badge_text = self.search_label or "…"
+            badge_c = c["tile_checked_border"]
         for text, y, size, tint, bold in [(self.title, 31, 16, title_c, True),
                                            (self.detail, 59, 13, detail_c, False),
-                                           (self.badge, 85, 12, badge_c, True)]:
+                                           (badge_text, 85, 12, badge_c, True)]:
             font = p.font()
             font.setPixelSize(size)
             font.setBold(bold)
@@ -394,13 +456,17 @@ class Tile(QPushButton):
             width = (self.width() - 36) / 12
             for i in range(12):
                 if i < self.bars:
-                    tint = c["tile_bar_on"] if self.isChecked() else c["tile_bar_off"]
+                    tint = c["tile_bar_on"] if (self.isChecked() or searching) else c["tile_bar_off"]
                 else:
                     tint = c["tile_bar_empty"]
                 if not enabled:
                     tint = c["disabled_bg"]
                 p.setBrush(QColor(tint))
                 p.drawRoundedRect(QRectF(18 + i * width, 100, width - 3, 8), 2.5, 2.5)
+        if searching:
+            p.setPen(QPen(QColor(c["tile_checked_border"]), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(QRectF(1.5, 1.5, self.width() - 3, self.height() - 3), 12.5, 12.5)
         p.end()
 
 
@@ -435,6 +501,7 @@ class Studio(QWidget):
         self.resize(width, height)
         self.buffer = ""
         self.stage = ""
+        self.searching_gpu = None
         self.speed_num, self.speed_kind, self.speed = "", "test", ""
         self.job = self.proc = self.info = self.selected = None
         self.log_pending = ""
@@ -473,7 +540,15 @@ class Studio(QWidget):
         self.layout_.setContentsMargins(0, 0, 0, 0)
         self.layout_.setSpacing(0)
         head, h = panel(True, "header")
-        self.brand = label("◈  Colab Bridge", "brand")
+        self.logo = QLabel()
+        logo_pix = QPixmap(str(ROOT / "colab-logo.png"))
+        if not logo_pix.isNull():
+            self.logo.setPixmap(logo_pix.scaled(28, 28, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.logo.setFixedSize(28, 28)
+            self.logo.setToolTip("Google Colab")
+            self.logo.setAccessibleName("Google Colab")
+            h.addWidget(self.logo)
+        self.brand = label("Colab Bridge", "brand")
         h.addWidget(self.brand)
         h.addStretch()
         self.balance = label("", "balance")
@@ -557,14 +632,11 @@ class Studio(QWidget):
         self.progress.setTextVisible(False)
         self.progress.hide()
         f.addWidget(self.progress)
-        self.hint = label("", "small", True)
-        self.hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.hint = HintLabel()
         self.action = button("", self.next, "primary")
         self.action.setMaximumWidth(290)
         self.cancel = button(self.t("Cancel search", "Cancelar búsqueda"), self.stop, "stop")
         self.cancel.setMinimumWidth(170)
-        self.hint.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.hint.setIndent(0)
         self.job_time = label("00:00", "jobTime")
         self.job_time.setAlignment(Qt.AlignCenter)
         self.job_time.setMinimumWidth(84)
@@ -633,12 +705,30 @@ class Studio(QWidget):
         return self.t(CATEGORY_EN.get(value, value), value)
 
     def set_language(self, code):
-        if code not in bridge.LANGUAGES or code == self.lang or self.job:
+        if code not in bridge.LANGUAGES or code == self.lang:
+            return
+        # Durante la busqueda de GPU se puede cambiar el idioma sin detenerla.
+        if self.job and not (self.page == 0 and self.job == "reserve"):
             return
         self.lang = code
         self.prefs.setValue("lang", code)
         self.prefs.sync()
         self.apply_language()
+        if self.job:
+            self.retranslate_stage()
+            self.controls()
+            self.tick()
+
+    def retranslate_stage(self):
+        if self.job != "reserve":
+            return
+        now = time.monotonic()
+        if getattr(self, "retry_deadline", 0) > now:
+            self.stage = self.t("No capacity · Retrying in", "Sin capacidad · Nuevo intento en")
+        elif self.searching_gpu:
+            self.stage = self.t("Requesting GPU", "Solicitando GPU") + "  ·  " + self.searching_gpu
+        else:
+            self.stage = self.t("Searching for a GPU on Colab", "Buscando GPU en Colab")
 
     def update_vm(self, info):
         self.vm.setToolTip(self.t("VM resources", "Recursos de la VM"))
@@ -693,6 +783,8 @@ class Studio(QWidget):
                                            "Aquí aparecerá la salida del CLI de Colab Bridge."))
         self.build_menu()
         self.show_page(self.page)
+        if self.job:
+            self.controls()
 
     def preference(self, key, value):
         self.prefs.setValue(key, value)
@@ -713,11 +805,13 @@ class Studio(QWidget):
 
     def build_menu(self):
         self.options_menu.clear()
+        self.job_actions = []
         for text, cmd in [(self.t("Status", "Estado"), "status"), (self.t("Logs", "Registros"), "logs"),
                           (self.t("Configure OpenCode", "Configurar OpenCode"), "configure"),
                           (self.t("Diagnostics", "Diagnóstico"), "doctor"), (self.t("Prepare", "Preparar"), "setup")]:
-            self.options_menu.addAction(text, lambda checked=False, c=cmd: self.extra(c))
-        self.config_action = self.options_menu.actions()[2]
+            action = self.options_menu.addAction(text, lambda checked=False, c=cmd: self.extra(c))
+            self.job_actions.append(action)
+        self.config_action = self.job_actions[2]
         self.options_menu.addSeparator()
         for text, key, default in [(self.t("Dark theme", "Tema oscuro"), "dark", True),
                                    (self.t("Release GPU on close", "Liberar GPU al cerrar"), "auto_down", False),
@@ -729,21 +823,31 @@ class Studio(QWidget):
             action.setChecked(self.prefs.value(key, default, type=bool))
             action.toggled.connect(lambda checked, k=key: self.preference(k, checked))
         self.options_menu.addSeparator()
-        language = self.options_menu.addMenu(self.t("Language", "Idioma"))
-        group = QActionGroup(language)
+        self.language_menu = self.options_menu.addMenu(self.t("Language", "Idioma"))
+        group = QActionGroup(self.language_menu)
         group.setExclusive(True)
         for code, name in bridge.LANGUAGES.items():
-            action = language.addAction(name)
+            action = self.language_menu.addAction(name)
             action.setCheckable(True)
             action.setChecked(code == self.lang)
             group.addAction(action)
             action.triggered.connect(lambda checked=False, c=code: self.set_language(c))
         self.options_menu.addAction(self.t("Refresh catalog now", "Actualizar catálogo ahora"), lambda: self.sync(False))
         self.options_menu.addAction(self.t("Check for updates now", "Buscar actualizaciones ahora"), lambda: self.check_version(False))
-        if hasattr(self, "body"):
-            self.config_action.setEnabled(not self.job and not self.api_only)
+        self.sync_menu_state()
+
+    def sync_menu_state(self):
+        busy = bool(getattr(self, "job", None))
+        for action in getattr(self, "job_actions", []):
+            action.setEnabled(not busy)
+        if hasattr(self, "config_action"):
+            self.config_action.setEnabled(not busy and not getattr(self, "api_only", False))
+        if hasattr(self, "language_menu"):
+            allow_language = (not busy) or (getattr(self, "page", None) == 0 and self.job == "reserve")
+            self.language_menu.setEnabled(allow_language)
 
     def open_menu(self):
+        self.sync_menu_state()
         self.options_menu.exec(self.options.mapToGlobal(QPoint(0, self.options.height() + 4)))
 
     # ------------------------------------------------------------------ guía y segunda plano
@@ -796,7 +900,9 @@ class Studio(QWidget):
     def guide(self):
         dialog = QDialog(self)
         dialog.setWindowTitle(self.t("Step-by-step guide · Where you step in", "Guía paso a paso · Cuándo intervienes tú"))
-        dialog.resize(700, 690)
+        screen = QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        dialog.resize(720, max(520, min(800, (available.height() if available else 800) - 100)))
         dialog.setMinimumSize(540, 480)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(22, 20, 22, 20)
@@ -811,29 +917,20 @@ class Studio(QWidget):
         layout.addWidget(picker)
         body = QTextBrowser()
         body.setObjectName("guideBody")
-        body.setOpenLinks(False)
         layout.addWidget(body, 1)
-        def display(index=None, *, expanded=None):
+        def display(index=None):
             key = picker.currentData()
             if key == "__app__":
                 steps = bridge.app_steps(self.lang)
                 title = self.t("Using Colab Bridge", "Uso de Colab Bridge")
                 active = self.guide_stage(app=True)
-                if expanded is None:
-                    expanded = active
-                title += self.t(" · Click a step", " · Pulsa un paso")
             else:
                 steps = bridge.client_steps(key, self.lang)
                 title = self.t("Connecting ", "Conectar ") + key
                 active = self.guide_stage()
-            body.setProperty("expanded", expanded)
-            body.setHtml(self.guide_html(title, steps, active, expanded))
+            # Todas las secciones se muestran ya desplegadas, sin tener que pulsar cada paso.
+            body.setHtml(self.guide_html(title, steps, active))
 
-        def toggle_step(url):
-            step = int(url.path())
-            display(expanded=-1 if body.property("expanded") == step else step)
-
-        body.anchorClicked.connect(toggle_step)
         picker.currentIndexChanged.connect(display)
         display()
         layout.addWidget(button(self.t("Got it", "Entendido"), dialog.accept, "primary"))
@@ -992,7 +1089,8 @@ class Studio(QWidget):
         elif kind == "catalog-manual":
             if self.page == 1 and self.remote is None and not self.job:
                 self.refresh()
-            self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
+            if not self.job:
+                self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
         elif kind.startswith("version"):
             if data and not self.job:
                 if os.name != "nt":
@@ -1004,7 +1102,8 @@ class Studio(QWidget):
                     self.hint.setText(self.t("Downloading update…", "Descargando actualización…"))
                     self.background("download", lambda: bridge.download(data))
             elif kind == "version-manual":
-                self.hint.setText(self.t("You are up to date · ", "Estás al día · ") + cli.VERSION)
+                if not self.job:
+                    self.hint.setText(self.t("You are up to date · ", "Estás al día · ") + cli.VERSION)
         elif kind == "download":
             self.hint.setText(self.t("Update verified. Close this version and open the new executable.",
                                      "Actualización verificada. Cierra esta versión y abre el nuevo ejecutable."))
@@ -1099,6 +1198,7 @@ class Studio(QWidget):
         self.page = page
         self.update_vm(self.info or {})
         self.tiles = []
+        self.opt_panel = None
         self.alert.hide()
         self.body = QWidget()
         self.body.setObjectName("body")
@@ -1156,13 +1256,16 @@ class Studio(QWidget):
         self.box.addLayout(self.grid)
         options = self.gpu_options()
         selected = min(self.gpu, len(options) - 1)
-        for i, (name, mem, _) in enumerate(options):
+        for i, (name, mem, value) in enumerate(options):
             badge = self.t("FLEXIBLE SELECTION", "SELECCIÓN FLEXIBLE") if not i else "NVIDIA"
             tile = Tile(name, mem + self.t(" VRAM", " de VRAM"), [12, 10, 10, 12, 3, 2][i], badge)
+            tile.gpu_value = value
             tile.clicked.connect(lambda checked=False, n=i: self.pick(n))
             self.tiles.append(tile)
-        self.pick(selected)
+        self.pick(selected, force=True)
+        self.mark_searching_tiles()
         opt, l = panel()
+        self.opt_panel = opt
         cells = self.gpu_cells = QHBoxLayout()
         cells.setSpacing(24)
         wait_cell = QVBoxLayout()
@@ -1173,6 +1276,7 @@ class Studio(QWidget):
         self.wait.setCurrentText(getattr(self, "last_wait", "3h"))
         self.ram = QCheckBox(self.t("Extended RAM", "RAM ampliada"))
         self.ram.setChecked(getattr(self, "last_ram", False))
+        self.ram.setEnabled(True)
         wr = QHBoxLayout()
         wr.setSpacing(12)
         wr.addWidget(self.wait)
@@ -1194,6 +1298,7 @@ class Studio(QWidget):
         self.tip = label(bridge.client_text(self.client, self.lang), "small", True)
         l.addWidget(self.tip)
         self.drive = QCheckBox(self.t("Use Google Drive for models", "Usar Google Drive para los modelos"))
+        self.drive.setChecked(bool(getattr(self, "use_drive", False)))
         self.drive.setToolTip(self.t(
             "Mounts Google Drive on the VM and keeps downloaded models in MyDrive/ColabBridge/models. "
             "You will authorize access in the browser.",
@@ -1206,6 +1311,7 @@ class Studio(QWidget):
         self.session_note = label(note, "small", True)
         l.addWidget(self.session_note)
         self.automatic = QCheckBox(self.t("Auto-install the suggested model", "Instalar solo el modelo sugerido"))
+        self.automatic.setChecked(bool(getattr(self, "install_auto", False)))
         self.automatic.setToolTip(self.t(
             "Skips the model screen and installs the first compatible model for the detected VRAM.",
             "Omite la pantalla de modelo e instala el primer modelo compatible con la VRAM detectada."))
@@ -1213,7 +1319,9 @@ class Studio(QWidget):
         self.box.addWidget(opt)
         self.hint.setText(self.intro_hint())
 
-    def pick(self, n):
+    def pick(self, n, force=False):
+        if self.job and not force:
+            return
         self.gpu = n
         for i, t in enumerate(self.tiles):
             t.setChecked(i == n)
@@ -1225,6 +1333,17 @@ class Studio(QWidget):
             self.subtitle.setText(self.t(f"A {name} will be requested. We will check the real VRAM before installing.",
                                          f"Solicitarás una {name}. Comprobaremos la VRAM real antes de instalar.",
                                          f"Solicitarase unha {name}. Comprobaremos a VRAM real antes de instalar."))
+
+    def set_searching_gpu(self, value):
+        """Marca en las tarjetas la GPU que se esta solicitando ahora mismo."""
+        self.searching_gpu = value
+        self.mark_searching_tiles()
+
+    def mark_searching_tiles(self):
+        label = self.t("SEARCHING…", "BUSCANDO…")
+        for tile in self.tiles:
+            value = getattr(tile, "gpu_value", None)
+            tile.set_searching(bool(value and value == self.searching_gpu and self.job == "reserve"), label)
 
     def model_page(self):
         self.selected = None
@@ -1718,18 +1837,27 @@ class Studio(QWidget):
 
     def controls(self):
         busy = bool(self.job)
+        searching = busy and self.page == 0
         self.back.setVisible(self.page != 0)
         self.back.setEnabled(not busy)
-        self.body.setEnabled(not busy)
+        # Mientras se busca GPU la pagina sigue activa: la tarjeta elegida conserva su resaltado.
+        self.body.setEnabled(not busy or self.page == 0)
+        if getattr(self, "opt_panel", None) is not None:
+            self.opt_panel.setEnabled(not busy)
+        if self.page == 0:
+            for tile in self.tiles:
+                tile.setAttribute(Qt.WA_TransparentForMouseEvents, searching)
+        if hasattr(self, "mark_searching_tiles"):
+            self.mark_searching_tiles()
         self.login.setEnabled(not busy)
         self.vm.setVisible(self.has_gpu())
         self.vm_refresh.setEnabled(not busy and self.page in (1, 2))
         self.release.setEnabled(not busy and self.has_gpu())
         self.release.setToolTip(self.t("Stop the Colab VM and release the GPU", "Detener la VM de Colab y liberar la GPU")
                                 if self.has_gpu() else self.t("No GPU in use", "No hay ninguna GPU en uso"))
-        if hasattr(self, "config_action"):
-            self.config_action.setEnabled(not busy and not self.api_only)
-        self.options.setEnabled(not busy)
+        # Opciones sigue disponible durante la busqueda; las acciones incompatibles se desactivan dentro.
+        self.options.setEnabled(True)
+        self.sync_menu_state()
         self.action.setVisible(not busy)
         self.action.setEnabled(self.page != 1 or bool(self.selected))
         self.cancel.setVisible(busy)
@@ -1739,9 +1867,7 @@ class Studio(QWidget):
         height = self.cancel.sizeHint().height() if busy else 0
         self.job_time.setMinimumHeight(height)
         self.hint.setMinimumHeight(height)
-        self.hint.setObjectName("jobStatus" if busy else "small")
-        self.hint.style().unpolish(self.hint)
-        self.hint.style().polish(self.hint)
+        self.hint.set_busy(busy)
 
     def run(self, args):
         if self.job:
@@ -1763,6 +1889,9 @@ class Studio(QWidget):
         self.since = time.monotonic()
         self.buffer = ""
         self.cancelled = False
+        self.searching_gpu = None
+        if self.page == 0:
+            self.mark_searching_tiles()
         self.progress.setRange(0, 0)
         self.alert.hide()
         self.controls()
@@ -1847,11 +1976,17 @@ class Studio(QWidget):
                     gpu = re.search(r"Solicitando ([A-Z0-9]+)\.", line)
                     if gpu:
                         self.stage += "  ·  " + gpu[1]
+                        if self.job == "reserve":
+                            self.set_searching_gpu(gpu[1])
+                    elif marker in ("sin capacidad", "no capacity") and self.job == "reserve":
+                        self.set_searching_gpu(None)
             retry = re.search(r"GPU_(RETRY|TIMEOUT)=(\d+(?:\.\d+)?)", line)
             if retry:
                 self.retry_deadline = time.monotonic() + float(retry[2])
                 self.stage = (self.t("No capacity · Retrying in", "Sin capacidad · Nuevo intento en")
                               if retry[1] == "RETRY" else self.t("Search ends in", "La búsqueda termina en"))
+                if self.job == "reserve":
+                    self.set_searching_gpu(None)
             transfer = re.search(r"TRANSFER_GIB=(\d+(?:\.\d+)?)", line)
             if transfer and self.selected and "Iniciando llama-server" not in self.buffer:
                 size = self.selected[0].size
@@ -1883,6 +2018,9 @@ class Studio(QWidget):
 
     def done(self, code):
         job, self.job, self.proc = self.job, None, None
+        self.searching_gpu = None
+        if hasattr(self, "mark_searching_tiles"):
+            self.mark_searching_tiles()
         if self.log_pending or self.discard_log_line:
             self.append_log("\n")
         self.google_link.show()

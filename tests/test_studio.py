@@ -3,6 +3,7 @@ import tempfile
 import time
 import unittest
 from importlib.util import find_spec
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import bridge
@@ -38,6 +39,19 @@ class Logic(unittest.TestCase):
                 (1, "Backend rejected accelerator"), (1, "HTTP 503"), (0, "ok")]) as run:
             self.assertEqual(cli.portable_grab("test", "A100,H100,G4", 90, "3h", False), "G4")
             self.assertEqual(run.call_args.args[0][1:3], ["-m", "colab_cli.cli"])
+
+    def test_portable_retry_delay_uses_sixty_second_base(self):
+        with patch.object(cli, "PORTABLE", True), patch.object(cli, "emit"), \
+             patch.object(cli, "colab_exe", return_value=Path("colab.exe")), \
+             patch.object(cli, "colab_command", return_value=["colab"]), \
+             patch.object(cli, "run_stream", side_effect=[(1, "HTTP 503"), (0, "ok")]), \
+             patch.object(cli, "secrets") as secrets_mock, patch.object(cli, "time") as time_mock:
+            # deadline=0+3h; primera ronda: remaining=10800; delay=60+randbelow; tras dormir sigue dentro del plazo.
+            time_mock.monotonic.side_effect = [0, 0, 100, 100]
+            secrets_mock.randbelow.return_value = 15
+            self.assertEqual(cli.portable_grab("test", "A100", 60, "3h", False), "A100")
+            time_mock.sleep.assert_called_once_with(75)
+            secrets_mock.randbelow.assert_called_once_with(31)
 
     def test_fit(self):
         q = next(models.catalog("Q4_K_M"))
@@ -134,6 +148,146 @@ class Desktop(unittest.TestCase):
         w.controls()
         self.assertFalse(w.progress.frames.isActive())
         self.assertTrue(w.job_time.isHidden())
+
+    def test_header_logo_and_status_strip(self):
+        w = self.w
+        self.assertTrue((studio.ROOT / "colab-logo.png").is_file())
+        self.assertFalse(w.logo.pixmap().isNull())
+        self.assertEqual(w.logo.toolTip(), "Google Colab")
+        self.assertEqual(w.brand.text(), "Colab Bridge")
+        self.assertIsInstance(w.hint, studio.HintLabel)
+        self.assertNotIn("QLabel#jobStatus", studio.build_style())
+        w.job = "reserve"
+        w.since = time.monotonic()
+        w.stage = "Solicitando GPU  ·  A100"
+        w.controls()
+        self.assertTrue(w.hint._busy)
+        self.assertEqual(w.hint.objectName(), "jobStatus")
+        self.assertFalse(w.hint.wordWrap())
+        w.job = None
+        w.controls()
+        self.assertFalse(w.hint._busy)
+        self.assertEqual(w.hint.objectName(), "small")
+        self.assertTrue(w.hint.wordWrap())
+
+    def test_searching_gpu_stays_highlighted_and_marks_request(self):
+        w = self.w
+        w.tiles[3].click()
+        self.assertEqual(w.gpu, 3)
+        w.job = "reserve"
+        w.since = time.monotonic()
+        w.controls()
+        # La pagina sigue activa: la tarjeta elegida conserva su resaltado.
+        self.assertTrue(w.body.isEnabled())
+        self.assertTrue(w.tiles[3].isChecked())
+        self.assertTrue(w.tiles[3].isEnabled())
+        self.assertFalse(w.opt_panel.isEnabled())
+        self.assertTrue(w.tiles[3].testAttribute(studio.Qt.WA_TransparentForMouseEvents))
+        w.consume("Solicitando G4...\n")
+        self.assertEqual(w.searching_gpu, "G4")
+        self.assertTrue(w.tiles[3].searching)
+        self.assertEqual(w.tiles[3].search_label, "SEARCHING…")
+        self.assertIn("G4", w.hint.text())
+        w.tiles[1].click()  # ignorado mientras busca
+        self.assertEqual(w.gpu, 3)
+        self.assertTrue(w.tiles[3].isChecked())
+        # Peticion combinada: la tarjeta elegida sigue marcada y se resalta la GPU pedida.
+        w.job = None
+        w.controls()
+        w.pick(0)
+        w.job = "reserve"
+        w.since = time.monotonic()
+        w.controls()
+        w.consume("Solicitando A100...\n")
+        self.assertTrue(w.tiles[0].isChecked())
+        self.assertFalse(w.tiles[0].searching)
+        self.assertTrue(w.tiles[1].searching)
+        self.assertEqual(w.searching_gpu, "A100")
+        w.consume("A100 sin capacidad.\n")
+        self.assertIsNone(w.searching_gpu)
+        self.assertFalse(w.tiles[1].searching)
+        w.consume("GPU_RETRY=75.00\n")
+        w.tick()
+        self.assertIn("75 s", w.hint.text())
+        self.assertIsNone(w.searching_gpu)
+        w.job = None
+        w.controls()
+        self.assertTrue(w.opt_panel.isEnabled())
+        self.assertFalse(w.tiles[3].testAttribute(studio.Qt.WA_TransparentForMouseEvents))
+        self.assertFalse(any(tile.searching for tile in w.tiles))
+        w.pick(1)
+        self.assertEqual(w.gpu, 1)
+
+    def test_options_available_while_searching(self):
+        w = self.w
+        w.job = "reserve"
+        w.since = time.monotonic()
+        w.controls()
+        self.assertTrue(w.options.isEnabled())
+        self.assertTrue(w.language_menu.isEnabled())
+        self.assertTrue(all(not action.isEnabled() for action in w.job_actions))
+        actions = {a.text(): a for a in w.options_menu.actions() if a.text()}
+        self.assertTrue(actions["Dark theme"].isEnabled())
+        actions["Dark theme"].trigger()
+        self.assertFalse(w.dark)
+        actions["Dark theme"].trigger()
+        self.assertTrue(w.dark)
+        w.consume("Solicitando G4...\n")
+        w.set_language("es")
+        # Cambiar de idioma durante la busqueda no detiene la busqueda ni pierde el resaltado.
+        self.assertEqual(w.lang, "es")
+        self.assertEqual(w.job, "reserve")
+        self.assertIn("Solicitando GPU", w.hint.text())
+        self.assertIn("G4", w.hint.text())
+        self.assertTrue(w.tiles[0].isChecked())
+        self.assertTrue(w.tiles[3].searching)
+        self.assertEqual(w.tiles[3].search_label, "BUSCANDO…")
+        self.assertTrue(w.options.isEnabled())
+        self.assertTrue(w.cancel.isVisible())
+        w.set_language("en")
+        self.assertIn("Requesting GPU", w.hint.text())
+        self.assertEqual(w.tiles[3].search_label, "SEARCHING…")
+        w.job = None
+        w.controls()
+        self.assertTrue(all(action.isEnabled() for action in w.job_actions))
+        # Durante la instalacion (pagina 1) el idioma no cambia a media tarea, pero Opciones abre.
+        w.info = {"gpu_name": "Tesla T4", "free_gib": 14.56, "vram_gib": 15}
+        w.show_page(1)
+        w.job = "up"
+        w.since = time.monotonic()
+        w.controls()
+        self.assertTrue(w.options.isEnabled())
+        self.assertFalse(w.language_menu.isEnabled())
+        self.assertTrue(all(not action.isEnabled() for action in w.job_actions))
+        self.assertFalse(w.body.isEnabled())
+        w.job = None
+        w.controls()
+        self.assertTrue(w.language_menu.isEnabled())
+        self.assertTrue(all(action.isEnabled() for action in w.job_actions))
+
+    def test_guide_shows_all_steps_expanded(self):
+        w = self.w
+        seen = {}
+
+        def fake_exec(dialog):
+            body = dialog.findChild(studio.QTextBrowser)
+            seen["text"] = body.toPlainText()
+            seen["html"] = body.toHtml()
+            seen["picker"] = dialog.findChild(studio.Select).currentData()
+            return 0
+
+        with patch.object(studio.QDialog, "exec", fake_exec):
+            w.guide()
+        self.assertEqual(seen["picker"], "__app__")
+        self.assertNotIn("Click a step", seen["text"])
+        self.assertNotIn('href="step:', seen["html"])
+        for title, body in bridge.app_steps("en"):
+            self.assertIn(title, seen["text"])
+            self.assertIn(body[:40], seen["text"])
+        html = w.guide_html("Connect T3 Code", bridge.client_steps("T3 Code", "en"), 3)
+        self.assertNotIn('href="step:', html)
+        for _, body in bridge.client_steps("T3 Code", "en"):
+            self.assertIn(studio.html.escape(body), html)
 
     def test_vm_resources(self):
         from remote import agent

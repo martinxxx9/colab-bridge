@@ -131,7 +131,7 @@ class TestOptions(unittest.TestCase):
         self.assertEqual(o["local_port"], 18080)
         self.assertEqual(o["remote_port"], 8090)
         self.assertEqual(o["tunnel"], "auto")
-        self.assertEqual(o["every"], 90)
+        self.assertEqual(o["every"], 60)
         self.assertTrue(o["configure"] and o["smoke"] and not o["restart"])
         self.assertTrue(o["api_key"])
 
@@ -189,6 +189,20 @@ class TestOptions(unittest.TestCase):
     def test_every_below_sixty_is_rejected(self):
         with self.assertRaises(ct.ToolError):
             ct.resolve_up_options(self.parse(["--every", "59"]), {})
+
+    def test_retry_interval_migrates_legacy_default_and_keeps_overrides(self):
+        # El valor explicito del usuario manda (incluido 60 y 90).
+        self.assertEqual(ct.resolve_up_options(self.parse(["--every", "60"]), {})["every"], 60)
+        self.assertEqual(ct.resolve_up_options(self.parse(["--every", "90"]), {})["every"], 90)
+        self.assertEqual(ct.resolve_up_options(self.parse(["--every", "75"]), {})["every"], 75)
+        # El antiguo valor por defecto guardado en el estado (90) se actualiza a 60.
+        legacy = {"session": ct.DEFAULT_SESSION, "every": 90}
+        self.assertEqual(ct.resolve_up_options(self.parse([]), legacy)["every"], 60)
+        # Una preferencia distinta guardada se conserva.
+        custom = {"session": ct.DEFAULT_SESSION, "every": 75}
+        self.assertEqual(ct.resolve_up_options(self.parse([]), custom)["every"], 75)
+        self.assertEqual(ct.MIN_EVERY, 60)
+        self.assertEqual(ct.DEFAULT_EVERY, 60)
 
 
 class TestColabParsing(unittest.TestCase):
