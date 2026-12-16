@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -981,8 +981,10 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
             raise ToolError("Ninguna GPU de la lista tiene cuota.")
         if remaining <= 0:
             break
-        step("Esperando disponibilidad en Colab...")
-        time.sleep(min(remaining, every + secrets.randbelow(every // 2 + 1)))
+        delay = min(remaining, every + secrets.randbelow(every // 2 + 1))
+        event = "GPU_RETRY" if delay < remaining else "GPU_TIMEOUT"
+        step(f"Esperando disponibilidad en Colab... {event}={delay:.2f}")
+        time.sleep(delay)
         if time.monotonic() >= deadline:
             break
     raise ToolError("Se ha agotado la espera de GPU.")

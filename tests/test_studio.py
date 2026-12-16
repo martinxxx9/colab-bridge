@@ -107,6 +107,29 @@ class Desktop(unittest.TestCase):
         self.w.show()
         self.addCleanup(self.w.hide)
 
+    def test_live_progress(self):
+        w = self.w
+        w.job = "reserve"
+        w.controls()
+        w.consume("Solicitando A100...\n")
+        self.assertIn("A100", w.hint.text())
+        self.assertEqual(w.hint.objectName(), "jobStatus")
+        w.consume("GPU_RETRY=90.00\n")
+        self.assertIn("90 s", w.hint.text())
+        w.progress.grab()
+        w.job = "up"
+        w.selected = (Mock(size=10),)
+        w.consume("repo :: model\nTRANSFER_G")
+        w.consume("IB=4.50\n")
+        self.assertEqual(w.progress.value(), 45)
+        self.assertIn("45%", w.hint.text())
+        w.progress.grab()
+        w.consume("Iniciando llama-server\n")
+        self.assertEqual(w.progress.maximum(), 0)
+        w.job = None
+        w.controls()
+        self.assertFalse(w.progress.frames.isActive())
+
     def test_vm_resources(self):
         from remote import agent
         with patch.object(agent.Path, "read_text", return_value="MemTotal: 4194304 kB\nMemAvailable: 1048576 kB"), \

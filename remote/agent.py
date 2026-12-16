@@ -461,8 +461,11 @@ def ensure_model(repo, filename):
     started = time.time()
 
     def beat():
-        while not stop.wait(8):
-            partial = sum(f.stat().st_size for f in folder.rglob("*.incomplete") if f.exists())
+        while not stop.wait(2):
+            try:
+                partial = sum(f.stat().st_size for f in folder.rglob("*.incomplete"))
+            except OSError:
+                continue
             log(f"TRANSFER_GIB={partial / 1024**3:.2f}")
             log(f"Descargando {filename}... ({int(time.time() - started)} s)")
 

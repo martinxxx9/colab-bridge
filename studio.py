@@ -114,6 +114,7 @@ QLabel { background: transparent; }
 QLabel#brand { font-size: 20px; font-weight: 700; color: $strong; }
 QLabel#title { font-size: 30px; font-weight: 700; color: $strong; }
 QLabel#section { font-size: 15px; font-weight: 700; color: $strong; }
+QLabel#jobStatus { color: $strong; background: $pill_bg; border-left: 4px solid $accent; border-radius: 6px; padding: 8px 12px; font-size: 15px; font-weight: 600; }
 QLabel#small { color: $muted; font-size: 13px; }
 QLabel#tag { color: $tag; font-weight: 800; font-size: 12px; letter-spacing: 1.5px; }
 QLabel#pill { color: $pill_text; background: $pill_bg; border-radius: 13px; padding: 6px 14px; font-weight: 600; font-size: 13px; }
@@ -217,6 +218,41 @@ def button(text, fn, role=""):
 
 def combo(items):
     return Select(items)
+
+
+class ActivityBar(QProgressBar):
+    def __init__(self):
+        super().__init__()
+        self.frames = QTimer(self)
+        self.frames.timeout.connect(self.update)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.frames.start(33)
+
+    def hideEvent(self, event):
+        self.frames.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        colors = PALETTES["dark" if _DARK else "light"]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(colors["bar_bg"]))
+        width, height = self.width(), self.height()
+        radius = height / 2
+        painter.drawRoundedRect(self.rect(), radius, radius)
+        phase = time.monotonic() % 1.8 / 1.8
+        painter.setBrush(QColor(colors["accent"]))
+        if self.maximum():
+            width *= max(0, self.value()) / self.maximum()
+            painter.drawRoundedRect(QRectF(0, 0, width, height), radius, radius)
+            painter.setBrush(QColor(255, 255, 255, 85))
+        span = width * .23
+        x = (width - span) * (1 - abs(2 * phase - 1))
+        painter.drawRoundedRect(QRectF(x, 0, span, height), radius, radius)
+        painter.end()
 
 
 class Select(QComboBox):
@@ -503,7 +539,7 @@ class Studio(QWidget):
         self.alert = label("", "alert", True)
         self.alert.hide()
         f.addWidget(self.alert)
-        self.progress = QProgressBar()
+        self.progress = ActivityBar()
         self.progress.setTextVisible(False)
         self.progress.hide()
         f.addWidget(self.progress)
@@ -1469,7 +1505,14 @@ class Studio(QWidget):
         if self.job:
             stage = getattr(self, "stage", "") or self.t("Working", "Trabajando")
             since = getattr(self, "since", time.monotonic())
-            self.hint.setText(stage + f"   ·   {int(time.monotonic() - since)} s")
+            now = time.monotonic()
+            remaining = getattr(self, "retry_deadline", 0) - now
+            if remaining > 0:
+                stage += f"  {int(remaining + .999)} s"
+            elif getattr(self, "retry_deadline", 0):
+                stage = self.t("Checking availability", "Comprobando disponibilidad")
+            elapsed = max(0, int(now - since))
+            self.hint.setText(f"{stage}    ·    {elapsed // 60:02}:{elapsed % 60:02}")
         elif self.page == 2 and hasattr(self, "elapsed"):
             secs = int(time.monotonic() - (self.started or time.monotonic()))
             self.elapsed.setText(f"{self.t('Time since detection', 'Tiempo desde la detección')}   {secs // 3600:02}:{secs // 60 % 60:02}:{secs % 60:02}    ·    {self.speed_text()}")
@@ -1594,6 +1637,9 @@ class Studio(QWidget):
         self.cancel.setVisible(busy)
         self.cancel.setEnabled(busy)
         self.progress.setVisible(busy)
+        self.hint.setObjectName("jobStatus" if busy else "small")
+        self.hint.style().unpolish(self.hint)
+        self.hint.style().polish(self.hint)
 
     def run(self, args):
         if self.job:
@@ -1609,6 +1655,8 @@ class Studio(QWidget):
             "down": self.t("Releasing the GPU", "Liberando GPU"),
             "login": self.t("Connecting to Google", "Conectando con Google"),
         }.get(self.job, self.t("Contacting the service", "Consultando el servicio"))
+        self.retry_deadline = 0
+        self.progress_line = ""
         self.since = time.monotonic()
         self.buffer = ""
         self.cancelled = False
@@ -1685,18 +1733,32 @@ class Studio(QWidget):
                   ("Probando una peticion", "Testing chat", "Probando el chat"),
                   ("Validando herramientas", "Validating tools", "Validando herramientas"),
                   ("Configuracion de OpenCode", "Configuring OpenCode", "Configurando OpenCode")]
-        for marker, en, es in stages:
-            if marker in text:
-                self.stage = self.t(en, es)
-                self.progress.setRange(0, 0)
-        transfer = re.findall(r"TRANSFER_GIB=([\d.]+)", text)
-        if transfer and self.selected and "Iniciando llama-server" not in self.buffer:
-            size = self.selected[0].size
-            value = float(transfer[-1])
-            self.stage = self.t("Partial download", "Descarga parcial") + f"   ·   {value:.1f} GiB"
-            self.progress.setRange(0, 100)
-            if size:
-                self.progress.setValue(min(99, round(100 * value / size)))
+        lines = (getattr(self, "progress_line", "") + text).replace("\r", "\n").split("\n")
+        self.progress_line = lines.pop()[-2048:]
+        for line in lines:
+            for marker, en, es in stages:
+                if marker in line:
+                    self.retry_deadline = 0
+                    self.stage = self.t(en, es)
+                    self.progress.setRange(0, 0)
+                    gpu = re.search(r"Solicitando ([A-Z0-9]+)\.", line)
+                    if gpu:
+                        self.stage += "  ·  " + gpu[1]
+            retry = re.search(r"GPU_(RETRY|TIMEOUT)=(\d+(?:\.\d+)?)", line)
+            if retry:
+                self.retry_deadline = time.monotonic() + float(retry[2])
+                self.stage = (self.t("No capacity · Retrying in", "Sin capacidad · Nuevo intento en")
+                              if retry[1] == "RETRY" else self.t("Search ends in", "La búsqueda termina en"))
+            transfer = re.search(r"TRANSFER_GIB=(\d+(?:\.\d+)?)", line)
+            if transfer and self.selected and "Iniciando llama-server" not in self.buffer:
+                size = self.selected[0].size
+                value = float(transfer[1])
+                self.stage = self.t("Downloading model", "Descargando modelo") + f"   ·   {value:.2f} GiB"
+                if size and value > 0:
+                    percent = min(99, int(100 * value / size))
+                    self.stage += f" / ~{size:.1f} GiB   ·   ≈{percent}%"
+                    self.progress.setRange(0, 100)
+                    self.progress.setValue(percent)
         self.tick()
 
     def send(self):
