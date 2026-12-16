@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from math import cos, tau
 from string import Template
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile
@@ -114,6 +115,7 @@ QLabel { background: transparent; }
 QLabel#brand { font-size: 20px; font-weight: 700; color: $strong; }
 QLabel#title { font-size: 30px; font-weight: 700; color: $strong; }
 QLabel#section { font-size: 15px; font-weight: 700; color: $strong; }
+QLabel#jobTime { color: $pill_text; background: $pill_bg; border-radius: 6px; padding: 8px; font-family: Consolas, monospace; font-size: 15px; font-weight: 600; }
 QLabel#jobStatus { color: $strong; background: $pill_bg; border-left: 4px solid $accent; border-radius: 6px; padding: 8px 12px; font-size: 15px; font-weight: 600; }
 QLabel#small { color: $muted; font-size: 13px; }
 QLabel#tag { color: $tag; font-weight: 800; font-size: 12px; letter-spacing: 1.5px; }
@@ -224,11 +226,12 @@ class ActivityBar(QProgressBar):
     def __init__(self):
         super().__init__()
         self.frames = QTimer(self)
+        self.frames.setTimerType(Qt.PreciseTimer)
         self.frames.timeout.connect(self.update)
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.frames.start(33)
+        self.frames.start(16)
 
     def hideEvent(self, event):
         self.frames.stop()
@@ -250,7 +253,7 @@ class ActivityBar(QProgressBar):
             painter.drawRoundedRect(QRectF(0, 0, width, height), radius, radius)
             painter.setBrush(QColor(255, 255, 255, 85))
         span = width * .23
-        x = (width - span) * (1 - abs(2 * phase - 1))
+        x = (width - span) * (1 - cos(tau * phase)) / 2
         painter.drawRoundedRect(QRectF(x, 0, span, height), radius, radius)
         painter.end()
 
@@ -549,7 +552,15 @@ class Studio(QWidget):
         self.action.setMaximumWidth(290)
         self.cancel = button(self.t("Cancel search", "Cancelar búsqueda"), self.stop, "stop")
         self.cancel.setMinimumWidth(170)
-        f.addLayout(row(self.hint, self.cancel, self.action))
+        self.hint.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.hint.setIndent(0)
+        self.job_time = label("00:00", "jobTime")
+        self.job_time.setAlignment(Qt.AlignCenter)
+        self.job_time.setMinimumWidth(84)
+        self.job_time.hide()
+        status_row = row(self.hint, self.job_time, self.cancel, self.action)
+        status_row.setStretch(0, 1)
+        f.addLayout(status_row)
         self.auth = QLineEdit()
         self.auth.setEchoMode(QLineEdit.Password)
         self.auth.setPlaceholderText(self.t("Paste the Google code", "Pega el código de Google"))
@@ -1512,7 +1523,8 @@ class Studio(QWidget):
             elif getattr(self, "retry_deadline", 0):
                 stage = self.t("Checking availability", "Comprobando disponibilidad")
             elapsed = max(0, int(now - since))
-            self.hint.setText(f"{stage}    ·    {elapsed // 60:02}:{elapsed % 60:02}")
+            self.hint.setText(stage)
+            self.job_time.setText(f"{elapsed // 60:02}:{elapsed % 60:02}")
         elif self.page == 2 and hasattr(self, "elapsed"):
             secs = int(time.monotonic() - (self.started or time.monotonic()))
             self.elapsed.setText(f"{self.t('Time since detection', 'Tiempo desde la detección')}   {secs // 3600:02}:{secs // 60 % 60:02}:{secs % 60:02}    ·    {self.speed_text()}")
@@ -1637,6 +1649,10 @@ class Studio(QWidget):
         self.cancel.setVisible(busy)
         self.cancel.setEnabled(busy)
         self.progress.setVisible(busy)
+        self.job_time.setVisible(busy)
+        height = self.cancel.sizeHint().height() if busy else 0
+        self.job_time.setMinimumHeight(height)
+        self.hint.setMinimumHeight(height)
         self.hint.setObjectName("jobStatus" if busy else "small")
         self.hint.style().unpolish(self.hint)
         self.hint.style().polish(self.hint)

@@ -113,6 +113,10 @@ class Desktop(unittest.TestCase):
         w.controls()
         w.consume("Solicitando A100...\n")
         self.assertIn("A100", w.hint.text())
+        self.assertEqual(w.progress.frames.interval(), 16)
+        self.assertTrue(w.job_time.isVisible())
+        self.assertRegex(w.job_time.text(), r"^\d+:\d{2}$")
+        self.assertNotIn(w.job_time.text(), w.hint.text())
         self.assertEqual(w.hint.objectName(), "jobStatus")
         w.consume("GPU_RETRY=90.00\n")
         self.assertIn("90 s", w.hint.text())
@@ -129,6 +133,7 @@ class Desktop(unittest.TestCase):
         w.job = None
         w.controls()
         self.assertFalse(w.progress.frames.isActive())
+        self.assertTrue(w.job_time.isHidden())
 
     def test_vm_resources(self):
         from remote import agent
