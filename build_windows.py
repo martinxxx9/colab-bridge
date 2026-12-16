@@ -26,8 +26,8 @@ if not RUN.exists():
     if hashlib.sha256(data).hexdigest() != "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3":
         raise SystemExit("SHA256 del runtime incorrecto")
     import io
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        archive.extractall(RUN)
+    with zipfile.ZipFile(io.BytesIO(data)) as runtime_zip:
+        runtime_zip.extractall(RUN)
 if not (RUN/"packages"/"colab_cli").exists():
     subprocess.run([sys.executable,"-m","pip","install","--no-compile","--target",str(RUN/"packages"),"-r","requirements-win.txt"],check=True)
 (RUN/"python312._pth").write_text("python312.zip\n.\npackages\n..\nimport site\n",encoding="ascii")
@@ -83,5 +83,5 @@ if "--prepare" not in sys.argv:
                        env=dict(os.environ, BRIDGE_OFFLINE="1", COLAB_T3_HOME=tmp,
                                 QT_QPA_PLATFORM="offscreen"))
         subprocess.run([python, "-B", "-m", "colab_cli.cli", "version"], cwd=root, check=True)
-    with archive.open("rb") as stream:
+    with open(archive, "rb") as stream:
         print(archive, hashlib.file_digest(stream, "sha256").hexdigest())

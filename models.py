@@ -19,6 +19,7 @@ class Model:
     kv: int
     limit: int
     projection: str = ""
+    quant: str = ""
 
     def memory(self, context, vision=False):
         return self.size + max(2.4, self.size * .12) + context * self.kv / 1048576 + (1.2 if vision and self.projection else 0)
@@ -30,10 +31,11 @@ class Model:
         return next((n for n in options if n <= self.limit and self.memory(n, vision) <= available), 0)
 
     def args(self, context, vision):
-        alias = re.sub("[^a-z0-9]+", "-", self.name.lower()).strip("-")[:44]
+        alias = re.sub("[^a-z0-9]+", "-", self.name.lower()).strip("-")[:44] or "model"
         alias += "-" + hashlib.sha256((self.repo + "/" + self.file).encode()).hexdigest()[:7]
         return ["up", "--existing", "--test-tools", "--tunnel", "ssh", "--provider", "colab",
                 "--repo", self.repo, "--model-file", self.file, "--alias", alias,
+                *(["--quant", self.quant] if self.quant else []),
                 "--display-name", self.name + " · Colab", "--context", str(context),
                 "--output", str(min(16384, context // 2)), "--size-gib", str(self.size),
                 *(["--mmproj-file", self.projection] if vision and self.projection else ["--no-mmproj"])]
@@ -53,7 +55,7 @@ def catalog(quant, path=None):
         size = q4 if quant == "Q4_K_M" else q6
         if size:
             file = repo.split("/")[1].removesuffix("-GGUF") + "-" + quant + ".gguf"
-            yield Model(name + " · " + quant, repo, file, category, size, kv, limit, *proj)
+            yield Model(name + " · " + quant, repo, file, category, size, kv, limit, *proj, quant=quant)
 
 
 def hf_json(path):
@@ -64,15 +66,20 @@ def hf_json(path):
 def search(query):
     repo = query.removeprefix("https://huggingface.co/").strip("/")
     if "/" not in repo:
-        return [r["id"] for r in hf_json("?filter=gguf&limit=18&search=" + quote(repo))]
+        return [r["id"] for r in hf_json("?filter=gguf&limit=18&search=" + quote(repo))
+                if not r.get("private") and not r.get("gated")]
     repo = "/".join(repo.split("/")[:2])
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or ".." in repo:
         raise ValueError("Repositorio no válido")
     data = hf_json("/" + repo + "?blobs=true")
+    if data.get("private") or data.get("gated"):
+        return []
     results = []
     for item in data["siblings"]:
         f = item["rfilename"]
-        if (re.fullmatch(r"[\w.+/-]+\.gguf", f, re.I) and not f.startswith(("/", "-"))
-                and ".." not in f and not re.search("mmproj|[0-9]-of-[0-9]", f, re.I) and item.get("size")):
-            results.append(Model(f[:-5], repo, f, "Externo", item["size"] / 2**30, 256, 8192))
+        size = item.get("size")
+        if (isinstance(size, int) and size >= 2**20 and
+                re.fullmatch(r"[\w.+/-]+\.gguf", f, re.I) and not f.startswith(("/", "-"))
+                and ".." not in f and not re.search("mmproj|[0-9]-of-[0-9]", f, re.I)):
+            results.append(Model(f[:-5], repo, f, "Externo", size / 2**30, 256, 8192))
     return results

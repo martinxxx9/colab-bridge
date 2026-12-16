@@ -1,13 +1,13 @@
 ﻿import os
-import unittest
-from unittest.mock import patch, Mock
-from pathlib import Path
 import tempfile
 import time
+import unittest
+from importlib.util import find_spec
+from unittest.mock import Mock, patch
 
+import bridge
 import colab_t3 as cli
 import models
-import bridge
 
 
 class Logic(unittest.TestCase):
@@ -16,7 +16,7 @@ class Logic(unittest.TestCase):
              patch.object(cli, "get_sessions", side_effect=[{}, {"colab-bridge": {"hardware": "G4"}}]), \
              patch.object(cli, "grab_gpu"), patch.object(cli, "load_state", return_value={}), \
              patch.object(cli, "save_state") as save, patch.object(cli, "run_remote", return_value=(
-                 0, "", dict(ok=True, gpu_name="NVIDIA A100", free_gib=38))) as run:
+                 0, "", {"ok": True, "gpu_name": "NVIDIA A100", "free_gib": 38})) as run:
             self.assertEqual(cli.main(["reserve", "--gpu", "G4"]), 0)
             self.assertEqual(run.call_args.args[2], {"action": "status"})
             save.assert_not_called()
@@ -50,7 +50,7 @@ class Logic(unittest.TestCase):
 
     def test_hf(self):
         files = ["a.gguf", "../a.gguf", "mmproj.gguf", "name-00001-of-00002.gguf", "sub/b.gguf"]
-        with patch.object(models, "hf_json", return_value={"siblings": [{"rfilename": f, "size": 5000} for f in files]}):
+        with patch.object(models, "hf_json", return_value={"siblings": [{"rfilename": f, "size": 5 * 2**20} for f in files]}):
             self.assertEqual([m.file for m in models.search("https://huggingface.co/b/a")], ["a.gguf", "sub/b.gguf"])
 
     def test_speed_requires_multiple_tokens(self):
@@ -78,15 +78,11 @@ class Logic(unittest.TestCase):
         self.assertIn("h de saldo", bridge.usage("balance: 10\nusage rate: 2.00/hr", "es"))
 
 
-try:
+if find_spec("PySide6"):
     import studio
-except ModuleNotFoundError as e:
-    if e.name != "PySide6":
-        raise
-    studio = None
 
 
-@unittest.skipUnless(studio, "PySide6 no instalado")
+@unittest.skipUnless(find_spec("PySide6"), "PySide6 no instalado")
 class Desktop(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -103,6 +99,40 @@ class Desktop(unittest.TestCase):
         self.w.poll = Mock()
         self.w.show()
         self.addCleanup(self.w.hide)
+
+    def test_late_tick_and_usage_timeout(self):
+        import subprocess
+        w = self.w
+        w.page, w.started, w.next_poll, w.elapsed = 2, 100, 160, Mock()
+        with patch.object(studio.time, "monotonic", return_value=161):
+            w.tick()
+        w.poll.assert_called_once()
+        w.stats.disconnect()
+        received = []
+        w.stats.connect(received.append)
+        with patch.object(cli, "colab_exe"), patch.object(cli, "colab_env", return_value={}), \
+                patch.object(cli, "run_capture", side_effect=subprocess.TimeoutExpired("usage", 20)), \
+                patch.object(cli, "run_remote", return_value=(0, "", {})), \
+                patch.object(cli, "load_state", return_value={"tunnel_url": "local", "api_key": "fixture", "alias": "test"}), \
+                patch.object(cli, "check_endpoint", return_value={"ok": True}), \
+                patch.object(studio.threading, "Thread", side_effect=lambda **kw: Mock(start=kw["target"])):
+            studio.Studio.poll(w)
+        self.assertTrue(received[0]["online"])
+        self.assertTrue(received[0]["usage_unavailable"])
+
+    def test_log_fragments_and_bounded_parser(self):
+        w = self.w
+        w.consume("https://accounts.goo")
+        w.consume("gle.com/oauth?fixture=1\n")
+        w.consume("https://accounts.google.com/" + "x" * 17000)
+        w.consume("fixture=2\nTOOLS=ok\nSPEED=9.8\n")
+        for _ in range(100):
+            w.consume("x" * 1024 + "\n")
+        self.assertNotIn("fixture", w.log.toPlainText())
+        self.assertIn("[Google OAuth]", w.log.toPlainText())
+        self.assertLessEqual(len(w.buffer), 65536)
+        self.assertIn("TOOLS=ok", w.buffer)
+        self.assertIn("SPEED=9.8", w.buffer)
 
     def test_defaults_english_and_dark(self):
         w = self.w
@@ -270,7 +300,7 @@ class Desktop(unittest.TestCase):
         w.destination.setCurrentIndex(1)
         with patch.object(w, "run") as run, patch.object(cli, "_ssh_exe", return_value="ssh"), patch.object(cli, "_ssh_keygen", return_value="keygen"):
             w.action.click()
-            w.info = dict(gpu_name="Tesla T4", free_gib=14.56, vram_gib=15)
+            w.info = {"gpu_name": "Tesla T4", "free_gib": 14.56, "vram_gib": 15}
             w.show_page(1)
             w.action.click()
             self.assertIn("--no-configure", run.call_args.args[0])
@@ -287,7 +317,7 @@ class Desktop(unittest.TestCase):
             self.assertIn(name, studio.bridge.guide(name, 3))
             self.assertIn(name, studio.bridge.guide(name, 3, "es"))
         self.w.destination.setCurrentText("OpenCode")
-        self.w.info = dict(gpu_name="T4", vram_gib=15, free_gib=14)
+        self.w.info = {"gpu_name": "T4", "vram_gib": 15, "free_gib": 14}
         self.w.show_page(1)
         with patch.object(self.w, "run") as run:
             self.w.next()
@@ -296,16 +326,16 @@ class Desktop(unittest.TestCase):
 
     def test_recover_then_reconnect(self):
         w = self.w
-        st = dict(client="OpenCode", display_name="Prueba", repo="a/b", model_file="a.gguf", context=8192)
+        st = {"client": "OpenCode", "display_name": "Prueba", "repo": "a/b", "model_file": "a.gguf", "context": 8192}
         with patch.object(w, "run") as run:
-            w.result("recover", (st, dict(gpu_name="T4"), False))
+            w.result("recover", (st, {"gpu_name": "T4"}, False))
             self.assertEqual(w.page, 2)
             self.assertEqual(w.action.text(), "Open OpenCode")
             run.assert_called_once_with(["reconnect"])
             self.assertTrue(w.release.isEnabled())
 
     def test_auto_down(self):
-        self.w.info = dict(gpu_name="T4")
+        self.w.info = {"gpu_name": "T4"}
         self.w.preference("auto_down", True)
         with patch.object(self.w, "run") as run:
             self.w.closeEvent(Mock())
@@ -314,7 +344,7 @@ class Desktop(unittest.TestCase):
 
     def test_t4_suggestion(self):
         w = self.w
-        w.info = dict(gpu_name="Tesla T4", free_gib=14.56, vram_gib=15)
+        w.info = {"gpu_name": "Tesla T4", "free_gib": 14.56, "vram_gib": 15}
         w.show_page(1)
         self.assertEqual(w.selected[0].repo, "unsloth/Qwen3-8B-GGUF")
         self.assertEqual(w.selected[1], 32768)
@@ -329,7 +359,7 @@ class Desktop(unittest.TestCase):
 
     def test_vram_filter(self):
         w = self.w
-        w.info = dict(gpu_name="Tesla T4", free_gib=14.56, vram_gib=15)
+        w.info = {"gpu_name": "Tesla T4", "free_gib": 14.56, "vram_gib": 15}
         w.show_page(1)
         count = sum(tile.isEnabled() for tile in w.tiles)
         self.assertGreater(count, 0)

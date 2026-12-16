@@ -132,9 +132,16 @@ def sync_catalog(path):
                 len(extra) <= 1 and all(re.fullmatch(r"[\w.-]+\.gguf", f) for f in extra)):
             raise ValueError("Perfil no válido")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(raw)
-    tmp.replace(path)
+    if path.is_file() and path.read_bytes() == raw:
+        return len(rows)
+    # Startup and manual refresh can overlap. Never share a staging file.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        tmp = Path(handle.name)
+    try:
+        tmp.write_bytes(raw)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return len(rows)
 
 

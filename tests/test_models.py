@@ -1,14 +1,53 @@
+import io
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.request import HTTPRedirectHandler
 
+import colab_t3 as cli
 import models
+from examples import chat
 
 
 class ModelTests(unittest.TestCase):
+    def test_profile_quantization_replaces_previous_choice(self):
+        state = {}
+        for quant in ["Q6_K", "Q4_K_M"]:
+            model = next(models.catalog(quant))
+            args = cli.build_parser().parse_args(model.args(8192, False))
+            state = cli.resolve_up_options(args, state)
+            self.assertEqual(state["quant"], quant)
+            self.assertTrue(state["model_file"].endswith(quant + ".gguf"))
+
+    def test_unicode_model_has_parseable_alias(self):
+        model = models.Model("模型", "example/gguf", "模型.gguf", "Externo", 3, 256, 8192)
+        args = cli.build_parser().parse_args(model.args(8192, False))
+        self.assertRegex(args.alias, r"^model-[0-9a-f]{7}$")
+
+    def test_public_downloadable_models_only(self):
+        hits = [{"id": "a/b"}, {"id": "a/c", "private": True}, {"id": "a/d", "gated": "auto"}]
+        with patch.object(models, "hf_json", return_value=hits):
+            self.assertEqual(models.search("example"), ["a/b"])
+        files = [{"rfilename": f"{i}.gguf", "size": size}
+                 for i, size in enumerate([128, None, "invalid", 2**20])]
+        with patch.object(models, "hf_json", return_value={"siblings": files}) as api:
+            self.assertEqual([m.file for m in models.search("a/b")], ["3.gguf"])
+            api.return_value = {"gated": "manual", "siblings": files}
+            self.assertEqual(models.search("a/d"), [])
+
+    def test_chat_example_key_stays_on_original_request(self):
+        with patch("builtins.input", side_effect=["", "model"]), patch("builtins.print"), \
+                patch.object(chat, "getpass", return_value="fixture"), patch.object(chat, "build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"51"}}]}')
+            chat.main()
+            request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer fixture")
+        redirected = HTTPRedirectHandler().redirect_request(request, None, 302, "", {}, "http://localhost:9000/")
+        self.assertFalse(redirected.has_header("Authorization"))
+
     def test_quantizations_share_rows_until_atomic_update(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "catalog.json"

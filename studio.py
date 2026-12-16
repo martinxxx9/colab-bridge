@@ -398,6 +398,8 @@ class Studio(QWidget):
         self.speed_num, self.speed_kind, self.speed = "", "test", ""
         self.job = self.proc = self.info = self.selected = None
         self.log_pending = ""
+        self.discard_log_line = False
+        self.next_poll = 0.0
         saved_gpu = self.prefs.value("gpu", cli.DEFAULT_GPU)
         self.gpu = next((i for i, g in enumerate(GPU_OPTIONS) if g[3] == saved_gpu), 0)
         self.last_wait = self.prefs.value("wait", "3h")
@@ -419,7 +421,10 @@ class Studio(QWidget):
         self.completed.connect(self.result)
         self.catalog_path = cli.state_dir() / "catalog.json"
         self.remote, self.serial, self.polling = None, 0, False
-        self.session = cli.load_state().get("session") or cli.DEFAULT_SESSION
+        previous = cli.load_state()
+        self.session = previous.get("session") or cli.DEFAULT_SESSION
+        self.pending = bool(previous.get("active"))
+        self.recovery_superseded = False
         self.started = None
         self.apply_theme(self.dark)
 
@@ -529,13 +534,11 @@ class Studio(QWidget):
             QTimer.singleShot(100, lambda: self.check_version(True))
         if self.prefs.value("catalog", True, type=bool) and not os.getenv("BRIDGE_OFFLINE"):
             QTimer.singleShot(200, lambda: self.sync(True))
-        previous = cli.load_state()
         if previous.get("active") and previous.get("tunnel_mode") == "ssh" and previous.get("api_key"):
-            self.pending = True
             self.hint.setText(self.t("Checking the previous session…", "Comprobando la sesión anterior…"))
             self.controls()
             self.recover(previous)
-        elif self.prefs.value("reserved", False, type=bool):
+        elif self.pending or self.prefs.value("reserved", False, type=bool):
             self._probe_reason = "startup"
             self.hint.setText(self.t("Checking whether a Colab VM is active…", "Comprobando si hay una VM activa en Colab…"))
             self.probe()
@@ -749,14 +752,22 @@ class Studio(QWidget):
 
     # ------------------------------------------------------------------ actividad
     def append_log(self, text):
-        masked = re.sub(r"https://accounts\.google\.com/\S+", "[Google OAuth]", text)
-        self.log_pending += masked
-        while "\n" in self.log_pending:
-            line, self.log_pending = self.log_pending.split("\n", 1)
-            self._insert_log_line(line)
-        if len(self.log_pending) > 400:
-            chunk, self.log_pending = self.log_pending[:-200], self.log_pending[-200:]
-            self._insert_log_line(chunk)
+        # A URL can span several reads from the child process.
+        lines = (self.log_pending + text).split("\n")
+        self.log_pending = lines.pop()
+        for line in lines:
+            if not self.discard_log_line:
+                self._insert_log_line(self.mask_log(line))
+            self.discard_log_line = False
+        if self.discard_log_line or len(self.log_pending) > 16384:
+            if not self.discard_log_line:
+                self._insert_log_line(self.t("[Long line omitted]", "[Línea larga omitida]"))
+            self.log_pending = ""
+            self.discard_log_line = True
+
+    @staticmethod
+    def mask_log(text):
+        return re.sub(r"https://accounts\.google\.com/\S+", "[Google OAuth]", text)
 
     def _insert_log_line(self, line):
         c = colors()
@@ -797,6 +808,12 @@ class Studio(QWidget):
     # ------------------------------------------------------------------ resultado de tareas
     def result(self, kind, data):
         self.tasks.discard(kind)
+        if kind == "recover":
+            if self.recovery_superseded or self.job or self.page != 0:
+                return
+            if isinstance(data, Exception):
+                self._probe_reason = "recovery"
+                self.probe()
         if kind == "probe":
             self.handle_probe(data if isinstance(data, dict) else None)
             return
@@ -818,7 +835,7 @@ class Studio(QWidget):
             if kind not in ("catalog", "version"):
                 self.error(str(data))
             return
-        if kind == "recover" and not self.job and self.page == 0 and not self.pending:
+        if kind == "recover":
             st, self.info, online = data
             self.client = st.get("client", "T3 Code")
             if self.client not in bridge.CLIENTS:
@@ -835,6 +852,8 @@ class Studio(QWidget):
                 if self.prefs.value("reconnect", True, type=bool):
                     self.run(["reconnect"])
         elif kind == "catalog-manual":
+            if self.page == 1 and self.remote is None and not self.job:
+                self.refresh()
             self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
         elif kind.startswith("version"):
             if data and not self.job:
@@ -896,7 +915,7 @@ class Studio(QWidget):
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
-        self.history = QTextEdit()
+        self.history = QPlainTextEdit()
         self.history.setReadOnly(True)
         for msg in self.transcript:
             role = self.t("You", "Tú") if msg["role"] == "user" else self.t("Model", "Modelo")
@@ -947,7 +966,7 @@ class Studio(QWidget):
         self.box.setContentsMargins(36, 18, 36, 18)
         self.box.setSpacing(12)
         self.scroll.setWidget(self.body)
-        steps = QHBoxLayout()
+        steps = self.steps = QHBoxLayout()
         steps.setSpacing(10)
         step_names = ([self.t("GPU", "Gráfica"), self.t("Model", "Modelo"), self.t("Connection", "Conexión")])
         for i, text in enumerate(step_names):
@@ -1004,7 +1023,7 @@ class Studio(QWidget):
             self.tiles.append(tile)
         self.pick(selected)
         opt, l = panel()
-        cells = QHBoxLayout()
+        cells = self.gpu_cells = QHBoxLayout()
         cells.setSpacing(24)
         wait_cell = QVBoxLayout()
         wait_cell.setSpacing(8)
@@ -1123,6 +1142,8 @@ class Studio(QWidget):
             return self.reset()
         self.serial += 1
         serial = self.serial
+        self.remote = []  # Empty external results must never fall back to a local model.
+        self.refresh()
         self.note.setText(self.t("Querying Hugging Face…", "Consultando Hugging Face…"))
         def fetch():
             try:
@@ -1136,6 +1157,8 @@ class Studio(QWidget):
         if serial != self.serial or self.page != 1 or self.job:
             return
         if isinstance(data, str) or not data:
+            self.remote = []
+            self.refresh()
             self.note.setText(self.t("No complete public GGUF files found. Check the search or your connection.",
                                      "Sin archivos GGUF públicos completos. Revisa la búsqueda o la conexión."))
             return
@@ -1150,6 +1173,10 @@ class Studio(QWidget):
         self.tiles = []
         self.selected = None
         self.action.setEnabled(False)
+        if self.remote == []:
+            self.hint.setText(self.t("Search again or return to the catalog.",
+                                     "Repite la búsqueda o vuelve al catálogo."))
+            return
         self.hint.setText(self.t("Select a model that fits in the GPU.", "Selecciona un modelo que quepa en la GPU."))
         self.quant.setEnabled(not self.remote)
         self.category.setEnabled(not self.remote)
@@ -1212,8 +1239,13 @@ class Studio(QWidget):
         cols = 3 if self.width() >= 940 else 2
         self.art.setVisible(self.width() >= 760)
         if hasattr(self, "body") and isinstance(self.body.layout(), QVBoxLayout):
-            margin = 22 if self.width() < 760 else 36
-            self.body.layout().setContentsMargins(margin, 18, margin, 18)
+            compact = self.width() < 800
+            margin = 16 if compact else 36
+            self.body.layout().setContentsMargins(margin, 12, margin, 12)
+            self.steps.setSpacing(1 if self.width() < 700 else 10)
+            if self.page == 0:
+                direction = QHBoxLayout.Direction
+                self.gpu_cells.setDirection(direction.TopToBottom if compact else direction.LeftToRight)
         for i, t in enumerate(self.tiles):
             self.grid.addWidget(t, i // cols, i % cols)
         for i in range(3):
@@ -1304,23 +1336,30 @@ class Studio(QWidget):
         if self.polling or self.job or not cli.colab_exe().exists():
             return
         self.polling = True
+        self.next_poll = time.monotonic() + 60
         page = self.page
         def read():
             data = {}
+            exe = cli.colab_exe()
             try:
-                exe = cli.colab_exe()
                 usage = cli.run_capture(cli.colab_command(exe, "usage"), timeout=20, env=cli.colab_env())
                 data["usage"] = bridge.usage(usage.stdout, self.lang)
                 m = re.search(r"balance:\s*([\d.]+)", usage.stdout)
                 if m:
                     data["balance"] = m[1]
-                if page == 2:
+            except (OSError, subprocess.SubprocessError, cli.ToolError, ValueError):
+                data["usage_unavailable"] = True
+            if page == 2:
+                try:
                     _, _, info = cli.run_remote(cli.REMOTE_AGENT, self.session, {"action": "status"}, exe, timeout=45, echo=False)
                     data["info"] = info or {}
+                except Exception:
+                    data["info"] = {}
+                try:
                     st = cli.load_state()
                     data["online"] = bool(st.get("tunnel_url") and cli.check_endpoint(st["tunnel_url"], st["api_key"], st["alias"])["ok"])
-            except Exception:
-                data["online"] = False
+                except Exception:
+                    data["online"] = False
             self.stats.emit(data)
         threading.Thread(target=read, daemon=True).start()
 
@@ -1333,6 +1372,8 @@ class Studio(QWidget):
             return
         if data.get("usage"):
             self.cost.setText(data["usage"] + " · " + self.t("account estimate", "estimación de la cuenta"))
+        elif data.get("usage_unavailable"):
+            self.cost.setText(self.t("Usage unavailable", "Consumo no disponible"))
         if "online" in data:
             self.subtitle.setText((self.selected[0].name if self.selected else "Colab Bridge") if data["online"]
                                   else self.t("No response from the server. Check the status.", "Sin respuesta del servidor. Comprueba el estado."))
@@ -1369,7 +1410,7 @@ class Studio(QWidget):
         elif self.page == 2 and hasattr(self, "elapsed"):
             secs = int(time.monotonic() - (self.started or time.monotonic()))
             self.elapsed.setText(f"{self.t('Time since detection', 'Tiempo desde la detección')}   {secs // 3600:02}:{secs // 60 % 60:02}:{secs % 60:02}    ·    {self.speed_text()}")
-            if secs % 60 == 0:
+            if time.monotonic() >= self.next_poll:
                 self.poll()
 
     # ------------------------------------------------------------------ acciones
@@ -1380,7 +1421,7 @@ class Studio(QWidget):
         self.controls()
 
     def has_gpu(self):
-        return bool(self.pending or self.info or cli.load_state().get("active"))
+        return bool(self.pending or self.info)
 
     def next(self):
         if self.page == 0:
@@ -1493,6 +1534,8 @@ class Studio(QWidget):
         if self.job:
             return
         self.job = args[0]
+        if self.job in ("reserve", "up", "down"):
+            self.recovery_superseded = True
         if self.job in ("reserve", "up"):
             args = [*args, "--session", self.session]
         self.stage = {
@@ -1528,6 +1571,20 @@ class Studio(QWidget):
     def consume(self, text):
         text = cli.ANSI_RE.sub("", text)
         self.buffer += text
+        if len(self.buffer) > 65536:
+            # Keep protocol results even if progress output fills the parsing window.
+            head, tail = self.buffer[:-32768], self.buffer[-32768:]
+            split = tail.find("\n")
+            if split >= 0:
+                head += tail[:split]
+                tail = tail[split+1:]
+            markers = ("TOOLS=ok", "OpenCode reconoce", "Iniciando llama-server")
+            saved = [m for m in markers if m in head]
+            for pattern in (r"GPU_INFO=[^\n]+", r"SPEED=[\d.]+"):
+                matches = re.findall(pattern, head)
+                if matches:
+                    saved.append(matches[-1][:8192])
+            self.buffer = "\n".join([*saved, tail])
         self.append_log(text)
         prompt = "Press Enter after you have granted access"
         if prompt in self.buffer:
@@ -1596,6 +1653,8 @@ class Studio(QWidget):
 
     def done(self, code):
         job, self.job, self.proc = self.job, None, None
+        if self.log_pending or self.discard_log_line:
+            self.append_log("\n")
         self.google_link.show()
         self.auth.setEnabled(True)
         self.auth.setPlaceholderText(self.t("Paste the Google code", "Pega el código de Google"))
@@ -1603,7 +1662,7 @@ class Studio(QWidget):
         self.authbar.hide()
         if code or self.cancelled:
             self.exit_after_down = False
-            detail = self.buffer.split("ERROR: ")[-1].strip().splitlines()
+            detail = self.mask_log(self.buffer.split("ERROR: ")[-1]).strip().splitlines()
             msg = (self.t("Operation cancelled.", "Operación cancelada.") if self.cancelled
                    else (detail[0][:190] if detail else self.t("Operation failed.", "Operación fallida.")))
             if job in ("reserve", "up"):
@@ -1641,8 +1700,6 @@ class Studio(QWidget):
             speed = re.findall(r"SPEED=([\d.]+)", self.buffer)
             self.set_speed(speed[-1] if speed else "", "test")
             self.show_page(2)
-            if "OpenCode reconoce" in self.buffer:
-                self.buffer = self.buffer  # se conserva para la etiqueta de la conexión
         elif job == "down":
             self.info = None
             self.set_reserved(False)
@@ -1674,13 +1731,17 @@ class Studio(QWidget):
             self.run(["down", "--session", self.session])
 
     def stop(self):
-        if not self.proc or self.proc.poll() is not None:
+        proc = self.proc
+        if not proc or proc.poll() is not None:
             return
         if QMessageBox.question(self, self.t("Cancel", "Cancelar"),
                 self.t("Stop the local operation? The VM may keep consuming units until you click Release GPU.",
                        "¿Detener la operación local? La VM puede seguir consumiendo unidades hasta que pulses Liberar GPU.")) == QMessageBox.Yes:
+            # The modal dialog can dispatch completion events or start a new job.
+            if self.proc is not proc or proc.poll() is not None:
+                return
             self.cancelled = True
-            pid = self.proc.pid
+            pid = proc.pid
             if os.name == "nt":
                 threading.Thread(target=lambda: cli.run_capture(["taskkill", "/PID", str(pid), "/T", "/F"]), daemon=True).start()
             else:
@@ -1691,8 +1752,8 @@ class Studio(QWidget):
         if self.job:
             self.stop()
             event.ignore()
-        elif self.pending or self.info or cli.load_state().get("active"):
-            if self.prefs.value("auto_down", False, type=bool) and (self.info or cli.load_state().get("active") or self.pending):
+        elif self.has_gpu():
+            if self.prefs.value("auto_down", False, type=bool):
                 event.ignore()
                 self.exit_after_down = True
                 self.run(["down", "--session", self.session])

@@ -5,5 +5,7 @@
  ["Qwen2.5 Coder 14B","bartowski/Qwen2.5-Coder-14B-Instruct-GGUF","Programación",8.37,11.29,192,32768],
  ["Qwen2.5 Coder 7B","bartowski/Qwen2.5-Coder-7B-Instruct-GGUF","Programación",4.36,5.82,56,32768],
  ["Qwen3 8B","unsloth/Qwen3-8B-GGUF","Razonamiento",4.68,6.26,144,32768],
- ["Llama 3.3 70B","bartowski/Llama-3.3-70B-Instruct-GGUF","General",39.60,null,320,131072]
+ ["Llama 3.3 70B","bartowski/Llama-3.3-70B-Instruct-GGUF","General",39.60,null,320,131072],
+ ["Qwen2.5 Coder 3B","bartowski/Qwen2.5-Coder-3B-Instruct-GGUF","Programación",1.80,2.37,36,32768],
+ ["Qwen3 4B Instruct 2507","unsloth/Qwen3-4B-Instruct-2507-GGUF","General",2.33,3.08,144,131072]
 ]

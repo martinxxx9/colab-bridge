@@ -1,12 +1,12 @@
 import hashlib
 import io
-from zipfile import ZipFile
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch, Mock
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 import bridge
 import colab_t3 as cli
@@ -20,8 +20,8 @@ class Features(unittest.TestCase):
         with ZipFile(buf, "w") as archive:
             archive.writestr("Colab-Bridge/Colab-Bridge.exe", b"fixture")
         raw = buf.getvalue()
-        asset = dict(name=name, browser_download_url=url, digest="sha256:wrong")
-        release = dict(tag_name="v2.0.0", assets=[asset])
+        asset = {"name": name, "browser_download_url": url, "digest": "sha256:wrong"}
+        release = {"tag_name": "v2.0.0", "assets": [asset]}
         with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
                 patch.object(bridge, "urlopen", side_effect=lambda *a, **k: io.BytesIO(raw)):
             with self.assertRaises(ValueError):
@@ -46,6 +46,14 @@ class Features(unittest.TestCase):
             original=Path("catalog.json").read_bytes()
             with patch.object(bridge,"urlopen",return_value=io.BytesIO(original)):
                 self.assertGreater(bridge.sync_catalog(dest),0)
+            with patch.object(bridge,"urlopen",return_value=io.BytesIO(original)), patch.object(Path,"replace") as swap:
+                bridge.sync_catalog(dest)
+                swap.assert_not_called()
+            with patch.object(bridge,"urlopen",return_value=io.BytesIO(original+b" ")), \
+                    patch.object(Path,"replace",side_effect=OSError("busy")):
+                with self.assertRaises(OSError):
+                    bridge.sync_catalog(dest)
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
             malicious=[["name","../bad-GGUF","General",1,2,3,4096]]
             with patch.object(bridge,"urlopen",return_value=io.BytesIO(json.dumps(malicious).encode())):
                 with self.assertRaises(ValueError):
@@ -62,12 +70,12 @@ class Features(unittest.TestCase):
         vault=Mock()
         vault.get_password.return_value="fixture"
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,COLAB_T3_HOME=folder),patch.dict("sys.modules",keyring=vault):
-            cli.save_state(dict(secure=True,session="test",api_key="fixture"))
+            cli.save_state({"secure": True,"session": "test","api_key": "fixture"})
             self.assertNotIn("fixture",cli.state_path().read_text())
             self.assertEqual(cli.load_state()["api_key"],"fixture")
 
     def test_reconnect_never_reserves(self):
-        state=dict(active=True,api_key="fixture",tunnel_mode="ssh",session="test")
+        state={"active": True,"api_key": "fixture","tunnel_mode": "ssh","session": "test"}
         with patch.object(cli,"load_state",return_value=state),patch.object(cli,"ensure_colab_cli"),patch.object(cli,"get_sessions",return_value={}),patch.object(cli,"grab_gpu") as reserve:
             self.assertRaises(cli.ToolError,cli.cmd_reconnect,None)
             reserve.assert_not_called()

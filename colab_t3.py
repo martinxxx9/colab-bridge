@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -1235,7 +1235,6 @@ def resolve_up_options(args, previous):
     session = _safe_slug(args.session or st.get("session") or DEFAULT_SESSION, "session")
     same = st.get("session") == session
     base = st if same else {}
-    previous_models = previous if isinstance(previous, dict) else {}
 
     repo = args.repo or base.get("repo") or DEFAULT_REPO
     quant = args.quant or base.get("quant") or DEFAULT_QUANT
@@ -1797,7 +1796,6 @@ def cmd_configure(args):
         raise ToolError("No hay ningun endpoint guardado. Ejecuta `colab-t3 up` primero.")
     if args.opencode_config:
         state["opencode_config"] = str(Path(args.opencode_config).expanduser())
-        save_state(state)
     _save_opencode(
         state,
         base_url=state["tunnel_url"],
@@ -1805,6 +1803,8 @@ def cmd_configure(args):
         output=int(state.get("output") or DEFAULT_OUTPUT),
         served_model_id=state.get("resolved_model_id") or state.get("alias"),
     )
+    state["configured"] = True
+    save_state(state)
     return 0
 
 
@@ -1896,8 +1896,6 @@ def cmd_down(args):
     state = load_state()
     session = args.session or state.get("session") or DEFAULT_SESSION
     emit(f"== colab-t3 down  (sesion: {session}) ==")
-    stop_local_tunnel(state)
-    save_state(state)
 
     colab = colab_exe()
     if colab.exists():
@@ -1913,6 +1911,10 @@ def cmd_down(args):
     else:
         raise ToolError("Sin cliente de Colab. No se pudo confirmar la parada.")
 
+    # A different named VM has no ownership of the current local connection.
+    if session != state.get("session"):
+        return 0
+    stop_local_tunnel(state)
     if args.remove_config and state.get("provider"):
         cfg_path = Path(state.get("opencode_config") or default_opencode_config()).expanduser()
         try:

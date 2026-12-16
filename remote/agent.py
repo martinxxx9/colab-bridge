@@ -332,7 +332,6 @@ def find_llama_server(root):
 
 
 def llama_assets(tag):
-    base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}"
     return [
         (f"llama-{tag}-bin-{CUDA_FLAVOR}.tar.gz", "llama.cpp + CUDA"),
         (f"cudart-llama-{tag}-bin-{CUDA_FLAVOR}.tar.gz", "runtime CUDA 12.8"),
@@ -381,33 +380,36 @@ def ensure_llama(tag):
     tag = str(tag or "b13335")
     tag_dir = WORK / f"llama-{tag}"
     server = find_llama_server(tag_dir)
-    if server is None:
-        if tag_dir.exists():
-            shutil.rmtree(tag_dir, ignore_errors=True)
+    # llama-server alone can be left behind when the CUDA download fails.
+    for filename, label in llama_assets(tag):
+        complete = tag_dir / f".{filename}.complete"
+        if complete.is_file() and server is not None:
+            continue
+        complete.unlink(missing_ok=True)
         DOWNLOADS.mkdir(parents=True, exist_ok=True)
         tag_dir.mkdir(parents=True, exist_ok=True)
-        for filename, label in llama_assets(tag):
-            archive = DOWNLOADS / filename
-            url = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{filename}"
-            log(f"Descargando {label} ({filename})...")
-            try:
-                with Heartbeat(f"Descargando {filename}"):
-                    run(["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3",
-                         "--connect-timeout", "20", "-sS", "-o", archive, url],
-                        quiet=True, timeout=900)
-            except Exception as exc:
-                raise RuntimeError(
-                    f"No se pudo descargar {filename} del release {tag} de llama.cpp: {exc}"
-                )
-            log(f"Extrayendo {filename}...")
-            run(["tar", "-xzf", archive, "-C", tag_dir], timeout=300)
-            try:
-                archive.unlink()
-            except OSError:
-                pass
-        server = find_llama_server(tag_dir)
-        if server is None:
-            raise RuntimeError(f"No se encontro llama-server tras extraer el release {tag}.")
+        archive = DOWNLOADS / filename
+        url = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{filename}"
+        log(f"Descargando {label} ({filename})...")
+        try:
+            with Heartbeat(f"Descargando {filename}"):
+                run(["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3",
+                     "--connect-timeout", "20", "-sS", "-o", archive, url],
+                    quiet=True, timeout=900)
+        except Exception as exc:
+            raise RuntimeError(
+                f"No se pudo descargar {filename} del release {tag} de llama.cpp: {exc}"
+            )
+        log(f"Extrayendo {filename}...")
+        run(["tar", "-xzf", archive, "-C", tag_dir], timeout=300)
+        try:
+            archive.unlink()
+        except OSError:
+            pass
+        complete.touch()
+    server = find_llama_server(tag_dir)
+    if server is None:
+        raise RuntimeError(f"No se encontro llama-server tras extraer el release {tag}.")
     try:
         server.chmod(server.stat().st_mode | 0o111)
     except OSError:
@@ -578,7 +580,7 @@ def action_bootstrap(params):
 
     # 1) Reutilizar un servidor ya levantado con esta misma configuracion.
     old = read_json(STATE_PATH)
-    if isinstance(old, dict) and old.get("config") == cfg and pid_alive(old.get("pid")):
+    if not params.get("restart") and isinstance(old, dict) and old.get("config") == cfg and pid_alive(old.get("pid")):
         log("El servidor ya esta configurado con estos parametros; comprobando salud...")
         try:
             served = wait_ready(old["pid"], port, api_key, alias,

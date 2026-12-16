@@ -14,7 +14,8 @@ def main():
     payload = {"model": model, "messages": [{"role": "user", "content": "¿Cuánto es 17 por 3?"}],
                "max_tokens": 512, "stream": False}
     request = Request(base.rstrip("/") + "/chat/completions", json.dumps(payload).encode(),
-                      {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+                      {"Content-Type": "application/json"})
+    request.add_unredirected_header("Authorization", "Bearer " + key)
     with build_opener(ProxyHandler({})).open(request, timeout=600) as response:
         print(json.load(response)["choices"][0]["message"]["content"])
 

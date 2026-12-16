@@ -376,7 +376,7 @@ class TestCmdUpFlow(unittest.TestCase):
                  mock.patch.object(ct, "open_ssh_tunnel", return_value=("http://127.0.0.1:18080/v1", 4321)) as tunnel, \
                  mock.patch.object(ct, "check_endpoint", return_value={"ok": True, "health_status": 200, "models_status": 200, "models": ["qwen4-35b-a3b-cyber"], "detail": ""}), \
                  mock.patch.object(ct, "smoke_chat", return_value=(True, "0.4s; 'OK'")) as smoke, \
-                 mock.patch.object(ct, "reload_opencode_service") as reloaded, \
+                 mock.patch.object(ct, "reload_opencode_service"), \
                  mock.patch.object(ct, "verify_opencode_model", return_value=True):
                 rc = ct.cmd_up(args)
             self.assertEqual(rc, 0)
@@ -406,6 +406,84 @@ class TestCmdUpFlow(unittest.TestCase):
             self.assertEqual(model["limit"], {"context": 32768, "output": 16384})
             self.assertEqual(model["modelID"], "qwen4-35b-a3b-cyber")
             self.assertTrue((home / "opencode.jsonc.colab-t3.bak").exists())
+
+
+class TestLifecycle(unittest.TestCase):
+    def test_interrupted_cuda_download_retries_only_missing_archive(self):
+        agent = load_agent_module()
+        downloads = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "curl":
+                downloads.append(cmd[-2].name)
+                if len(downloads) == 2:
+                    raise TimeoutError()
+            elif cmd[0] == "tar":
+                (cmd[-1] / "llama-server").touch()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.WORK = Path(tmp)
+            agent.DOWNLOADS = Path(tmp) / "downloads"
+            agent.run = fake_run
+            agent.validate_llama = mock.Mock()
+            self.assertRaises(RuntimeError, agent.ensure_llama, "test")
+            agent.ensure_llama("test")
+            agent.ensure_llama("test")
+            llama, cuda = agent.llama_assets("test")
+            self.assertEqual(downloads, [llama[0], cuda[0], cuda[0]])
+
+    def test_restart_bypasses_reuse(self):
+        agent = load_agent_module()
+        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        old = {"pid": 1234, "config": agent.expected_config(params, 16384)}
+        agent.WORK = mock.Mock()
+        agent.detect_gpu = lambda: {"name": "GPU", "driver": "test", "vram_mib": 20000}
+        agent.resolve_context = lambda *_: 16384
+        agent.read_json = lambda *_: old
+        agent.pid_alive = lambda *_: True
+        agent.wait_ready = mock.Mock(return_value="test")
+        agent.served_context = mock.Mock(return_value=16384)
+        agent.bootstrap_result = mock.Mock()
+        agent.stop_server = mock.Mock(side_effect=RuntimeError("stop requested"))
+        agent.action_bootstrap(params)
+        self.assertTrue(agent.bootstrap_result.call_args.kwargs["reused"])
+        with self.assertRaisesRegex(RuntimeError, "stop requested"):
+            agent.action_bootstrap(dict(params, restart=True))
+        agent.stop_server.assert_called_once_with(old)
+
+    def test_down_only_cleans_confirmed_matching_session(self):
+        for session, rc, cleanup in (("other", 0, False), ("current", 1, False), ("current", 0, True)):
+            state = {"session": "current", "active": True, "secure": True, "provider": "colab"}
+            vault = mock.Mock()
+            with self.subTest(session=session, rc=rc), mock.patch.dict(sys.modules, keyring=vault), \
+                    mock.patch.object(ct, "load_state", return_value=state), \
+                    mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
+                    mock.patch.object(ct, "colab_env", return_value={}), \
+                    mock.patch.object(ct, "run_stream", return_value=(rc, "")), \
+                    mock.patch.object(ct, "stop_local_tunnel") as stop, \
+                    mock.patch.object(ct, "save_state") as save:
+                args = ct.build_parser().parse_args(["down", "--session", session])
+                if rc:
+                    self.assertRaises(ct.ToolError, ct.cmd_down, args)
+                else:
+                    ct.cmd_down(args)
+                self.assertEqual(stop.called, cleanup)
+                self.assertEqual(save.called, cleanup)
+                self.assertEqual(vault.delete_password.called, cleanup)
+                self.assertEqual(state["active"], not cleanup)
+
+    def test_configure_persists_only_after_success(self):
+        state = {"tunnel_url": "http://localhost", "configured": False}
+        with mock.patch.object(ct, "load_state", return_value=state), \
+                mock.patch.object(ct, "save_state") as save, \
+                mock.patch.object(ct, "_save_opencode", side_effect=[ct.ToolError("bad"), None]):
+            args = mock.Mock(opencode_config="test.json")
+            self.assertRaises(ct.ToolError, ct.cmd_configure, args)
+            save.assert_not_called()
+            ct.cmd_configure(args)
+            save.assert_called_once_with(state)
+            self.assertTrue(state["configured"])
+            self.assertEqual(state["opencode_config"], "test.json")
 
 
 if __name__ == "__main__":
