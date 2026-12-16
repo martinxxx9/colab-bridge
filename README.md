@@ -1,110 +1,110 @@
 # Colab Bridge
 
-Ejecuta un modelo GGUF en una GPU de Google Colab y úsalo desde tu PC. El asistente para Windows permite conectar T3 Code mediante OpenCode o usar un cliente compatible con la API de OpenAI. Cada persona inicia sesión con su propia cuenta de Google.
+Run a GGUF model on a Google Colab GPU and use it from your PC. The Windows assistant lets you connect T3 Code through OpenCode or use any client compatible with the OpenAI API. Everyone signs in with their own Google account.
 
-![Selección de gráfica en tema oscuro](docs/bridge.png)
+![GPU selection in dark theme](docs/bridge.png)
 
-![Guía paso a paso de la aplicación](docs/guide.png)
+![Step-by-step guide in the app](docs/guide.png)
 
-> **Interfaz, idioma y tema:** la aplicación abre por defecto en **inglés** y en **tema oscuro**. Puedes cambiar a español en **Options → Language → Español** y alternar el tema en **Options → Dark theme**. En esta guía se usan los nombres en español; entre paréntesis aparece el texto en inglés cuando ayuda a localizarlos. Tema claro disponible en `docs/bridge-light.png`.
+> **Interface, language, and theme:** the app opens by default in **English** and **dark theme**. You can switch to Spanish in **Options → Language → Español** and toggle the theme in **Options → Dark theme**. Light theme screenshot available at `docs/bridge-light.png`.
 
-## Instalación en Windows x64
+## Windows x64 installation
 
-1. Abre **Releases** en este repositorio y descarga `Colab-Bridge-Windows-x64.zip` de la última versión. El archivo «Source code» contiene solo el código fuente.
-2. Extrae el ZIP completo en una carpeta local. Mantén juntos el ejecutable, la carpeta `runtime` y los demás archivos.
-3. Abre **Colab-Bridge.exe**. El ejecutable no está firmado. El paquete incluye Python, PySide6 y el [cliente oficial de Colab](https://github.com/googlecolab/google-colab-cli).
-4. Pulsa **Diagnóstico**. Si falta OpenSSH, instala **Cliente OpenSSH** desde las características opcionales de Windows. Para el modo T3 Code, instala también [OpenCode](https://opencode.ai/) y [T3 Code](https://t3.codes/). En modo API puedes prescindir de ambos.
+1. Open **Releases** in this repository and download `Colab-Bridge-Windows-x64.zip` from the latest version. The "Source code" archive contains only the source code.
+2. Extract the entire ZIP to a local folder. Keep the executable, the `runtime` folder, and the other files together.
+3. Run **Colab-Bridge.exe**. The executable is not code-signed. The package includes Python, PySide6, and the [official Colab client](https://github.com/googlecolab/google-colab-cli).
+4. Click **Diagnostics**. If OpenSSH is missing, install **OpenSSH Client** from the optional Windows features. For T3 Code mode, also install [OpenCode](https://opencode.ai/) and [T3 Code](https://t3.codes/). In API mode you can skip both.
 
-Necesitas Internet y una cuenta con acceso a la GPU solicitada y saldo de unidades de cómputo que permita SSH. Consulta las [restricciones de Colab](https://research.google.com/colaboratory/faq.html). Usa el programa para trabajo interactivo personal. Las máquinas son temporales y la disponibilidad de cada GPU varía.
+You need Internet access and an account with access to the requested GPU and enough compute units to allow SSH. See the [Colab restrictions](https://research.google.com/colaboratory/faq.html). Use the program for personal interactive work. Machines are temporary and GPU availability varies.
 
-## Linux y macOS · experimental
+## Linux and macOS · experimental
 
-Descarga el código fuente, extrae el archivo y ejecuta `sh run-bridge.sh` desde esa carpeta. Necesitas Python 3.12, OpenSSH y un llavero del sistema desbloqueado. En Linux instala también el soporte de entorno virtual de Python y un servicio de secretos compatible con Secret Service. El lanzador crea un entorno local e instala Qt y keyring. Abre **Opciones → Preparar** antes del primer uso. Estas plataformas se distribuyen como código fuente y están pendientes de pruebas en equipos nativos.
+Download the source code, extract the archive, and run `sh run-bridge.sh` from that folder. You need Python 3.12, OpenSSH, and an unlocked system keyring. On Linux also install Python virtual environment support and a Secret Service-compatible secrets daemon. The launcher creates a local environment and installs Qt and keyring. Open **Options → Prepare** before first use. These platforms are distributed as source code and have not yet been tested on native machines.
 
-## Guía paso a paso
+## Step-by-step guide
 
-Pulsa **Guía paso a paso** (**Step-by-step guide**) en cualquier pantalla y elige en el desplegable:
+Click **Step-by-step guide** on any screen and choose from the dropdown:
 
-- **La aplicación · Colab Bridge**: explica cómo funciona la propia app, pantalla por pantalla (conectar Google, elegir gráfica, modelo, conexión, vigilar y liberar, opciones e idioma).
-- **Conectar: T3 Code**, **OpenCode**, **Cline**, **Continue**, **Open WebUI**, **Python**, **curl** y **API compatible con OpenAI**: pasos de cada conexión, incluida la intervención manual que necesita cada una.
+- **The app · Colab Bridge**: explains how the app itself works, screen by screen (connect Google, choose GPU, model, connection, monitor and release, options and language).
+- **Connect: T3 Code**, **OpenCode**, **Cline**, **Continue**, **Open WebUI**, **Python**, **curl**, and **OpenAI-compatible API**: steps for each connection, including any manual action each one requires.
 
-La tarjeta resaltada con «▶ Estás aquí» indica el paso en el que te encuentras. Puedes consultar otra guía sin cambiar el destino de tu sesión.
+The card highlighted with "▶ You are here" shows the step you are on. You can look at another guide without changing your session's target.
 
-| Momento | Tu intervención | Qué hace Colab Bridge |
+| Stage | What you do | What Colab Bridge does |
 |---|---|---|
-| Cuenta | Autoriza Google y pega el código cuando se solicite | Comprueba la cuenta y consulta el saldo |
-| Reserva | Elige GPU, conexión y espera máxima | Solicita una VM y mide la memoria |
-| Modelo | Selecciona un perfil o activa la selección automática | Descarga los pesos e inicia llama.cpp |
-| Drive opcional | Revisa el permiso en Google y pulsa Enviar al terminar | Monta Drive y conserva los pesos en MyDrive/ColabBridge/models |
-| Cliente | Sigue la guía del cliente elegido y envía un mensaje | Verifica el chat, prueba herramientas y abre el túnel SSH |
-| Fin | Pulsa Liberar GPU o activa la liberación al cerrar | Solicita la parada y muestra cualquier fallo |
+| Account | Authorize Google and paste the code when prompted | Checks the account and queries the balance |
+| Reservation | Choose GPU, connection, and maximum wait | Requests a VM and measures memory |
+| Model | Select a profile or enable automatic selection | Downloads the weights and starts llama.cpp |
+| Optional Drive | Review the permission in Google and click Send when finished | Mounts Drive and keeps the weights in MyDrive/ColabBridge/models |
+| Client | Follow the chosen client's guide and send a message | Verifies chat, tests tools, and opens the SSH tunnel |
+| End | Click Release GPU or enable release on close | Requests shutdown and reports any failure |
 
-Drive concede acceso a la VM y usa espacio de tu cuenta. Actívalo solo si confías en el código y los archivos de esa máquina. Si falla, vuelve a Gráficas y desmarca Drive. Al usar la caché se reutilizan pesos del mismo nombre. Borra la copia de Drive si necesitas forzar otra descarga.
+Drive grants access to the VM and uses space in your account. Enable it only if you trust the code and files on that machine. If it fails, go back to GPUs and uncheck Drive. Using the cache reuses weights with the same name. Delete the Drive copy if you need to force another download.
 
-## Primera sesión
+## First session
 
-1. Pulsa **Conectar Google**, autoriza la cuenta en el navegador y pega el código en el campo del asistente si se solicita.
-2. Elige gráfica y conexión. La primera tarjeta prueba A100, H100 y G4 en orden hasta obtener una máquina. Puedes pedir una GPU concreta. La RAM ampliada afecta a la memoria del sistema.
-3. Pulsa **Buscar GPU** (**Find GPU**). La aplicación se abre en reposo. Si la sesión indicada ya existe, la reutiliza. **El consumo empieza en cuanto Colab asigna la máquina**, incluso mientras eliges el modelo. Mientras busca, el botón rojo **Cancelar búsqueda** detiene la espera.
-4. El asistente consulta la VRAM real con `nvidia-smi`. Selecciona un modelo, cuantización y contexto. La memoria estimada incluye pesos, caché y margen. Si falta memoria, reduce el contexto o elige un modelo más pequeño. La casilla de instalación automática omite este paso.
-5. Pulsa **Instalar y conectar**. La VM descarga llama.cpp con CUDA y los pesos de Hugging Face. El programa inicia el servidor, abre un túnel SSH local y prueba el chat y una llamada a una función ficticia. Puedes ver los detalles en **Ver actividad**.
-6. Al terminar, pulsa **Liberar GPU** y confirma. Cancelar una operación o cerrar la ventana puede dejar la VM activa. Si la parada falla, revisa las sesiones en Colab. Liberar la GPU descarta los archivos temporales de la VM.
+1. Click **Connect Google**, authorize the account in your browser, and paste the code into the assistant's field if prompted.
+2. Choose GPU and connection. The first card tries A100, H100, and G4 in order until it gets a machine. You can request a specific GPU. Extended RAM affects system memory.
+3. Click **Find GPU**. The app opens idle. If the named session already exists, it reuses it. **Billing starts as soon as Colab assigns the machine**, even while you choose the model. While searching, the red **Cancel search** button stops the wait.
+4. The assistant queries the actual VRAM with `nvidia-smi`. Choose a model, quantization, and context. The estimated memory includes weights, cache, and margin. If memory is short, reduce the context or choose a smaller model. The automatic installation checkbox skips this step.
+5. Click **Install and connect**. The VM downloads llama.cpp with CUDA and the weights from Hugging Face. The program starts the server, opens a local SSH tunnel, and tests the chat and a dummy function call. You can see details in **View activity**.
+6. When finished, click **Release GPU** and confirm. Canceling an operation or closing the window can leave the VM running. If shutdown fails, check your sessions in Colab. Releasing the GPU discards the VM's temporary files.
 
-## Conectar una aplicación
+## Connecting an application
 
 ### T3 Code
 
-El asistente añade o sustituye el proveedor `colab` en la configuración local de OpenCode. Antes de reescribir un archivo existente crea una copia `.colab-t3.bak`. La reescritura elimina comentarios JSONC. Abre T3 Code, entra en **Settings → Providers → OpenCode → Refresh provider status** y selecciona el modelo de Colab. Si cambias de modelo, vuelve a actualizar la lista.
+The assistant adds or replaces the `colab` provider in the local OpenCode configuration. Before rewriting an existing file it creates a `.colab-t3.bak` backup. Rewriting strips JSONC comments. Open T3 Code, go to **Settings → Providers → OpenCode → Refresh provider status**, and select the Colab model. If you change models, refresh the list again.
 
-El chat y las llamadas a herramientas son pruebas distintas. Si aparece «Herramientas sin confirmar», comprueba el modelo con una tarea sencilla antes de confiarle cambios. En una T4, Qwen3 8B Q4_K_M completó una lectura de archivo desde OpenCode. Los demás perfiles son estimaciones, sin garantía de compatibilidad.
+Chat and tool calling are separate tests. If "Unconfirmed tools" appears, test the model with a simple task before trusting it with changes. On a T4, Qwen3 8B Q4_K_M completed a file read from OpenCode. The other profiles are estimates, with no compatibility guarantee.
 
-### OpenCode independiente
+### Standalone OpenCode
 
-Selecciona **OpenCode**. Tras la instalación pulsa **Abrir OpenCode**, elige tu proyecto y selecciona el modelo con `/models`. En macOS ejecuta `opencode` en la terminal que se abre. También puedes copiar un comando de prueba para ejecutarlo en tu proyecto. No necesitas instalar T3 Code.
+Select **OpenCode**. After installation, click **Open OpenCode**, choose your project, and select the model with `/models`. On macOS run `opencode` in the terminal that opens. You can also copy a test command to run in your project. You do not need to install T3 Code.
 
-### Cline, Continue y Open WebUI
+### Cline, Continue, and Open WebUI
 
-Estos perfiles muestran los pasos para configurar cada cliente manualmente. Cline usa OpenAI Compatible. En Continue usa el proveedor openai con apiBase, apiKey y model. En Open WebUI configura una conexión OpenAI local. Desde un contenedor, localhost puede apuntar al propio contenedor. Evita exponer el túnel a Internet.
+These profiles show the steps to configure each client manually. Cline uses OpenAI Compatible. In Continue use the `openai` provider with `apiBase`, `apiKey`, and `model`. In Open WebUI configure a local OpenAI connection. From a container, localhost may point to the container itself. Avoid exposing the tunnel to the Internet.
 
-### API compatible con OpenAI
+### OpenAI-compatible API
 
-Elige este modo antes de buscar la GPU para dejar intacta la configuración de OpenCode. En la pantalla de conexión copia la URL base, el identificador de modelo y la clave en tu cliente local. El endpoint habitual es `http://127.0.0.1:18080/v1`. Se usa una clave generada localmente, sin cuenta de OpenAI. Las peticiones viajan a la VM de Colab por SSH.
+Choose this mode before finding a GPU to leave the OpenCode configuration untouched. On the connection screen, copy the base URL, model ID, and key into your local client. The usual endpoint is `http://127.0.0.1:18080/v1`. A locally generated key is used, with no OpenAI account. Requests travel to the Colab VM over SSH.
 
-Desde la carpeta extraída puedes probar [Python](examples/chat.py) en PowerShell con el intérprete incluido.
+From the extracted folder you can try [Python](examples/chat.py) in PowerShell with the bundled interpreter.
 
 ```powershell
 .\runtime\python.exe .\examples\chat.py
 ```
 
-Para [curl](examples/chat.sh), abre Git Bash en esa carpeta y ejecuta el siguiente comando. El ejemplo utiliza el puerto local predeterminado.
+For [curl](examples/chat.sh), open Git Bash in that folder and run the following command. The example uses the default local port.
 
 ```bash
 bash examples/chat.sh
 ```
 
-Ambos ejemplos solicitan el identificador y la clave de forma interactiva y envían una operación aritmética a `/v1/chat/completions`. La API implementa las funciones que admite llama.cpp. Cada cliente puede requerir opciones distintas.
+Both examples prompt for the model ID and key interactively and send an arithmetic request to `/v1/chat/completions`. The API implements the features supported by llama.cpp. Each client may require different options.
 
-## Sesión y opciones
+## Session and options
 
-El panel consulta VRAM, temperatura y uso cuando la GPU los expone. La velocidad corresponde a la última generación medida. **Probar chat** envía los mensajes al modelo y conserva en memoria hasta seis intercambios para el contexto. El saldo y la tasa son los de toda la cuenta. Las horas estimadas dependen del consumo actual y no garantizan la duración de la VM.
+The dashboard queries VRAM, temperature, and usage when the GPU exposes them. The speed reflects the last measured generation. **Test chat** sends messages to the model and keeps up to six exchanges in memory for context. The balance and rate belong to the entire account. Estimated hours depend on current usage and do not guarantee the VM's duration.
 
-Al abrir, el asistente comprueba si puede recuperar el modelo anterior. Si el servidor sigue activo y cae SSH, intenta restablecerlo sin solicitar otra máquina. La sesión de Colab se llama `colab-bridge` por defecto. El botón **Liberar GPU** (**Release GPU**) solo está activo cuando hay una VM en uso: al arrancar se consulta `colab sessions` y, tras cancelar una búsqueda, se verifica si la VM llegó a crearse. El botón rojo **Cancelar búsqueda** (**Cancel search**) detiene la espera local y comprueba el estado real de la sesión.
+On startup, the assistant checks whether it can recover the previous model. If the server is still running and SSH drops, it tries to reconnect without requesting another machine. The Colab session is named `colab-bridge` by default. The **Release GPU** button is enabled only when a VM is actually in use: `colab sessions` is queried at startup and, after canceling a search, it checks whether the VM was actually created. The red **Cancel search** button stops the local wait and checks the real session status.
 
-**Opciones** (**Options**) permite desactivar los reintentos, cambiar entre **English** y **Español**, alternar el tema oscuro o claro, actualizar el catálogo y activar **Liberar GPU al cerrar**. Esta opción requiere un cierre normal con sesión detectada. Si hay una tarea en marcha, cancélala y confirma después la parada. Un bloqueo del equipo o el cierre forzoso pueden dejar la sesión activa.
+**Options** lets you disable retries, switch between **English** and **Español**, toggle dark or light theme, update the catalog, and enable **Release GPU on close**. This option requires a normal close with a detected session. If a task is running, cancel it and then confirm shutdown. A computer lock or forced close can leave the session active.
 
-**Ver actividad** (**View activity**) abre la consola **ACTIVIDAD DEL CLI**, con fondo oscuro, texto monoespaciado y colores por tipo de línea (pasos, confirmaciones y errores), además de botones **Copiar** y **Limpiar**. La consola se muestra u oculta sin perder el contenido y es la forma recomendada de revisar qué está haciendo el programa.
+**View activity** opens the **CLI ACTIVITY** console with a dark background, monospaced text, line-type colors (steps, confirmations, and errors), and **Copy** and **Clear** buttons. The console can be shown or hidden without losing its contents and is the recommended way to review what the program is doing.
 
-Al iniciar se consulta GitHub para actualizar el catálogo y detectar versiones nuevas. Se conserva el catálogo local si falla la conexión. En Windows, al aceptar una actualización se descarga, verifica y extrae el ZIP en una carpeta nueva. Cierra la versión anterior y abre el nuevo ejecutable. En Linux y macOS consulta la nueva versión en GitHub. Puedes desactivar ambas comprobaciones en **Opciones**.
+On startup, GitHub is queried to update the catalog and check for new versions. The local catalog is kept if the connection fails. On Windows, accepting an update downloads, verifies, and extracts the ZIP into a new folder. Close the previous version and open the new executable. On Linux and macOS it checks the new version on GitHub. You can disable both checks in **Options**.
 
-## Privacidad y diagnóstico
+## Privacy and diagnostics
 
-- La interfaz genera una clave nueva al instalar el modelo y la guarda en el llavero del sistema. Los perfiles T3 Code y OpenCode también escriben una copia en su configuración local. Al liberar la GPU se retira la entrada si aún contiene esa clave. No compartas la configuración, sus copias de seguridad, el historial del portapapeles ni la carpeta `~/.colab-t3`. El cliente de terminal sin `--secure` y versiones anteriores pueden guardar claves en el estado local.
-- La GUI usa SSH privado. El cliente de terminal conserva una opción Cloudflare que puede generar una URL pública. Especifica `--tunnel ssh` al usar la terminal para limitar la conexión al túnel local.
-- Si no hay capacidad, cambia de GPU o inténtalo más tarde. Si falla la descarga, revisa **Registros** y el espacio en la VM. El buscador admite repositorios públicos con GGUF completos de un solo archivo. Comprueba la licencia del modelo antes de usarlo.
+- The interface generates a new key when installing the model and stores it in the system keyring. The T3 Code and OpenCode profiles also write a copy to their local configuration. Releasing the GPU removes the entry if it still contains that key. Do not share the configuration, its backups, the clipboard history, or the `~/.colab-t3` folder. The terminal client without `--secure` and older versions may store keys in the local state.
+- The GUI uses private SSH. The terminal client retains a Cloudflare option that can generate a public URL. Pass `--tunnel ssh` when using the terminal to restrict the connection to the local tunnel.
+- If there is no capacity, switch GPUs or try again later. If a download fails, check **Logs** and the space on the VM. The browser supports public repositories with complete single-file GGUF models. Check the model's license before using it.
 
-## Desarrollo
+## Development
 
-Desde una copia limpia del repositorio en Windows x64 con Python 3.12 y Git Bash, ejecuta en PowerShell
+From a clean copy of the repository on Windows x64 with Python 3.12 and Git Bash, run in PowerShell:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -113,6 +113,6 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe studio.py
 ```
 
-El botón **Preparar** instala el cliente en un entorno aislado y descarga [colab-grab](https://github.com/GodGMN/colab-grab) para ejecutar desde el código fuente. La versión portátil adapta el algoritmo a Python. Para generar el ZIP usa `.\.venv\Scripts\python.exe build_windows.py` con .NET Framework 4 y acceso a Internet. Compila en una carpeta limpia sin un directorio `dist` previo.
+The **Prepare** button installs the client in an isolated environment and downloads [colab-grab](https://github.com/GodGMN/colab-grab) to run from source. The portable version adapts the algorithm to Python. To build the ZIP, run `.\.venv\Scripts\python.exe build_windows.py` with .NET Framework 4 and Internet access. Build in a clean folder with no previous `dist` directory.
 
-Consulta la [licencia MIT](LICENSE) y los [avisos de terceros](THIRD_PARTY.md). Proyecto independiente de Google.
+See the [MIT license](LICENSE) and [third-party notices](THIRD_PARTY.md). Independent project, not affiliated with Google.
