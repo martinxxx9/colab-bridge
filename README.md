@@ -2,7 +2,11 @@
 
 Ejecuta un modelo GGUF en una GPU de Google Colab y úsalo desde tu PC. El asistente para Windows permite conectar T3 Code mediante OpenCode o usar un cliente compatible con la API de OpenAI. Cada persona inicia sesión con su propia cuenta de Google.
 
-![Selección de gráfica y tipo de conexión](docs/bridge.png)
+![Selección de gráfica en tema oscuro](docs/bridge.png)
+
+![Guía paso a paso de la aplicación](docs/guide.png)
+
+> **Interfaz, idioma y tema:** la aplicación abre por defecto en **inglés** y en **tema oscuro**. Puedes cambiar a español en **Options → Language → Español** y alternar el tema en **Options → Dark theme**. En esta guía se usan los nombres en español; entre paréntesis aparece el texto en inglés cuando ayuda a localizarlos. Tema claro disponible en `docs/bridge-light.png`.
 
 ## Instalación en Windows x64
 
@@ -19,7 +23,12 @@ Descarga el código fuente, extrae el archivo y ejecuta `sh run-bridge.sh` desde
 
 ## Guía paso a paso
 
-Pulsa **Guía paso a paso** en cualquier pantalla. La flecha indica dónde estás. Puedes consultar otro cliente sin cambiar el destino de tu sesión.
+Pulsa **Guía paso a paso** (**Step-by-step guide**) en cualquier pantalla y elige en el desplegable:
+
+- **La aplicación · Colab Bridge**: explica cómo funciona la propia app, pantalla por pantalla (conectar Google, elegir gráfica, modelo, conexión, vigilar y liberar, opciones e idioma).
+- **Conectar: T3 Code**, **OpenCode**, **Cline**, **Continue**, **Open WebUI**, **Python**, **curl** y **API compatible con OpenAI**: pasos de cada conexión, incluida la intervención manual que necesita cada una.
+
+La tarjeta resaltada con «▶ Estás aquí» indica el paso en el que te encuentras. Puedes consultar otra guía sin cambiar el destino de tu sesión.
 
 | Momento | Tu intervención | Qué hace Colab Bridge |
 |---|---|---|
@@ -36,7 +45,7 @@ Drive concede acceso a la VM y usa espacio de tu cuenta. Actívalo solo si conf�
 
 1. Pulsa **Conectar Google**, autoriza la cuenta en el navegador y pega el código en el campo del asistente si se solicita.
 2. Elige gráfica y conexión. La primera tarjeta prueba A100, H100 y G4 en orden hasta obtener una máquina. Puedes pedir una GPU concreta. La RAM ampliada afecta a la memoria del sistema.
-3. Pulsa **Buscar GPU**. La aplicación se abre en reposo. Si la sesión indicada ya existe, la reutiliza. **El consumo empieza en cuanto Colab asigna la máquina**, incluso mientras eliges el modelo.
+3. Pulsa **Buscar GPU** (**Find GPU**). La aplicación se abre en reposo. Si la sesión indicada ya existe, la reutiliza. **El consumo empieza en cuanto Colab asigna la máquina**, incluso mientras eliges el modelo. Mientras busca, el botón rojo **Cancelar búsqueda** detiene la espera.
 4. El asistente consulta la VRAM real con `nvidia-smi`. Selecciona un modelo, cuantización y contexto. La memoria estimada incluye pesos, caché y margen. Si falta memoria, reduce el contexto o elige un modelo más pequeño. La casilla de instalación automática omite este paso.
 5. Pulsa **Instalar y conectar**. La VM descarga llama.cpp con CUDA y los pesos de Hugging Face. El programa inicia el servidor, abre un túnel SSH local y prueba el chat y una llamada a una función ficticia. Puedes ver los detalles en **Ver actividad**.
 6. Al terminar, pulsa **Liberar GPU** y confirma. Cancelar una operación o cerrar la ventana puede dejar la VM activa. Si la parada falla, revisa las sesiones en Colab. Liberar la GPU descarta los archivos temporales de la VM.
@@ -79,7 +88,11 @@ Ambos ejemplos solicitan el identificador y la clave de forma interactiva y env�
 
 El panel consulta VRAM, temperatura y uso cuando la GPU los expone. La velocidad corresponde a la última generación medida. **Probar chat** envía los mensajes al modelo y conserva en memoria hasta seis intercambios para el contexto. El saldo y la tasa son los de toda la cuenta. Las horas estimadas dependen del consumo actual y no garantizan la duración de la VM.
 
-Al abrir, el asistente comprueba si puede recuperar el modelo anterior. Si el servidor sigue activo y cae SSH, intenta restablecerlo sin solicitar otra máquina. **Opciones** permite desactivar los reintentos, cambiar el tema y activar **Liberar GPU al cerrar**. Esta opción requiere un cierre normal con sesión detectada. Si hay una tarea en marcha, cancélala y confirma después la parada. Un bloqueo del equipo o el cierre forzoso pueden dejar la sesión activa.
+Al abrir, el asistente comprueba si puede recuperar el modelo anterior. Si el servidor sigue activo y cae SSH, intenta restablecerlo sin solicitar otra máquina. La sesión de Colab se llama `colab-bridge` por defecto. El botón **Liberar GPU** (**Release GPU**) solo está activo cuando hay una VM en uso: al arrancar se consulta `colab sessions` y, tras cancelar una búsqueda, se verifica si la VM llegó a crearse. El botón rojo **Cancelar búsqueda** (**Cancel search**) detiene la espera local y comprueba el estado real de la sesión.
+
+**Opciones** (**Options**) permite desactivar los reintentos, cambiar entre **English** y **Español**, alternar el tema oscuro o claro, actualizar el catálogo y activar **Liberar GPU al cerrar**. Esta opción requiere un cierre normal con sesión detectada. Si hay una tarea en marcha, cancélala y confirma después la parada. Un bloqueo del equipo o el cierre forzoso pueden dejar la sesión activa.
+
+**Ver actividad** (**View activity**) abre la consola **ACTIVIDAD DEL CLI**, con fondo oscuro, texto monoespaciado y colores por tipo de línea (pasos, confirmaciones y errores), además de botones **Copiar** y **Limpiar**. La consola se muestra u oculta sin perder el contenido y es la forma recomendada de revisar qué está haciendo el programa.
 
 Al iniciar se consulta GitHub para actualizar el catálogo y detectar versiones nuevas. Se conserva el catálogo local si falla la conexión. En Windows, al aceptar una actualización se descarga, verifica y extrae el ZIP en una carpeta nueva. Cierra la versión anterior y abre el nuevo ejecutable. En Linux y macOS consulta la nueva versión en GitHub. Puedes desactivar ambas comprobaciones en **Opciones**.
 

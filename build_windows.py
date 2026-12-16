@@ -15,7 +15,7 @@ RUN = OUT / "runtime"
 files = ["bridge.py","studio.py","models.py","catalog.json","colab_t3.py","colab.ico","remote/agent.py",
          "LICENSE","THIRD_PARTY.md","README.md","Launcher.cs","requirements-win.txt","build_windows.py"]
 files.extend(["licenses/GPL-3.0.txt","licenses/LGPL-3.0.txt","licenses/colab-grab.txt",
-              "examples/chat.py","examples/chat.sh","docs/bridge.png"])
+              "examples/chat.py","examples/chat.sh","docs/bridge.png","docs/bridge-light.png","docs/guide.png"])
 
 if not RUN.exists():
     if sys.version_info[:2] != (3,12):

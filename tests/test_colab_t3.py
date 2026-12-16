@@ -118,14 +118,14 @@ class TestOptions(unittest.TestCase):
 
     def test_defaults_for_qwen4(self):
         o = ct.resolve_up_options(self.parse([]), {})
-        self.assertEqual(o["session"], "t3-a100")
+        self.assertEqual(o["session"], "colab-bridge")
         # Preset por defecto: pide A100, H100 y G4 (Colab puede sustituir G4 por A100/H100).
         self.assertEqual(o["gpu"], "A100,H100,G4")
         self.assertEqual(o["repo"], "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF")
         self.assertEqual(o["model_file"], "Qwen4-35B-A3B-Cyber-Q4_K_M.gguf")
         self.assertEqual(o["mmproj_file"], "mmproj-Qwen4-35B-A3B-BF16.gguf")
         self.assertEqual(o["alias"], "qwen4-35b-a3b-cyber")
-        self.assertEqual(o["provider"], "colab-a100")
+        self.assertEqual(o["provider"], "colab")
         self.assertEqual(o["context_requested"], 0)
         self.assertEqual(o["output"], 16384)
         self.assertEqual(o["local_port"], 18080)
@@ -149,9 +149,9 @@ class TestOptions(unittest.TestCase):
         self.assertEqual(o["mmproj_file"], "")
 
     def test_state_is_reused_for_same_session(self):
-        prev = {"session": "t3-a100", "api_key": "clave-vieja", "context_requested": 32768,
+        prev = {"session": "colab-bridge", "api_key": "clave-vieja", "context_requested": 32768,
                 "output": 8192, "local_port": 18081, "alias": "qwen4-35b-a3b-cyber",
-                "provider": "colab-a100", "tunnel_mode": "cloudflared", "tunnel_pref": "ssh",
+                "provider": "colab", "tunnel_mode": "cloudflared", "tunnel_pref": "ssh",
                 "mmproj_file": "", "repo": ct.DEFAULT_REPO, "quant": ct.DEFAULT_QUANT, "gpu": "A100"}
         o = ct.resolve_up_options(self.parse([]), prev)
         self.assertEqual(o["api_key"], "clave-vieja")
@@ -347,7 +347,7 @@ class TestCmdUpFlow(unittest.TestCase):
                 "model": "deepseek/deepseek-flash",
             }, indent=2), encoding="utf-8")
             args = ct.build_parser().parse_args([
-                "up", "--session", "t3-a100", "--opencode-config", str(cfg),
+                "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
             ])
             fake_bootstrap = {
                 "ok": True, "reused": False,
@@ -360,7 +360,7 @@ class TestCmdUpFlow(unittest.TestCase):
             self.addCleanup(env_patch.stop)
             with mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
                  mock.patch.object(ct, "grab_gpu", return_value="A100") as grabbed, \
-                 mock.patch.object(ct, "get_sessions", side_effect=[{}, {"t3-a100": {"hardware": "A100", "shape": "Standard", "variant": "GPU"}}]), \
+                 mock.patch.object(ct, "get_sessions", side_effect=[{}, {"colab-bridge": {"hardware": "A100", "shape": "Standard", "variant": "GPU"}}]), \
                  mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
                  mock.patch.object(ct, "run_remote", return_value=(0, "", fake_bootstrap)) as remote, \
                  mock.patch.object(ct, "open_ssh_tunnel", return_value=("http://127.0.0.1:18080/v1", 4321)) as tunnel, \
@@ -389,7 +389,7 @@ class TestCmdUpFlow(unittest.TestCase):
             doc = json.loads(cfg.read_text(encoding="utf-8"))
             self.assertIn("colab-l4", doc["providers"])
             self.assertEqual(doc["model"], "deepseek/deepseek-flash")
-            entry = doc["providers"]["colab-a100"]
+            entry = doc["providers"]["colab"]
             self.assertEqual(entry["settings"]["baseURL"], "http://127.0.0.1:18080/v1")
             self.assertEqual(entry["settings"]["apiKey"], state["api_key"])
             model = entry["models"]["qwen4-35b-a3b-cyber"]

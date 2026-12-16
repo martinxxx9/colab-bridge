@@ -34,11 +34,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
-DEFAULT_SESSION = "t3-a100"
+DEFAULT_SESSION = "colab-bridge"
 DEFAULT_GPU = "A100,H100,G4"
 VALID_GPUS = ("T4", "L4", "G4", "H100", "A100")
 # Alias para pedir las tres GPU grandes en un solo --gpu. Colab puede asignar
@@ -53,14 +53,14 @@ DEFAULT_MODEL_FILE = "Qwen4-35B-A3B-Cyber-Q4_K_M.gguf"
 DEFAULT_MMPROJ_FILE = "mmproj-Qwen4-35B-A3B-BF16.gguf"
 DEFAULT_ALIAS = "qwen4-35b-a3b-cyber"
 DEFAULT_DISPLAY_NAME = "Qwen4 35B A3B Cyber Q4_K_M (Colab A100)"
-DEFAULT_PROVIDER = "colab-a100"
+DEFAULT_PROVIDER = "colab"
 DEFAULT_LOCAL_PORT = 18080
 # En las VM de Colab el puerto 8080 lo ocupa un proceso `node` de la propia
 # plataforma (comprobado en una sesion T4 real); 8090 esta libre.
 DEFAULT_REMOTE_PORT = 8090
 DEFAULT_OUTPUT = 16384
 DEFAULT_LLAMA_TAG = "b13335"
-DEFAULT_OPENCODE_MODEL = "colab-a100/qwen4-35b-a3b-cyber"
+DEFAULT_OPENCODE_MODEL = "colab/qwen4-35b-a3b-cyber"
 
 COLAB_GRAB_REPO = "https://github.com/GodGMN/colab-grab.git"
 COLAB_GRAB_RAW = "https://raw.githubusercontent.com/GodGMN/colab-grab/main/colab-grab"

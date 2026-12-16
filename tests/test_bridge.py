@@ -29,10 +29,10 @@ class Features(unittest.TestCase):
             self.assertEqual(dest.read_bytes(),original)
 
     def test_release(self):
-        with patch.object(bridge,"urlopen",return_value=io.BytesIO(b'{"tag_name":"v1.1.1"}')):
-            self.assertTrue(bridge.latest("1.1.0"))
-        with patch.object(bridge,"urlopen",return_value=io.BytesIO(b'{"tag_name":"v1.0.0"}')):
-            self.assertIsNone(bridge.latest("1.1.0"))
+        with patch.object(bridge,"urlopen",return_value=io.BytesIO(b'{"tag_name":"v1.2.1"}')):
+            self.assertTrue(bridge.latest("1.2.0"))
+        with patch.object(bridge,"urlopen",return_value=io.BytesIO(b'{"tag_name":"v1.1.0"}')):
+            self.assertIsNone(bridge.latest("1.2.0"))
 
     def test_vault(self):
         vault=Mock()

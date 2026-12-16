@@ -7,50 +7,51 @@ import time
 
 import colab_t3 as cli
 import models
+import bridge
 
 
 class Logic(unittest.TestCase):
     def test_reserve_does_not_install(self):
-        with patch.object(cli, "PORTABLE", True), patch.object(cli,"ensure_colab_cli"), \
-             patch.object(cli,"get_sessions",side_effect=[{},{"t3-a100":{"hardware":"G4"}}]), \
-             patch.object(cli,"grab_gpu"), patch.object(cli,"load_state",return_value={}), \
-             patch.object(cli,"save_state") as save, patch.object(cli,"run_remote",return_value=(
-                 0,"",dict(ok=True,gpu_name="NVIDIA A100",free_gib=38))) as run:
-            self.assertEqual(cli.main(["reserve","--gpu","G4"]),0)
-            self.assertEqual(run.call_args.args[2],{"action":"status"})
+        with patch.object(cli, "PORTABLE", True), patch.object(cli, "ensure_colab_cli"), \
+             patch.object(cli, "get_sessions", side_effect=[{}, {"colab-bridge": {"hardware": "G4"}}]), \
+             patch.object(cli, "grab_gpu"), patch.object(cli, "load_state", return_value={}), \
+             patch.object(cli, "save_state") as save, patch.object(cli, "run_remote", return_value=(
+                 0, "", dict(ok=True, gpu_name="NVIDIA A100", free_gib=38))) as run:
+            self.assertEqual(cli.main(["reserve", "--gpu", "G4"]), 0)
+            self.assertEqual(run.call_args.args[2], {"action": "status"})
             save.assert_not_called()
 
     def test_no_second_vm(self):
-        with patch.object(cli,"ensure_colab_cli"),patch.object(cli,"get_sessions",return_value={}),patch.object(cli,"grab_gpu") as grab:
-            self.assertEqual(cli.main(["up","--existing"]),1)
+        with patch.object(cli, "ensure_colab_cli"), patch.object(cli, "get_sessions", return_value={}), patch.object(cli, "grab_gpu") as grab:
+            self.assertEqual(cli.main(["up", "--existing"]), 1)
             grab.assert_not_called()
 
     def test_portable(self):
-        with patch.object(cli,"PORTABLE",True),patch.object(cli,"run_stream",side_effect=[
-             (1,"Backend rejected accelerator"), (1,"HTTP 503"), (0,"ok")]) as run:
-            self.assertEqual(cli.portable_grab("test","A100,H100,G4",90,"3h",False),"G4")
-            self.assertEqual(run.call_args.args[0][1:3],["-m","colab_cli.cli"])
+        with patch.object(cli, "PORTABLE", True), patch.object(cli, "run_stream", side_effect=[
+                (1, "Backend rejected accelerator"), (1, "HTTP 503"), (0, "ok")]) as run:
+            self.assertEqual(cli.portable_grab("test", "A100,H100,G4", 90, "3h", False), "G4")
+            self.assertEqual(run.call_args.args[0][1:3], ["-m", "colab_cli.cli"])
 
     def test_fit(self):
         q = next(models.catalog("Q4_K_M"))
-        self.assertEqual(q.context(39,True),32768)
-        self.assertEqual(q.context(79,True),131072)
-        self.assertFalse(q.context(23,False))
-        for cap in (14,22,39,79,94):
+        self.assertEqual(q.context(39, True), 32768)
+        self.assertEqual(q.context(79, True), 131072)
+        self.assertFalse(q.context(23, False))
+        for cap in (14, 22, 39, 79, 94):
             self.assertTrue(any(m.context(cap) for m in models.catalog("Q4_K_M")))
 
     def test_options(self):
-        for quant in ["Q4_K_M","Q6_K"]:
+        for quant in ["Q4_K_M", "Q6_K"]:
             for m in models.catalog(quant):
-                args = cli.build_parser().parse_args(m.args(8192,False))
-                self.assertEqual(cli.resolve_up_options(args,{})["mmproj_file"],"")
+                args = cli.build_parser().parse_args(m.args(8192, False))
+                self.assertEqual(cli.resolve_up_options(args, {})["mmproj_file"], "")
                 self.assertTrue(args.existing and args.test_tools)
-                self.assertEqual(args.tunnel,"ssh")
+                self.assertEqual(args.tunnel, "ssh")
 
     def test_hf(self):
-        files = ["a.gguf","../a.gguf","mmproj.gguf","name-00001-of-00002.gguf","sub/b.gguf"]
-        with patch.object(models,"hf_json",return_value={"siblings":[{"rfilename":f,"size":5000} for f in files]}):
-            self.assertEqual([m.file for m in models.search("https://huggingface.co/b/a")],["a.gguf","sub/b.gguf"])
+        files = ["a.gguf", "../a.gguf", "mmproj.gguf", "name-00001-of-00002.gguf", "sub/b.gguf"]
+        with patch.object(models, "hf_json", return_value={"siblings": [{"rfilename": f, "size": 5000} for f in files]}):
+            self.assertEqual([m.file for m in models.search("https://huggingface.co/b/a")], ["a.gguf", "sub/b.gguf"])
 
     def test_speed_requires_multiple_tokens(self):
         with patch.object(cli, "emit") as output:
@@ -60,21 +61,32 @@ class Logic(unittest.TestCase):
             output.assert_called_once_with("SPEED=31.5")
 
     def test_tool_probe(self):
-        response = {"choices":[{"message":{"tool_calls":[{"function":{"name":"eco","arguments":'{"valor":7}'}}]}}]}
-        with patch.object(cli,"http_json",side_effect=[(200,response,""),(200,{},"")]):
-            self.assertTrue(cli.test_tools("http://localhost","fake","m"))
-            self.assertFalse(cli.test_tools("http://localhost","fake","m"))
+        response = {"choices": [{"message": {"tool_calls": [{"function": {"name": "eco", "arguments": '{"valor":7}'}}]}}]}
+        with patch.object(cli, "http_json", side_effect=[(200, response, ""), (200, {}, "")]):
+            self.assertTrue(cli.test_tools("http://localhost", "fake", "m"))
+            self.assertFalse(cli.test_tools("http://localhost", "fake", "m"))
+
+    def test_bridge_guides_bilingual(self):
+        self.assertIn("T3 Code", bridge.guide("T3 Code", 3, "en"))
+        self.assertIn("Tu cuenta", bridge.guide("T3 Code", 0, "es"))
+        self.assertNotIn("Tu cuenta", bridge.guide("T3 Code", 0, "en"))
+        for code in ("en", "es"):
+            self.assertIn("Colab Bridge", bridge.app_guide(0, code))
+            self.assertEqual(len(bridge.app_steps(code)), 6)
+            self.assertEqual(len(bridge.client_steps("OpenCode", code)), 5)
+        self.assertIn("5.0 h", bridge.usage("balance: 10\nusage rate: 2.00/hr"))
+        self.assertIn("h de saldo", bridge.usage("balance: 10\nusage rate: 2.00/hr", "es"))
 
 
 try:
     import studio
 except ModuleNotFoundError as e:
-    if e.name!="PySide6":
+    if e.name != "PySide6":
         raise
     studio = None
 
 
-@unittest.skipUnless(studio,"PySide6 no instalado")
+@unittest.skipUnless(studio, "PySide6 no instalado")
 class Desktop(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -83,7 +95,7 @@ class Desktop(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = patch.dict(os.environ,COLAB_T3_HOME=tmp.name,BRIDGE_OFFLINE="1")
+        env = patch.dict(os.environ, COLAB_T3_HOME=tmp.name, BRIDGE_OFFLINE="1")
         env.start()
         self.addCleanup(env.stop)
         self.w = studio.Studio()
@@ -92,107 +104,257 @@ class Desktop(unittest.TestCase):
         self.w.show()
         self.addCleanup(self.w.hide)
 
+    def test_defaults_english_and_dark(self):
+        w = self.w
+        self.assertEqual(w.lang, "en")
+        self.assertTrue(w.dark)
+        self.assertTrue(w.property("dark"))
+        self.assertIn("Find GPU", w.action.text())
+        self.assertEqual(w.help_btn.text(), "Step-by-step guide")
+        self.assertEqual(w.details.text(), "View activity")
+        self.assertEqual(w.options.objectName(), "menuBtn")
+        self.assertEqual(w.release.text(), "Release GPU")
+        self.assertFalse(w.release.isEnabled(), "Liberar GPU debe empezar desactivado sin GPU")
+        self.assertFalse(w.cancel.isVisible())
+        self.assertEqual(w.cancel.objectName(), "stop")
+        self.assertEqual(w.cancel.text(), "Cancel search")
+        self.assertEqual(w.session, "colab-bridge")
+        self.assertNotIn("t3-a100", w.session)
+        self.assertIn("colab-bridge", w.session_note.text())
+        self.assertNotIn("t3-a100", w.session_note.text())
+
+    def test_language_switch(self):
+        w = self.w
+        w.set_language("es")
+        self.assertEqual(w.lang, "es")
+        self.assertIn("Buscar GPU", w.action.text())
+        self.assertEqual(w.help_btn.text(), "Guía paso a paso")
+        self.assertEqual(w.release.text(), "Liberar GPU")
+        self.assertEqual(w.cancel.text(), "Cancelar búsqueda")
+        self.assertEqual(w.options.text(), "Opciones  ▾")
+        self.assertIn("colab-bridge", w.session_note.text())
+        self.assertEqual(w.category_label("Programación"), "Programación")
+        w.set_language("en")
+        self.assertEqual(w.help_btn.text(), "Step-by-step guide")
+        self.assertEqual(w.category_label("Programación"), "Coding")
+        # La preferencia se guarda para el próximo arranque.
+        self.assertEqual(w.prefs.value("lang"), "en")
+
+    def test_theme_switch(self):
+        w = self.w
+        self.assertEqual(studio.colors()["window"], studio.PALETTES["dark"]["window"])
+        w.preference("dark", False)
+        self.assertFalse(w.property("dark"))
+        self.assertEqual(studio.colors()["window"], studio.PALETTES["light"]["window"])
+        style = studio.build_style()
+        self.assertIn(studio.PALETTES["light"]["window"], style)
+        self.assertIn("QPushButton#stop", style)
+        w.preference("dark", True)
+        self.assertTrue(w.property("dark"))
+
+    def test_cancel_is_red_and_combos_are_modern(self):
+        style = studio.build_style()
+        self.assertIn("QPushButton#stop { background: #e03131; color: #ffffff;", style)
+        self.assertIn("QComboBox::down-arrow { image: none;", style)
+        self.assertIn("QComboBox::drop-down {", style)
+        self.assertNotIn("QComboBox#wait::drop-down", style)
+        self.assertTrue(hasattr(studio.Select, "paintEvent"))
+        self.assertIsInstance(self.w.destination, studio.Select)
+        self.w.preference("dark", False)
+        self.assertIn("QPushButton#stop { background: #dc2626; color: #ffffff;", studio.build_style())
+
+    def test_release_button_follows_real_state(self):
+        w = self.w
+        state = {}
+        with patch.object(cli, "load_state", side_effect=lambda: state):
+            w.controls()
+            self.assertFalse(w.release.isEnabled())
+            # La preferencia antigua «reserved» no basta: manda la comprobación real.
+            w.prefs.setValue("reserved", True)
+            w._probe_reason = "startup"
+            w.handle_probe({})
+            self.assertFalse(w.pending)
+            self.assertFalse(w.release.isEnabled())
+            self.assertFalse(w.prefs.value("reserved", True, type=bool))
+            # Si Colab confirma la sesión, se activa.
+            w._probe_reason = "startup"
+            w.handle_probe({w.session: {"hardware": "A100"}})
+            self.assertTrue(w.pending)
+            self.assertTrue(w.release.isEnabled())
+            self.assertIn(w.session, w.hint.text())
+            # Tras liberar, vuelve a desactivarse.
+            w.job = "down"
+            w.done(0)
+            self.assertFalse(w.pending)
+            self.assertFalse(w.release.isEnabled())
+
+    def test_cancel_search_probes_and_clears(self):
+        w = self.w
+        with patch.object(cli, "load_state", return_value={}):
+            w.pending = True
+            w.job = "reserve"
+            w.controls()
+            self.assertTrue(w.cancel.isVisible())
+            self.assertTrue(w.cancel.isEnabled())
+            self.assertFalse(w.release.isEnabled())
+            w.probe = Mock()
+            w.cancelled = True
+            w.buffer = "ERROR: cancelado"
+            w.done(1)
+            self.assertIsNone(w.job)
+            self.assertFalse(w.pending)
+            self.assertFalse(w.release.isEnabled())
+            w.probe.assert_called_once()
+            self.assertEqual(w._probe_reason, "after_failure")
+            w.handle_probe({})
+            self.assertTrue(w.alert.isHidden())
+            self.assertFalse(w.release.isEnabled())
+            self.assertIn("No active Colab VM", w.hint.text())
+
+    def test_activity_console(self):
+        w = self.w
+        self.assertTrue(w.console.isHidden())
+        self.assertIsInstance(w.log, studio.QTextEdit)
+        w.consume("[..] paso uno\nERROR: algo fallo\nhttps://accounts.google.com/o/oauth2/auth?x=1\n")
+        text = w.log.toPlainText()
+        self.assertIn("[..] paso uno", text)
+        self.assertIn("ERROR: algo fallo", text)
+        self.assertNotIn("accounts.google.com", text)
+        self.assertIn("[Google OAuth]", text)
+        w.toggle()
+        self.assertFalse(w.console.isHidden())
+        self.assertEqual(w.details.text(), "Hide activity")
+        w.copy_log()
+        self.assertIn("ERROR: algo fallo", self.app.clipboard().text())
+        w.clear_log()
+        self.assertEqual(w.log.toPlainText(), "")
+        w.toggle()
+        self.assertEqual(w.details.text(), "View activity")
+
     def test_resize_and_manual_start(self):
         w = self.w
         self.assertIsNone(w.job)
-        for width in [590,990]:
-            w.resize(width,720)
+        for width in [640, 760, 990, 1120]:
+            w.resize(width, 780)
             self.app.processEvents()
-            self.assertLessEqual(w.body.width(),w.scroll.viewport().width())
-            self.assertGreater(w.tiles[0].height(),100)
+            self.assertLessEqual(w.body.width(), w.scroll.viewport().width())
+            self.assertGreater(w.tiles[0].height(), 104)
         w.tiles[3].click()
-        with patch.object(w,"run") as run,patch.object(cli,"_ssh_exe",return_value="ssh"),patch.object(cli,"_ssh_keygen",return_value="keygen"):
+        with patch.object(w, "run") as run, patch.object(cli, "_ssh_exe", return_value="ssh"), patch.object(cli, "_ssh_keygen", return_value="keygen"):
             w.action.click()
-            self.assertEqual(run.call_args.args[0][:3],["reserve","--gpu","G4"])
+            self.assertEqual(run.call_args.args[0][:3], ["reserve", "--gpu", "G4"])
+            self.assertTrue(w.pending)
+            self.assertTrue(w.release.isEnabled())
+
+    def test_overview_fits_without_scroll(self):
+        w = self.w
+        w.resize(1120, 900)
+        self.app.processEvents()
+        self.assertEqual(w.scroll.verticalScrollBar().maximum(), 0)
+        self.assertGreaterEqual(w.width(), 1000)
+
+    def test_guide_includes_app_and_connections(self):
+        steps = bridge.app_steps("en")
+        html = self.w.guide_html("Using Colab Bridge", steps, 1)
+        self.assertIn("Using Colab Bridge", html)
+        self.assertIn("Choose a GPU", html)
+        self.assertIn("You are here", html)
+        with patch.object(self.w, "job", None):
+            self.w.set_language("es")
+        html_es = self.w.guide_html("Uso de Colab Bridge", bridge.app_steps("es"), 1)
+        self.assertIn("Estás aquí", html_es)
+        self.assertIn("Elige una tarjeta de GPU", html_es)
 
     def test_api_only(self):
         w = self.w
         w.destination.setCurrentIndex(1)
-        with patch.object(w,"run") as run, patch.object(cli,"_ssh_exe",return_value="ssh"), patch.object(cli,"_ssh_keygen",return_value="keygen"):
+        with patch.object(w, "run") as run, patch.object(cli, "_ssh_exe", return_value="ssh"), patch.object(cli, "_ssh_keygen", return_value="keygen"):
             w.action.click()
-            w.info = dict(gpu_name="Tesla T4",free_gib=14.56,vram_gib=15)
+            w.info = dict(gpu_name="Tesla T4", free_gib=14.56, vram_gib=15)
             w.show_page(1)
             w.action.click()
-            self.assertIn("--no-configure",run.call_args.args[0])
+            self.assertIn("--no-configure", run.call_args.args[0])
             self.assertFalse(w.config_action.isEnabled())
-            with patch.object(cli,"load_state",return_value={"tunnel_url":"http://127.0.0.1:18080/v1","resolved_model_id":"demo"}):
+            with patch.object(cli, "load_state", return_value={"tunnel_url": "http://127.0.0.1:18080/v1", "resolved_model_id": "demo"}):
                 w.show_page(2)
-            self.assertIn("Copiar",w.action.text())
-            self.assertNotIn("API key",w.hint.text())
+            self.assertIn("Copy", w.action.text())
+            self.assertNotIn("API key", w.hint.text())
 
     def test_clients(self):
         for name in studio.bridge.CLIENTS:
             self.w.destination.setCurrentText(name)
-            self.assertEqual(self.w.api_only,name not in ("T3 Code","OpenCode"))
-            self.assertIn(name,studio.bridge.guide(name,3))
+            self.assertEqual(self.w.api_only, name not in ("T3 Code", "OpenCode"))
+            self.assertIn(name, studio.bridge.guide(name, 3))
+            self.assertIn(name, studio.bridge.guide(name, 3, "es"))
         self.w.destination.setCurrentText("OpenCode")
-        self.w.info=dict(gpu_name="T4",vram_gib=15,free_gib=14)
+        self.w.info = dict(gpu_name="T4", vram_gib=15, free_gib=14)
         self.w.show_page(1)
-        with patch.object(self.w,"run") as run:
+        with patch.object(self.w, "run") as run:
             self.w.next()
-            self.assertIn("--secure",run.call_args.args[0])
-            self.assertNotIn("--no-configure",run.call_args.args[0])
+            self.assertIn("--secure", run.call_args.args[0])
+            self.assertNotIn("--no-configure", run.call_args.args[0])
 
     def test_recover_then_reconnect(self):
-        w=self.w
-        st=dict(client="OpenCode",display_name="Prueba",repo="a/b",model_file="a.gguf",context=8192)
-        with patch.object(w,"run") as run:
-            w.result("recover",(st,dict(gpu_name="T4"),False))
-            self.assertEqual(w.page,2)
-            self.assertEqual(w.action.text(),"Abrir OpenCode")
+        w = self.w
+        st = dict(client="OpenCode", display_name="Prueba", repo="a/b", model_file="a.gguf", context=8192)
+        with patch.object(w, "run") as run:
+            w.result("recover", (st, dict(gpu_name="T4"), False))
+            self.assertEqual(w.page, 2)
+            self.assertEqual(w.action.text(), "Open OpenCode")
             run.assert_called_once_with(["reconnect"])
+            self.assertTrue(w.release.isEnabled())
 
     def test_auto_down(self):
-        self.w.info=dict(gpu_name="T4")
-        self.w.preference("auto_down",True)
-        with patch.object(self.w,"run") as run:
+        self.w.info = dict(gpu_name="T4")
+        self.w.preference("auto_down", True)
+        with patch.object(self.w, "run") as run:
             self.w.closeEvent(Mock())
-            self.assertEqual(run.call_args.args[0][0],"down")
+            self.assertEqual(run.call_args.args[0][0], "down")
             self.assertTrue(self.w.exit_after_down)
-
-    def test_dark(self):
-        self.w.preference("dark",True)
-        self.assertTrue(self.w.property("dark"))
-        self.w.preference("dark",False)
-        self.assertFalse(self.w.property("dark"))
 
     def test_t4_suggestion(self):
         w = self.w
-        w.info = dict(gpu_name="Tesla T4",free_gib=14.56,vram_gib=15)
+        w.info = dict(gpu_name="Tesla T4", free_gib=14.56, vram_gib=15)
         w.show_page(1)
-        self.assertEqual(w.selected[0].repo,"unsloth/Qwen3-8B-GGUF")
-        self.assertEqual(w.selected[1],32768)
+        self.assertEqual(w.selected[0].repo, "unsloth/Qwen3-8B-GGUF")
+        self.assertEqual(w.selected[1], 32768)
         w.category.setCurrentIndex(1)
-        self.assertEqual(w.selected[0].category,w.category.currentText())
+        self.assertEqual(w.selected[0].category, w.category.currentData())
+        self.assertEqual(w.category.currentText(), "Coding")
+        w.set_language("es")
+        w.show_page(1)
+        w.category.setCurrentIndex(1)
+        self.assertEqual(w.category.currentText(), "Programación")
+        self.assertEqual(w.selected[0].category, w.category.currentData())
 
     def test_flow(self):
         w = self.w
-        w.install_auto=False
-        w.job="reserve"
-        w.buffer='GPU_INFO={"gpu_name":"A100","vram_gib":40,"free_gib":39}\n'
+        w.install_auto = False
+        w.job = "reserve"
+        w.buffer = 'GPU_INFO={"gpu_name":"A100","vram_gib":40,"free_gib":39}\n'
         w.done(0)
-        self.assertEqual(w.page,1)
+        self.assertEqual(w.page, 1)
         w.context.setCurrentIndex(1)
         w.vision.setChecked(False)
         w.quant.setCurrentIndex(1)
         self.assertTrue(w.selected)
-        w.job="up"
-        w.buffer="TOOLS=ok\nSPEED=42.5"
+        w.job = "up"
+        w.buffer = "TOOLS=ok\nSPEED=42.5"
         w.done(0)
-        self.assertEqual(w.page,2)
+        self.assertEqual(w.page, 2)
         w.tick()
-        self.assertIn("42.5",w.elapsed.text())
-        w.job="down"
+        self.assertIn("42.5", w.elapsed.text())
+        w.job = "down"
         w.done(0)
-        self.assertEqual(w.page,0)
+        self.assertEqual(w.page, 0)
+        self.assertFalse(w.release.isEnabled())
 
     def test_process(self):
         w = self.w
         w.run(["--version"])
-        deadline=time.monotonic()+10
-        while w.job and time.monotonic()<deadline:
+        deadline = time.monotonic() + 10
+        while w.job and time.monotonic() < deadline:
             self.app.processEvents()
             time.sleep(.01)
-        self.assertIn(cli.VERSION,w.buffer)
+        self.assertIn(cli.VERSION, w.buffer)
         self.assertIsNone(w.job)
-
