@@ -1958,9 +1958,11 @@ class Studio(QWidget):
         def worker():
             code = 1
             try:
+                process_env = cli.colab_env()
+                process_env["COLAB_T3_LANG"] = self.lang
                 self.proc = subprocess.Popen([str(PY), "-u", str(ROOT / "colab_t3.py"), *args],
                     cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    env=cli.colab_env(), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    env=process_env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     start_new_session=os.name != "nt")
                 with self.proc as proc:
                     decoder = codecs.getincrementaldecoder("utf-8")("replace")

@@ -42,7 +42,7 @@ try:
 except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -98,13 +98,56 @@ class ToolError(RuntimeError):
 # Salida y utilidades
 # ---------------------------------------------------------------------------
 
+CLI_LANG = str(os.environ.get("COLAB_T3_LANG", "es") or "es").lower()
+
+_EN_TEXT = {
+    "Solicitando": "Requesting", "no disponible para esta cuenta": "not available for this account",
+    "sin capacidad": "no capacity", "Esperando disponibilidad en Colab": "Waiting for Colab capacity",
+    "Preparando la VM de Colab": "Preparing the Colab VM", "Esto puede tardar varios minutos la primera vez.": "This may take several minutes the first time.",
+    "GPU conseguida": "GPU acquired", "sesion": "session", "Sesion": "Session",
+    "Iniciando sesion en Colab (si ya tienes token, se reutiliza)...": "Starting the Colab session (an existing token is reused)...",
+    "Sesion de Colab lista.": "Colab session ready.", "Montando Google Drive. Autoriza el acceso solo si confías en esta VM.": "Mounting Google Drive. Authorize access only if you trust this VM.",
+    "Configuracion de OpenCode actualizada": "OpenCode configuration updated", "OpenCode reconoce el modelo": "OpenCode recognizes the model",
+    "Endpoint operativo": "Endpoint is ready", "Probando una peticion de chat minima (smoke test)...": "Testing a minimal chat request (smoke test)...",
+    "Smoke test correcto": "Smoke test passed", "Validando herramientas...": "Validating tools...",
+    "Abriendo tunel SSH local": "Opening local SSH tunnel", "Tunel SSH local activo": "Local SSH tunnel active",
+    "Cerrando tunel SSH local": "Closing local SSH tunnel", "Liberando GPU": "Releasing GPU",
+    "Sesión de Colab detenida.": "Colab session stopped.", "Sesion de Colab detenida.": "Colab session stopped.",
+    "Listo. La GPU ya no deberia estar consumiendo unidades.": "Done. The GPU should no longer consume units.",
+    "No hay ningun servidor remoto en marcha.": "No remote server is running.", "El servidor remoto ya estaba levantado": "The remote server was already running",
+    "El servidor ya esta configurado con estos parametros; comprobando salud...": "The server is already configured with these parameters; checking health...",
+    "Servidor reutilizado; no hace falta descargar ni reiniciar nada.": "Reusing the server; no download or restart is needed.",
+    "Disco:": "Disk:", "Poco espacio en disco": "Not enough disk space", "GPU:": "GPU:", "VRAM:": "VRAM:",
+    "Iniciando vLLM...": "Starting vLLM...", "Iniciando llama-server...": "Starting llama-server...",
+    "Servidor listo en": "Server ready at", "El servidor no estuvo listo tras": "The server was not ready after",
+    "Tiempo de espera agotado; comando terminado.": "Timed out; command stopped.",
+    "Interrumpido por el usuario.": "Interrupted by the user.", "Consejo: si Colab no tiene cupo, esto puede tardar; puedes dejar la ventana abierta.": "Tip: if Colab has no capacity, this may take a while; you can leave the window open.",
+    "No se ha descargado el modelo.": "The model was not downloaded.", "El tunel SSH no esta disponible": "The SSH tunnel is unavailable",
+    "Abriendo tunel Cloudflare hacia el servidor del modelo...": "Opening a Cloudflare tunnel to the model server...",
+    "Esperando a que el tunel publico responda...": "Waiting for the public tunnel to respond...",
+    "Tunel Cloudflare activo": "Cloudflare tunnel active", "Leyendo logs remotos": "Reading remote logs",
+    "Túnel SSH comprobado.": "SSH tunnel checked.", "OpenCode configurado en": "OpenCode configured at",
+    "OpenCode no tiene el proveedor": "OpenCode does not have provider",
+}
+
+def _localize(text):
+    if CLI_LANG != "en":
+        return str(text)
+    out = str(text)
+    for source, target in _EN_TEXT.items():
+        out = out.replace(source, target)
+    return out
+
 def _clean(text):
     enc = getattr(sys.stdout, "encoding", None) or "utf-8"
     return str(text).encode(enc, errors="replace").decode(enc, errors="replace")
 
 
 def emit(text="", end="\n"):
-    sys.stdout.write(_clean(text) + end)
+    raw = str(text)
+    if not any(raw.startswith(prefix) for prefix in ("GPU_INFO=", "COLAT3_RESULT=", "SPEED=", "TRANSFER_GIB=", "TOOLS=")):
+        raw = _localize(raw)
+    sys.stdout.write(_clean(raw) + end)
     sys.stdout.flush()
 
 
@@ -2188,3 +2231,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+
