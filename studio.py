@@ -1298,13 +1298,13 @@ class Studio(QWidget):
         l.addLayout(cells)
         self.tip = label(bridge.client_text(self.client, self.lang), "small", True)
         l.addWidget(self.tip)
-        self.drive = QCheckBox(self.t("Use Google Drive for models", "Usar Google Drive para los modelos"))
+        self.drive = QCheckBox(self.t("Keep models in Google Drive", "Conservar modelos en Google Drive"))
         self.drive.setChecked(bool(getattr(self, "use_drive", False)))
         self.drive.setToolTip(self.t(
-            "Mounts Google Drive on the VM and keeps downloaded models in MyDrive/ColabBridge/models. "
-            "You will authorize access in the browser.",
-            "Monta Google Drive en la VM y guarda los modelos descargados en MyDrive/ColabBridge/models. "
-            "Autorizarás el acceso en el navegador."))
+            "Optional cache only. Models are downloaded to the temporary Colab VM by default. "
+            "Enable this to keep them in MyDrive/ColabBridge/models for future sessions; you will authorize access in the browser.",
+            "Caché opcional. Por defecto, los modelos se descargan en la VM temporal de Colab. "
+            "Actívalo solo para conservarlos en MyDrive/ColabBridge/models entre sesiones; autorizarás el acceso en el navegador."))
         l.addWidget(self.drive)
         note = (self.t(f"The session uses units from the moment it is assigned. If the session '{self.session}' already exists, it will be reused.",
                        f"La sesión consume unidades desde la asignación. Si ya existe la sesión {self.session}, se reutilizará.",
