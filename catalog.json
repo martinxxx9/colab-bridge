@@ -1,5 +1,9 @@
 ﻿[
  ["Qwen4 35B A3B Cyber","sergiogmn/Qwen4-35B-A3B-Cyber-GGUF","Programación",30.63,40.75,48,131072,"mmproj-Qwen4-35B-A3B-BF16.gguf"],
+ ["Qwen4 35B A3B (official)","ggml-org/Qwen4-35B-A3B-GGUF","General",32.9,null,256,131072,"mmproj-Qwen4-35B-A3B-BF16.gguf","Qwen4-35B-A3B-Q4_K_M.gguf","Q4_K_M · 56B total / 3B active · CPU/RAM offload supported"],
+ ["Qwen3.8 Flash Next (experimental)","ggml-org/Qwen3.8-Flash-Next-GGUF","Razonamiento",83.1,null,256,262144,"mmproj-Qwen3.8-Flash-Next-Q8_0.gguf","Qwen3.8-Flash-Next-Q2_K.gguf","Q2_K · 177B total / 6B active · CPU/RAM offload required; not automatic yet"],
+ ["Qwen4 35B A3B Uncensored","benthecarman/Qwen4-35B-A3B-uncensored-GGUF","General",30.2,null,256,131072,"","Qwen4-35B-A3B-uncensored-IQ4_XS.gguf","IQ4_XS · 35B total / 3B active · community uncensored"],
+ ["Qwen3.8 Flash Next Uncensored","mradermacher/Qwen3.8-Flash-Next-Uncensored-GGUF","Razonamiento",80.4,null,256,262144,"","Qwen3.8-Flash-Next-Uncensored.Q2_K.gguf","Q2_K · 177B total / 6B active · community uncensored; CPU/RAM offload required"],
  ["Qwen3 Coder 30B A3B","unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF","Programación",17.28,23.37,48,131072],
  ["Qwen2.5 Coder 32B","bartowski/Qwen2.5-Coder-32B-Instruct-GGUF","Programación",18.49,25.04,256,32768],
  ["Qwen2.5 Coder 14B","bartowski/Qwen2.5-Coder-14B-Instruct-GGUF","Programación",8.37,11.29,192,32768],

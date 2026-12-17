@@ -139,11 +139,16 @@ def catalog(quant, path=None):
     source = path if path and path.is_file() else Path(__file__).with_name("catalog.json")
     stat = source.stat()
     rows = _catalog_rows(source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
-    for name, repo, category, q4, q6, kv, limit, *proj in rows:
+    for name, repo, category, q4, q6, kv, limit, *extras in rows:
         size = q4 if quant == "Q4_K_M" else q6
         if size:
-            file = repo.split("/")[1].removesuffix("-GGUF") + "-" + quant + ".gguf"
-            yield Model(name + " · " + quant, repo, file, category, size, kv, limit, *proj, quant=quant)
+            projection = extras[0] if extras else ""
+            file = extras[1] if len(extras) > 1 and extras[1] else (
+                repo.split("/")[1].removesuffix("-GGUF") + "-" + quant + ".gguf")
+            quant_label = extras[2] if len(extras) > 2 else ""
+            display_quant = quant_label.split(" · ", 1)[0] if quant_label else quant
+            yield Model(name + " · " + display_quant, repo, file, category, size, kv, limit,
+                        projection, quant=quant, quant_label=quant_label)
     # La cuantizacion Q4/Q6 solo aplica a GGUF; los Safetensors se listan
     # siempre con su cuantizacion nativa.
     yield from safetensors_catalog()
