@@ -1,4 +1,4 @@
-"""Agente remoto de colab-t3. Se ejecuta dentro del kernel de Colab con:
+"""Agente remoto de Colab Bridge (multimotor). Se ejecuta en el kernel de Colab con:
 
     colab exec -s SESION --timeout 0 -f <archivo>
 
@@ -6,6 +6,8 @@ El orquestador local antepone una linea `PARAMS = json.loads(...)`. Acciones:
 bootstrap, cloudflared, status, logs y stop.
 
 Solo usa la biblioteca estandar; instala `huggingface_hub[hf_xet]` si falta.
+Los motores Safetensors (vLLM / fork Mistral) se instalan solo en esta VM y
+solo cuando el modelo elegido los necesita. Nunca trust_remote_code.
 """
 
 import json
@@ -32,6 +34,16 @@ TUNNEL_LOG = WORK / "cloudflared.log"
 CLOUDFLARED_BIN = WORK / "cloudflared"
 RESULT_PREFIX = "COLAT3_RESULT="
 
+# --- Multimotor (espejo de backends.py; test de paridad) ---------------------
+MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
+MISTRAL_FORK_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
+BACKEND_COMPUTE_CAPABILITIES = {"vllm-mistral-fork": ((9, 0), (10, 0), (10, 3))}
+BACKEND_MIN_VRAM_GIB = {"vllm-mistral-fork": 70.0}
+KNOWN_GPU_CC = {"T4": (7, 5), "L4": (8, 9), "A100": (8, 0), "H100": (9, 0),
+                "H200": (9, 0), "G4": (12, 0), "B200": (10, 0), "GB200": (10, 0)}
+SAFE_MODEL_FILE_RE = re.compile(
+    r"[\w.+/-]+\.(safetensors|json|txt|model|jinja)$", re.I)
+
 CUDA_FLAVOR = "ubuntu-cuda-12.8-x64"
 CLOUDFLARED_URL = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download/"
@@ -53,8 +65,18 @@ LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # Utilidades
 # ---------------------------------------------------------------------------
 
+def redact(text, secrets=()):
+    out = str(text or "")
+    for secret in secrets:
+        if secret:
+            out = out.replace(str(secret), "***")
+    out = re.sub(r"hf_[A-Za-z0-9]{8,}", "***", out)
+    return re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
+                  r"\1***", out)
+
+
 def log(message=""):
-    print(f"[colab-t3] {message}", flush=True)
+    print(f"[colab-t3] {redact(message)}", flush=True)
 
 
 def emit_result(payload, ok=True):
@@ -280,7 +302,7 @@ def detect_gpu():
         raise RuntimeError("nvidia-smi no existe: la sesion de Colab no tiene GPU.")
     try:
         proc = run(
-            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,driver_version,temperature.gpu,utilization.gpu",
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap,temperature.gpu,utilization.gpu",
              "--format=csv,noheader,nounits"],
             quiet=True, timeout=30,
         )
@@ -297,9 +319,71 @@ def detect_gpu():
         "vram_mib": int(float(parts[1])),
         "vram_free_mib": int(float(parts[2])),
         "driver": parts[3] if len(parts) > 3 else "?",
-        "temperature": parts[4] if len(parts)>4 else "—",
-        "utilization": parts[5] if len(parts)>5 else "—",
+        "compute_capability": parts[4] if len(parts) > 4 else "",
+        "temperature": parts[5] if len(parts)>5 else "—",
+        "utilization": parts[6] if len(parts)>6 else "—",
     }
+
+
+def parse_compute_capability(value, gpu_name=""):
+    text = str(value or "").strip().lower().removeprefix("sm")
+    if "." in text:
+        major, _, minor = text.partition(".")
+        if major.isdigit() and minor.isdigit():
+            return int(major), int(minor)
+    if text.isdigit() and len(text) >= 2:
+        return int(text[:-1]), int(text[-1])
+    name = str(gpu_name or "").upper()
+    for key in sorted(KNOWN_GPU_CC, key=len, reverse=True):
+        if key in name:
+            return KNOWN_GPU_CC[key]
+    return None
+
+
+def estimate_memory_gib(size_gib, kv_kib, context, backend="llamacpp"):
+    size = float(size_gib or 0)
+    overhead = (max(2.4, size * .12) if backend == "llamacpp" else
+                max(4.0, size * .07) if backend == "vllm-mistral-fork" else
+                max(3.0, size * .08))
+    return size + overhead + max(0, int(context or 0)) * max(0, int(kv_kib or 0)) / 1048576
+
+
+def gpu_compatibility(params, gpu, context=0):
+    """(estado, motivo): compatible|limited|incompatible. Sin descargar nada."""
+    backend = str(params.get("backend") or "llamacpp")
+    vram = int(gpu.get("vram_mib") or 0) / 1024
+    allowed = BACKEND_COMPUTE_CAPABILITIES.get(backend)
+    if allowed:
+        cc = parse_compute_capability(gpu.get("compute_capability"), gpu.get("name"))
+        if cc is None:
+            return "incompatible", "gpu-unverified"
+        if cc not in allowed:
+            return "incompatible", "gpu-architecture"
+    if vram and vram < BACKEND_MIN_VRAM_GIB.get(backend, 0):
+        return "incompatible", "vram"
+    size = float(params.get("size_gib") or 0)
+    if vram and size:
+        needed = estimate_memory_gib(size, params.get("kv_kib") or 128, context, backend)
+        if needed > vram:
+            floor = estimate_memory_gib(size, params.get("kv_kib") or 128, 4096, backend)
+            return ("limited", "reduce-context") if floor <= vram else ("incompatible", "vram")
+        if needed > vram * .92:
+            return "limited", "tight-vram"
+    return "compatible", ""
+
+
+def incompatible_message(params, gpu, reason):
+    backend = str(params.get("backend") or "llamacpp")
+    name = gpu.get("name") or "GPU desconocida"
+    if backend == "vllm-mistral-fork" and reason in ("gpu-architecture", "gpu-unverified"):
+        return (f"{name} no es compatible con NemoChonk/Mistral 5: el fork oficial "
+                "de vLLM de Mistral declara Hopper SM90 (H100/H200) y Blackwell "
+                "SM100/103. A100 (SM80), L4, T4 y G4 (SM120, no validada) no "
+                "pueden ejecutarlo. No se ha descargado el modelo; libera esta "
+                "GPU y busca una H100.")
+    return (f"{name} no puede ejecutar este modelo con el motor {backend} "
+            f"({reason}). No se ha descargado el modelo.")
+
 
 
 def resolve_context(params, gpu):
@@ -312,6 +396,26 @@ def resolve_context(params, gpu):
             "Se necesita una A100 de 40 GB u 80 GB."
         )
     requested = int(params.get("context") or 0)
+    if str(params.get("format") or "gguf") == "safetensors":
+        # Gating ANTES de instalar/descargar: una GPU incompatible no debe
+        # provocar la descarga de decenas de GB.
+        state, reason = gpu_compatibility(params, gpu, requested or 4096)
+        if state == "incompatible":
+            raise RuntimeError(incompatible_message(params, gpu, reason))
+        limit = int(params.get("context_limit") or 32768)
+        ladder = [1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096]
+        options = ([requested] + [n for n in ladder if n < requested]) if requested else ladder
+        for option in options:
+            if option <= limit and (not requested or option <= requested) and estimate_memory_gib(
+                    params.get("size_gib"), params.get("kv_kib") or 128,
+                    option, str(params.get("backend") or "vllm")) <= vram_mib / 1024 * .95:
+                if requested and option != requested:
+                    pass
+                log(f"Contexto Safetensors: {option} (limite {limit}, "
+                    f"VRAM {vram_mib / 1024:.1f} GiB, estimacion "
+                    f"{estimate_memory_gib(params.get('size_gib'), params.get('kv_kib') or 128, option, str(params.get('backend') or 'vllm')):.1f} GiB)")
+                return option
+        raise RuntimeError(incompatible_message(params, gpu, "vram"))
     if requested > 0:
         log(f"Contexto solicitado: {requested}")
         return requested
@@ -499,12 +603,187 @@ def ensure_model(repo, filename):
     return path
 
 
+
+# ---------------------------------------------------------------------------
+# Safetensors (vLLM / fork Mistral): descarga en la VM e instalacion remota
+# ---------------------------------------------------------------------------
+
+def validate_model_files(files):
+    files = [str(f) for f in files or []]
+    if not files:
+        raise RuntimeError("Sin archivos Safetensors que descargar.")
+    for filename in files:
+        if (not SAFE_MODEL_FILE_RE.fullmatch(filename)
+                or filename.startswith(("/", "-", ".")) or ".." in filename):
+            raise RuntimeError(
+                f"Archivo no permitido: {filename!r}. Solo pesos Safetensors y "
+                "configuracion/tokenizador; nunca codigo de un repositorio.")
+    if not any(f.lower().endswith(".safetensors") for f in files):
+        raise RuntimeError("El repositorio no aporta pesos .safetensors.")
+    return files
+
+
+def safetensors_cached(folder, files):
+    folder = Path(folder)
+    for filename in files:
+        path = folder / filename
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        if filename.lower().endswith(".safetensors") and path.stat().st_size < 1024 * 1024:
+            return False
+    return True
+
+
+def ensure_safetensors(repo, files, download_gib=0):
+    """Descarga HF -> VM (nunca via PC local), con reanudacion y progreso.
+
+    Solo los archivos necesarios (allow_patterns); si ya estan completos en
+    la VM o en Drive se reutilizan sin descargar duplicados.
+    """
+    files = validate_model_files(files)
+    folder = MODELS / str(repo)
+    if safetensors_cached(folder, files):
+        log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
+        return folder
+    hub = ensure_hf_hub()
+    try:
+        hub.utils.disable_progress_bars()
+    except Exception:
+        pass
+    folder.mkdir(parents=True, exist_ok=True)
+    total = float(download_gib or 0) * 1024**3
+    stop = threading.Event()
+    started = time.time()
+    last = [0, started]
+
+    def downloaded_bytes():
+        try:
+            return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+        except OSError:
+            return 0
+
+    def beat():
+        while not stop.wait(5):
+            done = downloaded_bytes()
+            now = time.time()
+            speed = max(0.0, (done - last[0]) / max(1.0, now - last[1]))
+            last[0], last[1] = done, now
+            log(f"TRANSFER_GIB={done / 1024**3:.2f}")
+            percent = f" · {min(99, int(100 * done / total))}%" if total else ""
+            log(f"Descargando {repo} en la VM: {done / 1024**3:.2f} GiB{percent} · "
+                f"{speed / 1024**2:.1f} MiB/s · {int(now - started)} s")
+
+    thread = threading.Thread(target=beat, daemon=True)
+    thread.start()
+    log(f"Descargando {repo} directamente de Hugging Face a la VM "
+        f"({len(files)} archivos, se reanuda si ya existe)...")
+    try:
+        hub.snapshot_download(repo_id=str(repo), local_dir=str(folder),
+                              allow_patterns=files)
+    finally:
+        stop.set()
+    if not safetensors_cached(folder, files):
+        raise RuntimeError("La descarga Safetensors no produjo todos los archivos "
+                           "necesarios; reintenta para reanudarla.")
+    log(f"Listo: {repo} ({downloaded_bytes() / 1024**3:.2f} GiB, "
+        f"{int(time.time() - started)} s)")
+    return folder
+
+
+def check_backend_env(backend):
+    """Requisitos del motor en la VM, comprobados antes de descargar pesos."""
+    if backend != "vllm-mistral-fork":
+        return
+    if not (3, 11) <= sys.version_info[:2] < (3, 15):
+        raise RuntimeError(
+            f"El fork de Mistral exige Python >=3.11,<3.15 y la VM tiene "
+            f"{sys.version_info.major}.{sys.version_info.minor}. No se ha "
+            "descargado el modelo.")
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        try:
+            out = run([nvcc, "--version"], quiet=True, timeout=30).stdout or ""
+        except Exception:
+            out = ""
+        match = re.search(r"release (\d+)\.", out)
+        if match and int(match.group(1)) != 13:
+            raise RuntimeError(
+                f"El fork de Mistral exige CUDA 13.x y la VM anuncia CUDA "
+                f"{match.group(1)}.x. No se ha descargado el modelo.")
+
+
+def mistral_fork_install_commands(workdir):
+    target = str(workdir).rstrip("/") + "/mistral5-vllm"
+    return [
+        ["git", "clone", "--depth", "1", MISTRAL_FORK_REPO, target],
+        [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
+         "setuptools>=78.1.1,<81.0.0", "setuptools-rust>=1.9.0,<1.14",
+         "mistral-common>=2.0.0rc1"],
+        [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
+         "-e", target, "--no-build-isolation"],
+    ]
+
+
+def ensure_vllm(backend):
+    """Instala el motor solo en la VM y solo cuando hace falta."""
+    marker = WORK / f".backend-{backend}.json"
+    if shutil.which("vllm") and read_json(marker):
+        log(f"Motor {backend} ya instalado en la VM; se reutiliza.")
+        return
+    WORK.mkdir(parents=True, exist_ok=True)
+    if backend == "vllm-mistral-fork":
+        log("Instalando el fork oficial de vLLM de Mistral en la VM "
+            "(referencia fijada, puede tardar varios minutos)...")
+        commands = mistral_fork_install_commands(WORK)
+        env = dict(os.environ, VLLM_USE_PRECOMPILED="1",
+                   VLLM_PRECOMPILED_WHEEL_COMMIT=MISTRAL_FORK_WHEEL_COMMIT)
+        target = Path(commands[0][-1])
+        for command in commands:
+            if command[0] == "git" and (target / ".git").is_dir():
+                continue
+            with Heartbeat("Instalando vLLM (fork Mistral)"):
+                run(command, env=env, timeout=3600)
+    elif backend == "vllm":
+        log("Instalando vLLM en la VM (puede tardar varios minutos)...")
+        with Heartbeat("Instalando vLLM"):
+            run([sys.executable, "-m", "pip", "install", "-q",
+                 "--disable-pip-version-check", "vllm"], timeout=3600)
+    else:
+        raise RuntimeError(f"Motor Safetensors desconocido: {backend!r}")
+    if not shutil.which("vllm"):
+        raise RuntimeError(f"La instalacion de {backend} no dejo el comando vllm en PATH.")
+    write_json(marker, {"backend": backend,
+                        "wheel_commit": MISTRAL_FORK_WHEEL_COMMIT
+                        if backend == "vllm-mistral-fork" else "",
+                        "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
+def serve_command(backend, model, alias, port, api_key, context):
+    """Servidor OpenAI-compatible. Sin trust_remote_code en ningun caso."""
+    base = ["vllm", "serve", str(model), "--host", "127.0.0.1",
+            "--port", str(int(port)), "--api-key", api_key,
+            "--served-model-name", alias,
+            "--gpu-memory-utilization", "0.92",
+            "--max-model-len", str(int(context))]
+    if backend == "vllm-mistral-fork":
+        return base + ["--tokenizer-mode", "mistral", "--config-format", "mistral",
+                       "--load-format", "mistral",
+                       "--speculative-config",
+                       '{"method":"mtp","num_speculative_tokens":3}',
+                       "--reasoning-parser", "mistral",
+                       "--tool-call-parser", "mistral",
+                       "--enable-auto-tool-choice"]
+    if backend == "vllm":
+        return base + ["--enable-auto-tool-choice"]
+    raise RuntimeError(f"Sin comando de servidor para el motor {backend!r}")
+
+
 # ---------------------------------------------------------------------------
 # llama-server
 # ---------------------------------------------------------------------------
 
 def expected_config(params, context):
-    return {
+    cfg = {
         "repo": params.get("repo", ""),
         "alias": str(params["alias"]),
         "model_file": str(params["model_file"]),
@@ -514,6 +793,14 @@ def expected_config(params, context):
         "api_key": str(params["api_key"]),
         "llama_tag": str(params.get("llama_tag") or "b13335"),
     }
+    if str(params.get("format") or "gguf") == "safetensors":
+        cfg.update({
+            "backend": str(params.get("backend") or "vllm"),
+            "format": "safetensors",
+            "architecture": str(params.get("architecture") or ""),
+            "model_files": [str(f) for f in params.get("model_files") or []],
+        })
+    return cfg
 
 
 def bootstrap_result(state, served, context, output, reused):
@@ -534,6 +821,9 @@ def bootstrap_result(state, served, context, output, reused):
         "model_file": cfg.get("model_file"),
         "mmproj_file": cfg.get("mmproj_file") or "",
         "llama_tag": cfg.get("llama_tag"),
+        "backend": cfg.get("backend", "llamacpp"),
+        "format": cfg.get("format", "gguf"),
+        "compute_capability": state.get("compute_capability", ""),
         "model_path": state.get("model_path"),
         "model_size_gb": state.get("model_size_gb"),
     }
@@ -544,25 +834,25 @@ def wait_ready(pid, port, api_key, alias, timeout, describe=False):
     last_note = 0.0
     while time.time() - started < timeout:
         if not pid_alive(pid):
-            raise RuntimeError("llama-server termino durante el arranque.\n" + tail_file(SERVER_LOG, 40))
+            raise RuntimeError("El servidor del modelo termino durante el arranque.\n" + redact(tail_file(SERVER_LOG, 40), [api_key]))
         alive, _status, _body = server_health(port)
         if alive:
             ids = served_model_ids(port, api_key)
             if ids:
                 served = alias if alias in ids else ids[0]
                 if served != alias:
-                    log(f"Aviso: llama-server sirve el modelo como {served!r} (alias pedido {alias!r}).")
+                    log(f"Aviso: el servidor sirve el modelo como {served!r} (alias pedido {alias!r}).")
                 return served
         now = time.time()
         if now - last_note >= 15:
-            log(f"  esperando a que llama-server cargue el modelo... ({int(now - started)} s)")
+            log(f"  esperando a que el servidor cargue el modelo... ({int(now - started)} s)")
             last_note = now
             if describe:
                 last = [ln for ln in tail_file(SERVER_LOG, 4).splitlines() if ln.strip()]
                 if last and last[-1] != "(sin salida)":
                     log("  log: " + last[-1][:180])
         time.sleep(2)
-    raise RuntimeError(f"llama-server no estuvo listo tras {timeout} s.\n" + tail_file(SERVER_LOG, 40))
+    raise RuntimeError(f"El servidor no estuvo listo tras {timeout} s.\n" + redact(tail_file(SERVER_LOG, 40), [api_key]))
 
 
 def stop_server(state=None):
@@ -573,7 +863,7 @@ def stop_server(state=None):
             terminate_pid(cf_pid, "cloudflared")
         pid = state.get("pid")
         if pid and pid_alive(pid):
-            terminate_pid(pid, "llama-server")
+            terminate_pid(pid, "servidor del modelo")
     try:
         STATE_PATH.unlink(missing_ok=True)
     except OSError:
@@ -590,8 +880,14 @@ def action_bootstrap(params):
         MODELS.mkdir(parents=True,exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     gpu = detect_gpu()
-    log(f"GPU: {gpu['name']} | VRAM: {gpu['vram_mib'] / 1024:.1f} GiB | driver {gpu['driver']}")
-    context = resolve_context(params, gpu)
+    log(f"GPU: {gpu['name']} | VRAM: {gpu['vram_mib'] / 1024:.1f} GiB "
+        f"(libre {gpu.get('vram_free_mib', 0) / 1024:.1f}) | driver {gpu['driver']} "
+        f"| CC {gpu.get('compute_capability') or '?'}")
+    backend = str(params.get("backend") or "llamacpp")
+    safetensors = str(params.get("format") or "gguf") == "safetensors"
+    context = resolve_context(params, gpu)  # gating GPU antes de descargar
+    if safetensors:
+        check_backend_env(backend)
     output = resolve_output(params.get("output"), context)
     cfg = expected_config(params, context)
     port = cfg["port"]
@@ -618,44 +914,54 @@ def action_bootstrap(params):
 
     # 3) Espacio en disco antes de descargar nada.
     free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
-    model_cached = (MODELS / cfg["repo"] / cfg["model_file"]).is_file()
-    needed = 8.0 if model_cached else float(params.get("size_gib") or 34) + 8.0
+    if safetensors:
+        model_cached = safetensors_cached(MODELS / cfg["repo"], cfg.get("model_files") or [])
+        download = float(params.get("download_gib") or params.get("size_gib") or 0)
+        # Motor vLLM/fork: instalacion pesada (CUDA 13) solo la primera vez.
+        motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
+        needed = motor_space + (2.0 if model_cached else download + 2.0)
+    else:
+        model_cached = (MODELS / cfg["repo"] / cfg["model_file"]).is_file()
+        needed = 8.0 if model_cached else float(params.get("size_gib") or 34) + 8.0
     if free / 1024**3 < needed:
         raise RuntimeError(
-            f"Poco espacio en /content: {free / 1024**3:.1f} GiB libres; se necesitan ~{needed:.0f} GiB."
+            f"Poco espacio en disco: {free / 1024**3:.1f} GiB libres; se necesitan "
+            f"~{needed:.0f} GiB. No se ha descargado el modelo."
         )
+    log(f"Disco: {free / 1024**3:.1f} GiB libres; necesarios ~{needed:.0f} GiB.")
 
-    # 4) Binarios, modelo y arranque.
-    server, tag_dir, env = ensure_llama(cfg["llama_tag"])
-    model_path = ensure_model(params["repo"], cfg["model_file"])
-    mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None
+    # 4) Motor, modelo y arranque. Las dependencias Safetensors se instalan
+    # solo en esta VM y solo cuando el backend se usa.
+    mmproj_path = None
+    if safetensors:
+        ensure_vllm(backend)
+        model_path = ensure_safetensors(params["repo"], cfg.get("model_files") or [],
+                                        params.get("download_gib"))
+        tag_dir, env = WORK, dict(os.environ)
+        cmd = serve_command(backend, model_path, alias, port, api_key, context)
+        start_label = "Iniciando vLLM..."
+    else:
+        server, tag_dir, env = ensure_llama(cfg["llama_tag"])
+        model_path = ensure_model(params["repo"], cfg["model_file"])
+        mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None
+        cmd = [str(server), "-m", str(model_path)]
+        if mmproj_path is not None:
+            cmd += ["--mmproj", str(mmproj_path)]
+        cmd += [
+            "-ngl", "99", "-c", str(context), "--parallel", "1", "--jinja",
+            "--no-webui", "--host", "127.0.0.1", "--port", str(port),
+            "--alias", alias, "--api-key", api_key,
+            "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0",
+        ]
+        start_label = "Iniciando llama-server..."
 
     if port_in_use(port):
         raise RuntimeError(
             f"El puerto remoto {port} esta ocupado por otro proceso. Usa --remote-port."
         )
 
-    cmd = [str(server), "-m", str(model_path)]
-    if mmproj_path is not None:
-        cmd += ["--mmproj", str(mmproj_path)]
-    cmd += [
-        "-ngl", "99",
-        "-c", str(context),
-        "--parallel", "1",
-        "--jinja",
-        "--no-webui",
-        "--host", "127.0.0.1",
-        "--port", str(port),
-        "--alias", alias,
-        "--api-key", api_key,
-        "--temp", "1.0",
-        "--top-p", "0.95",
-        "--top-k", "20",
-        "--min-p", "0.0",
-    ]
-
     WORK.mkdir(parents=True, exist_ok=True)
-    log("Iniciando llama-server...")
+    log(start_label)
     with open(SERVER_LOG, "wb") as log_file:
         proc = subprocess.Popen(
             cmd,
@@ -674,26 +980,31 @@ def action_bootstrap(params):
         "gpu": gpu["name"],
         "vram_mib": int(gpu["vram_mib"]),
         "driver": gpu["driver"],
+        "compute_capability": gpu.get("compute_capability", ""),
         "model_path": str(model_path),
         "mmproj_path": str(mmproj_path) if mmproj_path else None,
-        "model_size_gb": round(model_path.stat().st_size / 1024**3, 2),
+        "model_size_gb": round(
+            (sum(f.stat().st_size for f in Path(model_path).rglob("*") if f.is_file())
+             if Path(model_path).is_dir() else Path(model_path).stat().st_size)
+            / 1024**3, 2),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "cloudflared_pid": None,
         "tunnel_url": None,
     }
     write_json(STATE_PATH, state)
-    log(f"llama-server PID {proc.pid}; esperando a que cargue el modelo (puede tardar varios minutos)...")
+    log(f"Servidor PID {proc.pid}; esperando a que cargue el modelo (puede tardar varios minutos)...")
     try:
         served = wait_ready(proc.pid, port, api_key, alias,
-                            timeout=int(params.get("load_timeout") or 900), describe=True)
+                            timeout=int(params.get("load_timeout") or (1800 if safetensors else 900)),
+                            describe=True)
     except Exception:
         stop_server(state)
         raise
     ctx_now = served_context(port, api_key, context)
     if ctx_now != context:
-        log(f"Aviso: llama-server reporta contexto real {ctx_now} (se pidio {context}).")
+        log(f"Aviso: el servidor reporta contexto real {ctx_now} (se pidio {context}).")
     out_now = resolve_output(output, ctx_now)
-    log(f"llama-server listo en 127.0.0.1:{port} (modelo: {served}, contexto: {ctx_now}, salida: {out_now})")
+    log(f"Servidor listo en 127.0.0.1:{port} (modelo: {served}, contexto: {ctx_now}, salida: {out_now})")
     return bootstrap_result(state, served, ctx_now, out_now, reused=False)
 
 
@@ -715,7 +1026,7 @@ def _url_works(root_url, api_key):
 def action_cloudflared(params):
     state = read_json(STATE_PATH)
     if not isinstance(state, dict):
-        raise RuntimeError("No hay ningun llama-server remoto en marcha.")
+        raise RuntimeError("No hay ningun servidor remoto en marcha.")
     port = int(state["config"]["port"])
     api_key = str(state["config"].get("api_key") or "")
     cf_pid = state.get("cloudflared_pid")
@@ -822,6 +1133,9 @@ def action_status(params):
         **vm_resources(),
         "action": "status",
         "gpu_name": gpu["name"] if gpu else None,
+        "compute_capability": gpu.get("compute_capability", "") if gpu else "",
+        "backend": cfg.get("backend", "llamacpp"),
+        "format": cfg.get("format", "gguf"),
         "vram_gib": round(gpu["vram_mib"] / 1024.0, 1) if gpu else None,
         "gpu_error": gpu_error,
         "temperature": gpu["temperature"] if gpu else None,
@@ -839,8 +1153,10 @@ def action_status(params):
 
 def action_logs(params):
     lines = int(params.get("lines") or 80)
-    log(f"===== llama-server.log (ultimas {lines} lineas) =====")
-    print(tail_file(SERVER_LOG, lines), flush=True)
+    log(f"===== server.log (ultimas {lines} lineas) =====")
+    state = read_json(STATE_PATH) or {}
+    secret = (state.get("config") or {}).get("api_key", "")
+    print(redact(tail_file(SERVER_LOG, lines), [secret]), flush=True)
     if Path(TUNNEL_LOG).exists():
         log("===== cloudflared.log (ultimas 40 lineas) =====")
         print(tail_file(TUNNEL_LOG, 40), flush=True)

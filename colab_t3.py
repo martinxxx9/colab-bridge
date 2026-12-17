@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""colab-t3: A100 de Google Colab (via colab-grab) + llama.cpp + OpenCode/T3 Code.
+"""colab-t3: GPU de Google Colab (via colab-grab) + multimotor + OpenCode/T3 Code.
+
+Motores: llama.cpp para GGUF, vLLM para Safetensors estandar y el fork
+oficial de vLLM de Mistral para checkpoints nativos Mistral (NemoChonk).
 
 Flujo principal (`colab-t3 up`):
   1. Usa el CLI oficial de Colab y `colab-grab` (GodGMN/colab-grab) para
@@ -33,6 +36,11 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+try:
+    import backends
+except ImportError:  # ejecucion como script suelto sin el resto del paquete
+    backends = None
 
 VERSION = "1.4.1"
 TOOL_DIR = Path(__file__).resolve().parent
@@ -519,7 +527,7 @@ def update_opencode_provider(path, provider_id, entry=None, backup_enabled=True)
 def build_provider_entry(*, base_url, api_key, model_key, served_model_id, display_name,
                          context, output, has_vision):
     entry = {
-        "name": "Google Colab (llama.cpp)",
+        "name": "Google Colab (Colab Bridge)",
         "package": "@opencode/ai/providers/openai-compatible",
         "settings": {
             "baseURL": base_url,
@@ -674,7 +682,7 @@ def report_speed(body):
         emit(f"SPEED={speed:.1f}")
 
 
-def smoke_chat(base_url, api_key, model_id, timeout=600):
+def smoke_chat(base_url, api_key, model_id, timeout=600, backend="llamacpp"):
     """Peticion minima a /chat/completions para validar la inferencia.
 
     El timeout es amplio a proposito: la primera inferencia de una VM nueva
@@ -689,6 +697,10 @@ def smoke_chat(base_url, api_key, model_id, timeout=600):
         "temperature": 0,
         "stream": False,
     }
+    if backend == "vllm-mistral-fork":
+        # El default de reasoning es ambiguo en la doc oficial: explicito.
+        payload.update({"reasoning_effort": "low", "temperature": 1.0,
+                        "top_p": 1.0, "extra_body": {"min_p": 0.005}})
     started = time.time()
     status, body, raw = http_json(url, api_key, timeout=timeout, method="POST", payload=payload)
     elapsed = time.time() - started
@@ -1258,8 +1270,45 @@ def resolve_up_options(args, previous):
 
     repo = args.repo or base.get("repo") or DEFAULT_REPO
     quant = args.quant or base.get("quant") or DEFAULT_QUANT
+    model_files = [f for f in str(getattr(args, "model_files", None)
+                                  or (",".join(base.get("model_files") or []))).split(",") if f]
+    for filename in model_files:
+        if (not re.fullmatch(r"[\w.+/-]+\.(safetensors|json|txt|model|jinja)", filename, re.I)
+                or filename.startswith(("/", "-", ".")) or ".." in filename):
+            raise ToolError(f"Archivo de modelo no permitido: {filename!r}. "
+                            "Solo pesos Safetensors y configuracion/tokenizador; "
+                            "nunca codigo de un repositorio.")
+    architecture = getattr(args, "architecture", None) or base.get("architecture") or ""
+    fmt = getattr(args, "format", None) or base.get("format") or (
+        "safetensors" if model_files else "gguf")
+    if fmt not in ("gguf", "safetensors"):
+        raise ToolError(f"--format no valido: {fmt!r}")
+    backend = getattr(args, "backend", None) or base.get("backend") or "auto"
+    if backend == "auto":
+        if backends is not None:
+            backend, reason = backends.choose_backend(fmt, architecture, "", model_files, repo)
+        else:
+            backend, reason = ("llamacpp" if fmt == "gguf" else ""), ""
+        if not backend:
+            raise ToolError("Sin motor compatible conocido para este modelo "
+                            f"({architecture or repo}). No se simula soporte: "
+                            "revisa la arquitectura o elige otro modelo.")
+    if backends is not None:
+        motor = backends.BACKENDS.get(backend)
+        if motor is None or not motor.available:
+            raise ToolError(f"Motor no disponible: {backend!r}. "
+                            + (motor.reason if motor else ""))
+        if motor.format != fmt:
+            raise ToolError(f"El motor {backend} es para {motor.format}, no para {fmt}.")
+    if fmt == "safetensors" and not model_files and repo != "mistralai/NemoChonk-Nano-95B-A7B-Preview":
+        raise ToolError("Para Safetensors indica --model-files con los shards y "
+                        "la configuracion/tokenizador a descargar en la VM.")
+    if repo == "mistralai/NemoChonk-Nano-95B-A7B-Preview" and not model_files:
+        model_files = list(backends.NEMOCHONK_FILES) if backends else []
 
-    if args.model_file:
+    if fmt == "safetensors":
+        model_file = args.model_file or (model_files[0] if model_files else repo.split("/")[-1])
+    elif args.model_file:
         model_file = args.model_file
     elif repo == base.get("repo") and quant == base.get("quant") and base.get("model_file"):
         model_file = base["model_file"]
@@ -1273,7 +1322,7 @@ def resolve_up_options(args, previous):
             "--model-file (y --mmproj-file o --no-mmproj)."
         )
 
-    if args.no_mmproj:
+    if fmt == "safetensors" or args.no_mmproj:
         mmproj_file = ""
     elif args.mmproj_file is not None:
         mmproj_file = args.mmproj_file
@@ -1358,6 +1407,14 @@ def resolve_up_options(args, previous):
         "configure": not args.no_configure,
         "smoke": not args.no_smoke,
         "restart": bool(args.restart),
+        "backend": backend,
+        "format": fmt,
+        "architecture": architecture,
+        "model_files": model_files,
+        "kv_kib": int(getattr(args, "kv_kib", None) or base.get("kv_kib") or 128),
+        "context_limit": int(getattr(args, "context_limit", None) or base.get("context_limit") or 0),
+        "download_gib": float(getattr(args, "download_gib", None) or base.get("download_gib") or 0),
+        "vision": bool(getattr(args, "vision", False) or base.get("vision")),
         "force_ssh": bool(getattr(args, "force_ssh", False)),
     }
 
@@ -1386,6 +1443,14 @@ def _provisional_state(opts, previous):
         "opencode_config": opts["opencode_config"],
         "api_key": opts["api_key"],
         "identity": opts["identity"],
+        "backend": opts.get("backend", "llamacpp"),
+        "format": opts.get("format", "gguf"),
+        "architecture": opts.get("architecture", ""),
+        "model_files": opts.get("model_files", []),
+        "kv_kib": opts.get("kv_kib", 128),
+        "context_limit": opts.get("context_limit", 0),
+        "download_gib": opts.get("download_gib", 0),
+        "vision": opts.get("vision", False),
         "updated_at": _utc_now(),
     })
     return st
@@ -1401,7 +1466,7 @@ def _save_opencode(state, *, base_url, context, output, served_model_id):
         display_name=state["display_name"],
         context=context,
         output=output,
-        has_vision=bool(state.get("mmproj_file")),
+        has_vision=bool(state.get("mmproj_file") or state.get("vision")),
     )
     changed, backup = update_opencode_provider(cfg_path, state["provider"], entry)
     if changed:
@@ -1607,6 +1672,10 @@ def cmd_up(args):
     session = opts["session"]
 
     emit(f"== colab-t3 up  (sesion: {session}) ==")
+    if opts.get("backend") == "vllm-mistral-fork" and opts["gpu"] != "H100":
+        warn("NemoChonk/Mistral 5 solo es compatible con H100/H200 (SM90) o "
+             "Blackwell SM100/103. Con otra GPU el agente rechazara el modelo "
+             "antes de descargarlo; se recomienda --gpu H100.")
     colab = ensure_colab_cli()
     if args.command == "reserve" and not PORTABLE and os.name=="nt" and not find_bash():
         raise ToolError("Para ejecutar desde el codigo fuente instala Git Bash o usa el ZIP portable.")
@@ -1658,7 +1727,6 @@ def cmd_up(args):
         tunnel_param = "ssh"  # el bootstrap no levanta cloudflared; se decide despues
     params = {
         "action": "bootstrap",
-        "size_gib": getattr(args, "size_gib", None),
         "drive": getattr(args, "drive", False),
         "repo": opts["repo"],
         "model_file": opts["model_file"],
@@ -1671,9 +1739,21 @@ def cmd_up(args):
         "llama_tag": opts["llama_tag"],
         "tunnel_mode": tunnel_param,
         "restart": opts["restart"],
+        "backend": opts.get("backend", "llamacpp"),
+        "format": opts.get("format", "gguf"),
+        "architecture": opts.get("architecture", ""),
+        "model_files": opts.get("model_files", []),
+        "kv_kib": opts.get("kv_kib", 128),
+        "context_limit": opts.get("context_limit", 0),
+        "download_gib": opts.get("download_gib", 0),
+        "size_gib": getattr(args, "size_gib", None),
     }
     emit("")
-    step("Preparando la VM de Colab (llama.cpp + modelo GGUF + llama-server)...")
+    motor = {"llamacpp": "llama.cpp + modelo GGUF",
+             "vllm": "vLLM + modelo Safetensors",
+             "vllm-mistral-fork": "vLLM (fork Mistral) + modelo Safetensors"}.get(
+                 opts.get("backend"), "modelo")
+    step(f"Preparando la VM de Colab ({motor})...")
     step("Esto puede tardar varios minutos la primera vez.")
     rc, out, res = run_remote(REMOTE_AGENT, session, params, colab, timeout=0, echo=True)
     if not isinstance(res, dict) or not res.get("ok"):
@@ -1738,7 +1818,7 @@ def cmd_up(args):
         if tunnel_error is not None:
             warn("El tunel SSH no esta disponible; se usara cloudflared (URL publica protegida con API key).")
             emit("     Detalle: " + str(tunnel_error).splitlines()[0])
-        step("Abriendo tunel Cloudflare hacia llama-server...")
+        step("Abriendo tunel Cloudflare hacia el servidor del modelo...")
         if res.get("tunnel_url") and opts["tunnel"] == "cloudflared":
             tunnel_root = res["tunnel_url"]
         else:
@@ -1780,7 +1860,8 @@ def cmd_up(args):
     ok(f"Endpoint operativo: {base_url}  |  modelos: {', '.join(check['models'])}")
     if opts["smoke"]:
         step("Probando una peticion de chat minima (smoke test)...")
-        good, detail = smoke_chat(base_url, opts["api_key"], served_id)
+        good, detail = smoke_chat(base_url, opts["api_key"], served_id,
+                                  backend=opts.get("backend", "llamacpp"))
         if not good:
             raise ToolError(
                 "El modelo aparece en /v1/models pero fallo la peticion de chat: "
@@ -1851,6 +1932,7 @@ def cmd_status(args):
     emit(f"Endpoint:      {state.get('tunnel_url') or '(sin tunel)'}")
     emit(f"Modo tunel:    {state.get('tunnel_mode') or '?'}")
     emit(f"GPU:           {state.get('gpu_name') or state.get('gpu')} ({state.get('vram_gib') or '?'} GiB)")
+    emit(f"Motor:         {state.get('backend') or 'llamacpp'} ({state.get('format') or 'gguf'})")
     emit(f"Contexto:      {state.get('context') or '?'}  |  salida max: {state.get('output')}")
     emit(f"Actualizado:   {state.get('updated_at') or '?'}")
     emit("")
@@ -1992,19 +2074,36 @@ def add_up_arguments(parser):
                         help=f"Segundos base entre reintentos de colab-grab (min. {MIN_EVERY}, por defecto {DEFAULT_EVERY}; se suma hasta un 50 % aleatorio).")
     parser.add_argument("--max-wait", default=None, help="Tiempo maximo esperando GPU: 30m, 2h, 5400s (por defecto 3h).")
     parser.add_argument("--high-mem", action="store_true", help="Pasar --high-mem a colab new (requiere entitlement).")
-    parser.add_argument("--repo", default=None, help=f"Repo GGUF en Hugging Face (por defecto {DEFAULT_REPO}).")
+    parser.add_argument("--repo", default=None, help=f"Repo en Hugging Face, GGUF o Safetensors (por defecto {DEFAULT_REPO}).")
+    parser.add_argument("--backend", default=None,
+                        choices=("auto", "llamacpp", "vllm", "vllm-mistral-fork"),
+                        help="Motor de inferencia (por defecto auto segun formato/arquitectura).")
+    parser.add_argument("--format", default=None, choices=("gguf", "safetensors"),
+                        help="Formato del modelo (por defecto gguf, o safetensors si hay --model-files).")
+    parser.add_argument("--architecture", default=None,
+                        help="Arquitectura declarada en config.json (modelos Safetensors).")
+    parser.add_argument("--model-files", default=None,
+                        help="Archivos Safetensors/configuracion a descargar en la VM, separados por comas.")
+    parser.add_argument("--kv-kib", type=int, default=None,
+                        help="Coste estimado de KV cache en KiB por token (Safetensors).")
+    parser.add_argument("--context-limit", type=int, default=None,
+                        help="Contexto maximo del modelo en tokens (Safetensors).")
+    parser.add_argument("--download-gib", type=float, default=None,
+                        help="Descarga total estimada en GiB (Safetensors).")
+    parser.add_argument("--vision", action="store_true",
+                        help="El modelo Safetensors acepta imagenes.")
     parser.add_argument("--quant", default=None, help=f"Cuantizacion del repo Qwen4 (por defecto {DEFAULT_QUANT}).")
     parser.add_argument("--model-file", default=None, help=f"Archivo GGUF (por defecto {DEFAULT_MODEL_FILE}).")
     parser.add_argument("--mmproj-file", default=None, help=f"Archivo mmproj de vision (por defecto {DEFAULT_MMPROJ_FILE}).")
     parser.add_argument("--no-mmproj", action="store_true", help="No descargar/cargar el proyector de vision (menos VRAM).")
-    parser.add_argument("--alias", default=None, help=f"ID del modelo en llama-server/OpenCode (por defecto {DEFAULT_ALIAS}).")
+    parser.add_argument("--alias", default=None, help=f"ID del modelo servido/OpenCode (por defecto {DEFAULT_ALIAS}).")
     parser.add_argument("--provider", default=None, help=f"ID del proveedor en OpenCode (por defecto {DEFAULT_PROVIDER}).")
     parser.add_argument("--display-name", default=None, help="Nombre visible del modelo en T3 Code/OpenCode.")
     parser.add_argument("--context", type=int, default=None,
                         help="Contexto en tokens. 0 = automatico segun VRAM (A100 40GB: 32768; A100 80GB: 131072).")
     parser.add_argument("--output", type=int, default=None, help=f"Salida maxima en tokens (por defecto {DEFAULT_OUTPUT}).")
     parser.add_argument("--local-port", type=int, default=None, help=f"Puerto local del tunel SSH (por defecto {DEFAULT_LOCAL_PORT}).")
-    parser.add_argument("--remote-port", type=int, default=None, help=f"Puerto de llama-server en Colab (por defecto {DEFAULT_REMOTE_PORT}).")
+    parser.add_argument("--remote-port", type=int, default=None, help=f"Puerto del servidor en Colab (por defecto {DEFAULT_REMOTE_PORT}).")
     parser.add_argument("--tunnel", choices=("auto", "ssh", "cloudflared"), default=None,
                         help="Tipo de tunel: auto (SSH y si falla cloudflared), ssh o cloudflared.")
     parser.add_argument("--identity", default=None, help="Clave privada SSH a usar (por defecto ~/.ssh/id_ed25519 o id_ecdsa).")
@@ -2012,7 +2111,7 @@ def add_up_arguments(parser):
     parser.add_argument("--opencode-config", default=None, help="Ruta de opencode.jsonc (por defecto ~/.config/opencode/opencode.jsonc).")
     parser.add_argument("--no-configure", action="store_true", help="No tocar la configuracion de OpenCode.")
     parser.add_argument("--no-smoke", action="store_true", help="Saltar la peticion de chat de prueba.")
-    parser.add_argument("--restart", action="store_true", help="Reiniciar llama-server aunque la configuracion coincida.")
+    parser.add_argument("--restart", action="store_true", help="Reiniciar el servidor aunque la configuracion coincida.")
     parser.add_argument("--force-ssh", action="store_true",
                         help="Pasar --force a colab ssh (cierra sesiones SSH colgadas que causan HTTP 429).")
 
@@ -2020,12 +2119,12 @@ def add_up_arguments(parser):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="colab-t3",
-        description="A100 en Google Colab (colab-grab) + llama.cpp + OpenCode/T3 Code.",
+        description="GPU en Google Colab (colab-grab) + llama.cpp/vLLM + OpenCode/T3 Code.",
     )
     parser.add_argument("--version", action="version", version=f"colab-t3 {VERSION}")
     sub = parser.add_subparsers(dest="command")
 
-    p = sub.add_parser("up", help="Conseguir A100, instalar/levantar el modelo, abrir tunel y configurar OpenCode.")
+    p = sub.add_parser("up", help="Conseguir GPU, instalar/levantar el modelo, abrir tunel y configurar OpenCode.")
     add_up_arguments(p)
     p.add_argument("--existing", action="store_true", help="Exigir que la VM siga activa.")
     p.add_argument("--test-tools", action="store_true")
@@ -2048,7 +2147,7 @@ def build_parser():
     p.add_argument("--session", default=None)
     p.set_defaults(func=cmd_status)
 
-    p = sub.add_parser("logs", help="Ver las ultimas lineas de llama-server.log en la VM.")
+    p = sub.add_parser("logs", help="Ver las ultimas lineas del log del servidor en la VM.")
     p.add_argument("--session", default=None)
     p.add_argument("--lines", type=int, default=80, help="Numero de lineas (por defecto 80).")
     p.set_defaults(func=cmd_logs)

@@ -23,6 +23,7 @@ import colab_t3 as cli
 import models
 import bridge
 import galician
+import backends
 
 ROOT = Path(__file__).resolve().parent
 PY = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
@@ -1222,7 +1223,7 @@ class Studio(QWidget):
         header.setSpacing(4)
         header.addWidget(label([self.t("GOOGLE COLAB", "GOOGLE COLAB"),
                                 self.t("CONNECTED MACHINE", "MÁQUINA CONECTADA"),
-                                "LLAMA.CPP   /   SSH"][page], "tag"))
+                                "MULTI-ENGINE   /   SSH"][page], "tag"))
         header.addWidget(label([self.t("Choose your GPU", "Elige tu gráfica"),
                                 self.t("Choose a model", "Elige un modelo"),
                                 self.t("Your session", "Tu sesión")][page], "title"))
@@ -1351,8 +1352,15 @@ class Studio(QWidget):
         self.subtitle.setText(f"{self.info['gpu_name']}   ·   {self.available():.1f} GiB " +
                               self.t("to choose a model (estimate)", "para elegir modelo (estimación)"))
         self.quant = Select(["Q4_K_M", "Q6_K"], self.t("Quantization", "Cuantización"))
-        self.context = Select(["Auto", "4096", "8192", "16384", "32768", "65536", "131072"],
+        self.context = Select(["Auto", "4096", "8192", "16384", "32768", "65536", "131072",
+                               "262144", "524288", "1048576"],
                               self.t("Context", "Contexto"))
+        self.backend = Select()
+        self.backend.add_option(self.t("Engine: Automatic", "Motor: Automático"), "auto")
+        for motor in backends.BACKENDS.values():
+            if motor.available:
+                self.backend.add_option(motor.label, motor.id)
+        self.backend.setAccessibleName(self.t("Engine", "Motor"))
         self.category = Select()
         for en, es, value in CATEGORIES:
             self.category.add_option(self.t(en, es), value)
@@ -1368,14 +1376,15 @@ class Studio(QWidget):
         filters.addWidget(self.vision, 0, 2)
         filters.addWidget(label(self.t("Context", "Contexto"), "section"), 1, 0, Qt.AlignLeft)
         filters.addWidget(self.context, 1, 1, Qt.AlignLeft)
-        filters.addWidget(self.fits_only, 1, 2)
+        filters.addWidget(self.backend, 1, 2)
+        filters.addWidget(self.fits_only, 2, 2)
         filters.setColumnStretch(0, 1)
         filters.setColumnStretch(1, 1)
         filters.setColumnStretch(2, 0)
         self.box.addLayout(filters)
         self.query = QLineEdit()
-        self.query.setPlaceholderText(self.t("Search Hugging Face or paste a GGUF repository URL",
-                                             "Buscar en Hugging Face o pegar URL de repositorio GGUF"))
+        self.query.setPlaceholderText(self.t("Search Hugging Face or paste a GGUF/Safetensors repository URL",
+                                             "Buscar en Hugging Face o pegar URL de repositorio GGUF/Safetensors"))
         self.query.returnPressed.connect(self.lookup)
         more = button(self.t("More models", "Más modelos"), lambda: None)
         menu = QMenu(more)
@@ -1388,7 +1397,7 @@ class Studio(QWidget):
         self.note = label("", "small", True)
         self.box.addLayout(row(self.note, more))
         self.box.addLayout(self.grid)
-        for w in [self.quant, self.context, self.category]:
+        for w in [self.quant, self.context, self.category, self.backend]:
             w.currentIndexChanged.connect(self.refresh)
         self.vision.toggled.connect(self.refresh)
         self.fits_only.toggled.connect(self.refresh)
@@ -1426,8 +1435,8 @@ class Studio(QWidget):
         if isinstance(data, str) or not data:
             self.remote = []
             self.refresh()
-            self.note.setText(self.t("No complete public GGUF files found. Check the search or your connection.",
-                                     "Sin archivos GGUF públicos completos. Revisa la búsqueda o la conexión."))
+            self.note.setText(self.t("No complete public GGUF or Safetensors model found. Check the search or your connection.",
+                                     "Sin modelo GGUF o Safetensors público completo. Revisa la búsqueda o la conexión."))
             return
         self.remote = data
         self.refresh()
@@ -1449,13 +1458,13 @@ class Studio(QWidget):
                                      "Repite la búsqueda o vuelve al catálogo."))
             return
         self.hint.setText(self.t("Select a model that fits in the GPU.", "Selecciona un modelo que quepa en la GPU."))
-        self.quant.setEnabled(not self.remote)
+        self.quant.setEnabled(not self.remote and self.backend.currentData() in ("auto", "llamacpp"))
         self.category.setEnabled(not self.remote)
         self.note.setText(self.t("Memory estimate with weights, cache and margin. Compatibility is tested during installation.",
                                  "Estimación de memoria con pesos, caché y margen. La compatibilidad se prueba al instalar.")
                          if not self.remote else
-                         self.t("External results, unverified. Only public single-file GGUF repos. Check the license before installing.",
-                                "Resultados externos sin validar. Solo GGUF públicos de un archivo. Revisa la licencia antes de instalar."))
+                         self.t("External results, unverified. Public GGUF or Safetensors repos; unknown architectures are shown incompatible. Check the license before installing.",
+                                "Resultados externos sin validar. Repositorios GGUF o Safetensors públicos; las arquitecturas desconocidas se muestran incompatibles. Revisa la licencia antes de instalar."))
         browsing_repos = bool(self.remote and isinstance(self.remote[0], str))
         self.fits_only.setEnabled(not browsing_repos)
         if browsing_repos:
@@ -1471,18 +1480,38 @@ class Studio(QWidget):
             category = self.category.currentData() or "Todos"
             first = None
             for m in items:
-                if not self.remote and category not in ("Todos", m.category) and not (category == "Visión" and m.projection):
+                if not self.remote and category not in ("Todos", m.category) and not (
+                        category == "Visión" and (m.projection or m.vision)):
+                    continue
+                chosen_backend = self.backend.currentData() or "auto"
+                if chosen_backend != "auto" and m.backend != chosen_backend:
                     continue
                 requested = 0 if not self.context.currentIndex() else int(self.context.currentText())
                 ctx = m.context(self.available(), self.vision.isChecked(), requested)
+                state, reason = m.compatibility(
+                    self.info.get("gpu_name", ""), self.available(),
+                    self.info.get("compute_capability"), ctx or 4096)
+                if not m.backend:
+                    state, reason = "incompatible", "unknown-architecture"
+                if state == "incompatible":
+                    ctx = 0
                 if not ctx and self.fits_only.isChecked():
                     continue
-                badge = (self.t("Does not fit or exceeds context", "No cabe o supera el contexto") if not ctx else
-                         f"{ctx:,} tokens" + (self.t("   ·   Vision", "   ·   Visión") if m.projection and self.vision.isChecked() else ""))
+                if state == "incompatible" and reason in ("gpu-architecture", "gpu-unverified",
+                                                           "unknown-architecture", "backend-unavailable"):
+                    badge = self.t("Incompatible with this GPU", "Incompatible con esta GPU")
+                elif not ctx:
+                    badge = self.t("Does not fit or exceeds context", "No cabe o supera el contexto")
+                else:
+                    badge = (f"{ctx:,} tokens" +
+                             (self.t("   ·   Vision", "   ·   Visión")
+                              if (m.projection or m.vision) and self.vision.isChecked() else "") +
+                             (self.t("   ·   Limited", "   ·   Limitado") if state == "limited" else ""))
                 if ctx and first is None and not self.remote:
                     first = (len(self.tiles), m, ctx)
                     badge = self.t("Suggested   ·   ", "Sugerido   ·   ") + badge
-                t = Tile(m.name, f"{m.size:.2f} GiB   ·   {self.category_label(m.category)}", badge=badge)
+                t = Tile(m.name, f"{m.size:.2f} GiB   ·   {self.category_label(m.category)}"
+                                 f"   ·   {m.format_label}   ·   {m.backend_label}", badge=badge)
                 t.setEnabled(bool(ctx))
                 t.info_button = button(self.t("Model details", "Ficha del modelo"),
                                        lambda model=m, context=ctx: self.model_details(model, context))
@@ -1516,9 +1545,38 @@ class Studio(QWidget):
              f"{model.memory(ctx, vision):.1f} GiB · {ctx:,} tokens" if ctx else
              self.t("Does not fit or exceeds context", "No cabe o supera el contexto")),
         ]
+        fields += [
+            (self.t("Format", "Formato"), model.format_label),
+            (self.t("Engine", "Motor"), model.backend_label or
+             self.t("No compatible engine known", "Sin motor compatible conocido")),
+        ]
+        if model.params_total_b:
+            fields.append((self.t("Parameters", "Parámetros"),
+                           f"{model.params_total_b:g}B " + self.t("total", "totales") +
+                           (f" · {model.params_active_b:g}B " + self.t("active", "activos")
+                            if model.params_active_b else "")))
+        if model.quant_label:
+            fields.append((self.t("Quantization", "Cuantización"), model.quant_label))
+        if model.download_gib:
+            fields.append((self.t("Download to the VM", "Descarga a la VM"),
+                           f"{model.download_gib:.2f} GiB"))
+        if model.gpu_requirement:
+            fields.append((self.t("GPU requirement", "GPU necesaria"), model.gpu_requirement))
+        state, reason = model.compatibility(
+            self.info.get("gpu_name", ""), self.available(),
+            self.info.get("compute_capability"), ctx or 4096)
+        compat = {"compatible": self.t("Compatible", "Compatible"),
+                  "limited": self.t("Compatible with limitations", "Compatible con limitaciones"),
+                  "incompatible": self.t("Incompatible with this GPU", "Incompatible con esta GPU")}[state]
+        fields.append((self.t("Compatibility", "Compatibilidad"),
+                       compat + (f" ({reason})" if reason else "")))
+        if model.files:
+            fields.append((self.t("Files", "Archivos"), ", ".join(model.files)))
+        if model.note:
+            fields.append((self.t("Note", "Nota"), model.note))
         if model.projection:
             fields.append((self.t("Vision", "Visión"), model.projection))
-        if not model.quant:
+        if not model.quant and model.format == "gguf":
             fields.append((self.t("External profile", "Perfil externo"),
                            self.t("Estimated limits. Check compatibility and license.",
                                   "Límites estimados. Revisa la compatibilidad y la licencia.")))
@@ -1538,7 +1596,8 @@ class Studio(QWidget):
         self.selected = m, ctx
         for n, t in enumerate(self.tiles):
             t.setChecked(n == i)
-        self.hint.setText(f"{m.name}   ·   {m.memory(ctx, self.vision.isChecked()):.1f} GiB " +
+        self.hint.setText(f"{m.name}   ·   {m.format_label}   ·   {m.backend_label}   ·   "
+                          f"{m.memory(ctx, self.vision.isChecked()):.1f} GiB " +
                           self.t("estimated with context", "estimados con contexto"))
         self.action.setEnabled(not self.job)
 
@@ -1961,6 +2020,10 @@ class Studio(QWidget):
                   ("Preparando la VM", "Preparing llama.cpp for CUDA", "Preparando llama.cpp para CUDA"),
                   (" :: ", "Downloading weights", "Descargando pesos"),
                   ("Iniciando llama-server", "Loading the model into the GPU", "Cargando el modelo en la GPU"),
+                  ("Iniciando vLLM", "Loading the model into the GPU", "Cargando el modelo en la GPU"),
+                  ("Instalando el fork oficial de vLLM", "Installing the Mistral vLLM fork", "Instalando el fork de vLLM de Mistral"),
+                  ("Instalando vLLM en la VM", "Installing vLLM on the VM", "Instalando vLLM en la VM"),
+                  ("no es compatible con NemoChonk", "Incompatible GPU for this model", "GPU incompatible con este modelo"),
                   ("Abriendo tunel", "Opening the SSH tunnel", "Abriendo el túnel SSH"),
                   ("Probando una peticion", "Testing chat", "Probando el chat"),
                   ("Validando herramientas", "Validating tools", "Validando herramientas"),
@@ -1988,8 +2051,10 @@ class Studio(QWidget):
                 if self.job == "reserve":
                     self.set_searching_gpu(None)
             transfer = re.search(r"TRANSFER_GIB=(\d+(?:\.\d+)?)", line)
-            if transfer and self.selected and "Iniciando llama-server" not in self.buffer:
-                size = self.selected[0].size
+            if transfer and self.selected and "Iniciando llama-server" not in self.buffer \
+                    and "Iniciando vLLM" not in self.buffer:
+                download = getattr(self.selected[0], "download_gib", 0)
+                size = download if isinstance(download, (int, float)) and download else self.selected[0].size
                 value = float(transfer[1])
                 self.stage = self.t("Downloading model", "Descargando modelo") + f"   ·   {value:.2f} GiB"
                 if size and value > 0:
