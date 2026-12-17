@@ -158,11 +158,11 @@ def sync_catalog(path):
     for row in rows:
         name, repo, kind, q4, q6, kv, limit, *extra = row
         if not (isinstance(row, list) and isinstance(name, str) and 0 < len(name) <= 90 and
-                kind in ("General", "Razonamiento", "Programación") and
-                re.fullmatch(r"[\w-][\w.-]*/[\w][\w.-]*-GGUF", repo) and ".." not in repo and
+                isinstance(kind, str) and 0 < len(kind) <= 40 and
+                re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+-GGUF", repo) and ".." not in repo and
                 all(type(n) in (float, int) and 0 < n < 1024 for n in [q4] + ([] if q6 is None else [q6])) and
-                type(kv) == type(limit) == int and 0 < kv <= 4096 and 4096 <= limit <= 131072 and
-                len(extra) <= 1 and all(re.fullmatch(r"[\w.-]+\.gguf", f) for f in extra)):
+                type(kv) == type(limit) == int and 0 < kv <= 4096 and 4096 <= limit <= 1048576 and
+                len(extra) <= 3):
             raise ValueError("Perfil no válido")
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file() and path.read_bytes() == raw:
