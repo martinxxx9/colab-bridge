@@ -42,7 +42,7 @@ try:
 except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
