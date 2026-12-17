@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """colab-t3: GPU de Google Colab (via colab-grab) + multimotor + OpenCode/T3 Code.
 
 Motores: llama.cpp para GGUF, vLLM para Safetensors estandar y el fork
@@ -42,7 +42,7 @@ try:
 except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -2188,3 +2188,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+
