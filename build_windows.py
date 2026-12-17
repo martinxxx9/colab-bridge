@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
 OUT = ROOT / "dist" / "Colab-Bridge"
 RUN = OUT / "runtime"
-files = ["bridge.py","galician.py","studio.py","models.py","catalog.json","colab_t3.py","colab.ico","colab-logo.png","google-g.png","remote/agent.py",
+files = ["bridge.py","galician.py","studio.py","models.py","backends.py","catalog.json","catalog_safetensors.json","colab_t3.py","colab.ico","colab-logo.png","google-g.png","remote/agent.py",
          "LICENSE","THIRD_PARTY.md","README.md","Launcher.cs","requirements-win.txt","build_windows.py"]
 files.extend(["licenses/GPL-3.0.txt","licenses/LGPL-3.0.txt","licenses/colab-grab.txt",
               "examples/chat.py","examples/chat.sh","docs/bridge.png","docs/bridge-light.png","docs/guide.png"])

@@ -67,7 +67,7 @@ def client_steps(client, lang="en"):
         return [
             ("A túa conta", "Preme Conectar Google. Autoriza a conta no navegador, pega o código e preme Enviar. Non compartas o código."),
             ("A túa gráfica", "Escolle a GPU e o cliente. Preme Buscar GPU. O consumo comeza ao asignar a VM. Se non hai capacidade, podes agardar ou cancelar."),
-            ("O teu modelo", "Escolle un perfil e preme Instalar e conectar. A selección automática omite este paso. Se usas Drive, autoriza o acceso e preme Enviar."),
+            ("O teu modelo", "Escolle un perfil GGUF (llama.cpp) ou Safetensors (vLLM; NemoChonk usa o fork de Mistral e esixe H100/H200) e preme Instalar e conectar. O motor automático escolle o axeitado e unha GPU incompatible márcase antes de descargar. A selección automática omite este paso. Se usas Drive, autoriza o acceso e preme Enviar."),
             ("Conectar " + client, client_text(client, "gl")),
             ("Comprobar e saír", "Proba o chat. Se falla no cliente, revisa o modelo, o URL e a clave. Ao rematar, preme Liberar GPU e agarda a confirmación. Se falla, revisa as sesións en Colab."),
         ]
@@ -75,14 +75,14 @@ def client_steps(client, lang="en"):
         return [
             ("Tu cuenta", "Pulsa Conectar Google. Si aparece Abrir Google, autoriza tu cuenta en el navegador, pega el código aquí y pulsa Enviar. Nunca compartas el código."),
             ("Tu gráfica", "Elige la GPU y el cliente. Pulsa Buscar GPU. El programa espera y mide la memoria. El consumo empieza al asignarse la VM. Si Colab indica falta de capacidad, puedes esperar o cancelar con el botón rojo."),
-            ("Tu modelo", "Selecciona un perfil y pulsa Instalar y conectar. La selección automática omite este paso. Si activaste Drive, autoriza el acceso en el navegador y pulsa Enviar. Si falla, vuelve a Gráficas y desmarca Drive para usar la misma VM sin caché."),
+            ("Tu modelo", "Selecciona un perfil GGUF (llama.cpp) o Safetensors (vLLM; NemoChonk usa el fork de Mistral y exige H100/H200) y pulsa Instalar y conectar. El motor automático elige el adecuado y una GPU incompatible se marca antes de descargar. La selección automática omite este paso. Si activaste Drive, autoriza el acceso en el navegador y pulsa Enviar. Si falla, vuelve a Gráficas y desmarca Drive para usar la misma VM sin caché."),
             ("Conectar " + client, client_text(client, "es")),
             ("Comprobar y salir", "Prueba el chat integrado. Si funciona aquí y falla en el cliente, revisa el modelo, la URL y la clave actual. Al terminar pulsa Liberar GPU y espera la confirmación. Si falla, revisa las sesiones en Colab."),
         ]
     return [
         ("Your account", "Click Connect Google. If Open Google appears, authorize your account in the browser, paste the code here and click Send. Never share the code."),
         ("Your GPU", "Choose the GPU and the connection. Click Find GPU. The program waits and measures memory. Billing starts when the VM is assigned. If Colab reports no capacity you can wait, or cancel with the red button."),
-        ("Your model", "Select a profile and click Install & connect. Automatic selection skips this step. If you enabled Drive, authorize access in the browser and click Send. If it fails, go back to GPUs and uncheck Drive to reuse the same VM without cache."),
+        ("Your model", "Select a GGUF profile (llama.cpp) or a Safetensors one (vLLM; NemoChonk uses the Mistral fork and requires H100/H200) and click Install & connect. The automatic engine picks the right one and an incompatible GPU is flagged before downloading. Automatic selection skips this step. If you enabled Drive, authorize access in the browser and click Send. If it fails, go back to GPUs and uncheck Drive to reuse the same VM without cache."),
         ("Connect " + client, client_text(client, "en")),
         ("Test and exit", "Try the built-in chat. If it works here but fails in your client, check the model, URL and current key. When you finish click Release GPU and wait for confirmation. If it fails, check the sessions in Colab."),
     ]

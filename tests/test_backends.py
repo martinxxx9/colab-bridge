@@ -1,0 +1,277 @@
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import backends
+import colab_t3 as cli
+import models
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_agent():
+    spec = importlib.util.spec_from_file_location("remote_agent", ROOT / "remote" / "agent.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def nemochonk():
+    return next(m for m in models.catalog("Q4_K_M") if m.format == "safetensors")
+
+
+class BackendRegistryTests(unittest.TestCase):
+    def test_registry_is_extensible_and_honest(self):
+        self.assertTrue(backends.BACKENDS["llamacpp"].available)
+        self.assertTrue(backends.BACKENDS["vllm"].available)
+        self.assertTrue(backends.BACKENDS["vllm-mistral-fork"].available)
+        for future in ("sglang", "transformers"):
+            self.assertFalse(backends.BACKENDS[future].available)
+            self.assertTrue(backends.BACKENDS[future].reason)
+
+    def test_choose_backend(self):
+        self.assertEqual(backends.choose_backend("gguf")[0], "llamacpp")
+        self.assertEqual(backends.choose_backend(
+            "safetensors", "Qwen3ForCausalLM")[0], "vllm")
+        self.assertEqual(backends.choose_backend(
+            "safetensors", "", "", ["params.json", "tekken.json"])[0],
+            "vllm-mistral-fork")
+        backend, reason = backends.choose_backend("safetensors", "InventadaForCausalLM")
+        self.assertEqual(backend, "")
+        self.assertEqual(reason, "unknown-architecture")
+
+    def test_moe_memory_uses_total_params(self):
+        model = nemochonk()
+        # 58.94 GiB de pesos totales aunque solo active 6.7B por token.
+        self.assertGreater(model.memory(4096), 58.94)
+        self.assertLess(model.memory(4096), 70)
+        self.assertEqual(model.context(79.6), 524288)  # H100: no 1M a la fuerza
+        self.assertEqual(model.context(140), 1048576)  # H200
+
+    def test_gpu_gating_nemochonk(self):
+        model = nemochonk()
+        cases = [
+            ("NVIDIA H100 80GB HBM3", "9.0", 79.6, "compatible"),
+            ("NVIDIA H200", "9.0", 140, "compatible"),
+            ("NVIDIA A100-SXM4-80GB", "8.0", 79.6, "incompatible"),
+            ("NVIDIA L4", "8.9", 22.5, "incompatible"),
+            ("Tesla T4", "7.5", 15, "incompatible"),
+            ("NVIDIA RTX PRO 6000 Blackwell", "12.0", 95, "incompatible"),
+        ]
+        for name, cc, vram, expected in cases:
+            state, _reason = model.compatibility(name, vram, cc, 524288)
+            self.assertEqual(state, expected, name)
+        # Sin compute capability, el nombre conocido tambien decide.
+        self.assertEqual(model.compatibility("NVIDIA A100", 79.6)[0], "incompatible")
+        self.assertEqual(model.compatibility("GPU rara", 79.6)[0], "incompatible")
+
+    def test_catalog_nemochonk_specs(self):
+        model = nemochonk()
+        self.assertEqual(model.repo, "mistralai/NemoChonk-Nano-95B-A7B-Preview")
+        self.assertEqual((model.params_total_b, model.params_active_b), (95.2, 6.7))
+        self.assertEqual(model.limit, 1048576)
+        self.assertAlmostEqual(model.size, 58.94, places=2)
+        self.assertIn("MXFP4", model.quant_label)
+        self.assertIn("MXFP8", model.quant_label)
+        self.assertEqual(model.backend, "vllm-mistral-fork")
+        self.assertEqual(len([f for f in model.files if f.endswith(".safetensors")]), 4)
+        self.assertIn("params.json", model.files)
+        self.assertIn("tekken.json", model.files)
+        # La cuantizacion GGUF no lo duplica ni lo altera.
+        self.assertEqual(len([m for m in models.catalog("Q6_K")
+                              if m.format == "safetensors"]), 1)
+
+    def test_serve_and_install_commands(self):
+        cmd = backends.serve_command(
+            "vllm-mistral-fork", model="/content/models/x", alias="nano",
+            port=8090, api_key="k", context=524288)
+        for flag in ("--tokenizer-mode", "--config-format", "--load-format",
+                     "--reasoning-parser", "--tool-call-parser",
+                     "--enable-auto-tool-choice", "--max-model-len"):
+            self.assertIn(flag, cmd)
+        self.assertIn("mistral", cmd)
+        self.assertNotIn("--trust-remote-code", cmd)
+        self.assertNotIn("--quantization", cmd)
+        install = backends.mistral_fork_install_commands("/content/colab-t3")
+        flat = " ".join(" ".join(c) for c in install)
+        self.assertIn("Mistral5-NemoChonk-Preview", flat)
+        self.assertIn("mistral-common>=2.0.0rc1", flat)
+        self.assertEqual(backends.mistral_fork_env()["VLLM_PRECOMPILED_WHEEL_COMMIT"],
+                         "5443de9e975463966b139b7d0432f074b3f0cfc2")
+
+    def test_redact(self):
+        text = backends.redact("vllm serve x --api-key secreto123 hf_abcdefgh1234",
+                               ["secreto123"])
+        self.assertNotIn("secreto123", text)
+        self.assertNotIn("hf_abcdefgh", text)
+
+
+class SearchTests(unittest.TestCase):
+    def siblings(self, files):
+        return {"siblings": [{"rfilename": name, "size": size} for name, size in files]}
+
+    def test_search_gguf_still_works(self):
+        data = self.siblings([("model-Q4_K_M.gguf", 5 * 2**30),
+                              ("mmproj.gguf", 2**30)])
+        with patch.object(models, "hf_json", return_value=data):
+            results = models.search("https://huggingface.co/org/model-GGUF")
+        self.assertEqual([m.format for m in results], ["gguf"])
+        self.assertEqual(results[0].backend, "llamacpp")
+
+    def test_search_safetensors_multishard(self):
+        data = self.siblings([
+            ("model-00001-of-00002.safetensors", 4 * 2**30),
+            ("model-00002-of-00002.safetensors", 4 * 2**30),
+            ("model.safetensors.index.json", 10000),
+            ("config.json", 1000), ("tokenizer.json", 2000),
+            ("generation_config.json", 500),
+            ("modeling_evil.py", 5000), ("README.md", 1000),
+        ])
+        data["config"] = {"architectures": ["Qwen3ForCausalLM"],
+                          "model_type": "qwen3", "max_position_embeddings": 131072}
+        with patch.object(models, "hf_json", return_value=data):
+            results = models.search("org/qwen3")
+        self.assertEqual(len(results), 1)
+        model = results[0]
+        self.assertEqual((model.format, model.backend), ("safetensors", "vllm"))
+        self.assertEqual(model.limit, 131072)
+        self.assertAlmostEqual(model.size, 8.0, places=1)
+        self.assertNotIn("modeling_evil.py", model.files)
+        self.assertNotIn("README.md", model.files)
+
+    def test_search_mistral_native(self):
+        data = self.siblings([
+            ("consolidated-00001-of-00001.safetensors", 10 * 2**30),
+            ("params.json", 3908), ("tekken.json", 33528416),
+        ])
+        with patch.object(models, "hf_json", return_value=data):
+            model = models.search("mistralai/otro-nativo")[0]
+        self.assertEqual(model.backend, "vllm-mistral-fork")
+        self.assertIn("tekken.json", model.files)
+
+    def test_search_unknown_architecture_is_incompatible(self):
+        data = self.siblings([("model.safetensors", 2**31), ("config.json", 100)])
+        data["config"] = {"architectures": ["InventadaForCausalLM"]}
+        with patch.object(models, "hf_json", return_value=data):
+            model = models.search("org/rara")[0]
+        self.assertEqual(model.backend, "")
+        self.assertIn("no verificada", model.note)
+        args = cli.build_parser().parse_args(
+            ["up", "--repo", "org/rara", "--format", "safetensors",
+             "--architecture", "InventadaForCausalLM",
+             "--model-files", "model.safetensors,config.json"])
+        with self.assertRaises(cli.ToolError):
+            cli.resolve_up_options(args, {})
+
+    def test_cli_rejects_repo_code_files(self):
+        args = cli.build_parser().parse_args(
+            ["up", "--repo", "org/x", "--format", "safetensors",
+             "--backend", "vllm", "--model-files", "model.safetensors,evil.py"])
+        with self.assertRaises(cli.ToolError):
+            cli.resolve_up_options(args, {})
+
+    def test_cli_nemochonk_auto_backend(self):
+        model = nemochonk()
+        args = cli.build_parser().parse_args(model.args(524288, True))
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["backend"], "vllm-mistral-fork")
+        self.assertEqual(opts["format"], "safetensors")
+        self.assertEqual(opts["mmproj_file"], "")
+        self.assertTrue(opts["vision"])
+        self.assertEqual(len(opts["model_files"]), 7)
+
+
+class RemoteAgentTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent = load_agent()
+
+    def params(self, **extra):
+        base = {"format": "safetensors", "backend": "vllm-mistral-fork",
+                "size_gib": 58.94, "kv_kib": 16, "context_limit": 1048576,
+                "context": 0, "repo": backends.NEMOCHONK_REPO,
+                "alias": "nano", "model_file": "consolidated-00001-of-00004.safetensors",
+                "model_files": list(backends.NEMOCHONK_FILES),
+                "port": 8090, "api_key": "k"}
+        base.update(extra)
+        return base
+
+    def test_agent_constants_match_backends(self):
+        self.assertEqual(self.agent.MISTRAL_FORK_REPO, backends.MISTRAL_FORK_REPO)
+        self.assertEqual(self.agent.MISTRAL_FORK_WHEEL_COMMIT,
+                         backends.MISTRAL_FORK_WHEEL_COMMIT)
+        cmd = self.agent.serve_command("vllm-mistral-fork", "/m", "nano", 8090, "k", 524288)
+        self.assertNotIn("--trust-remote-code", cmd)
+        self.assertIn("--load-format", cmd)
+
+    def test_remote_gating_before_download(self):
+        for name, cc, vram in [("NVIDIA A100-SXM4-80GB", "8.0", 81920),
+                               ("NVIDIA L4", "8.9", 23028),
+                               ("Tesla T4", "7.5", 15360),
+                               ("NVIDIA RTX PRO 6000", "12.0", 98304)]:
+            gpu = {"name": name, "compute_capability": cc, "vram_mib": vram}
+            with self.assertRaises(RuntimeError) as ctx:
+                self.agent.resolve_context(self.params(), gpu)
+            self.assertIn("No se ha descargado", str(ctx.exception))
+        gpu = {"name": "NVIDIA H100", "compute_capability": "9.0", "vram_mib": 81559}
+        self.assertEqual(self.agent.resolve_context(self.params(), gpu), 524288)
+        self.assertEqual(self.agent.resolve_context(
+            self.params(context=1048576), gpu), 524288)
+
+    def test_download_cache_and_patterns(self):
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.MODELS = Path(tmp)
+            agent.WORK = Path(tmp) / "work"
+            hub = Mock()
+            def fake_snapshot(repo_id, local_dir, allow_patterns):
+                for name in allow_patterns:
+                    path = Path(local_dir) / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"x" * (2 * 1024 * 1024
+                                             if name.endswith(".safetensors") else 10))
+            hub.snapshot_download.side_effect = fake_snapshot
+            agent.ensure_hf_hub = lambda: hub
+            files = ["a.safetensors", "config.json", "tokenizer.json"]
+            folder = agent.ensure_safetensors("org/model", files, 0.01)
+            self.assertTrue((folder / "a.safetensors").is_file())
+            hub.snapshot_download.assert_called_once()
+            self.assertEqual(hub.snapshot_download.call_args.kwargs["allow_patterns"], files)
+            # Segunda vez: cache completa, sin duplicados.
+            agent.ensure_safetensors("org/model", files, 0.01)
+            hub.snapshot_download.assert_called_once()
+            with self.assertRaises(RuntimeError):
+                agent.ensure_safetensors("org/model", ["evil.py"], 0)
+
+    def test_download_error_propagates_for_resume(self):
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.MODELS = Path(tmp)
+            hub = Mock()
+            hub.snapshot_download.side_effect = ConnectionError("red caida")
+            agent.ensure_hf_hub = lambda: hub
+            with self.assertRaises(ConnectionError):
+                agent.ensure_safetensors("org/model", ["a.safetensors"], 1)
+
+    def test_expected_config_gguf_unchanged_safetensors_extended(self):
+        gguf = {"repo": "o/m", "alias": "m", "model_file": "f.gguf",
+                "mmproj_file": "", "port": 8090, "api_key": "k"}
+        self.assertNotIn("backend", self.agent.expected_config(gguf, 8192))
+        cfg = self.agent.expected_config(self.params(), 524288)
+        self.assertEqual(cfg["backend"], "vllm-mistral-fork")
+        self.assertEqual(cfg["format"], "safetensors")
+        self.assertEqual(len(cfg["model_files"]), 7)
+
+    def test_install_commands_pinned_and_remote_only(self):
+        commands = self.agent.mistral_fork_install_commands("/content/colab-t3")
+        flat = " ".join(" ".join(map(str, c)) for c in commands)
+        self.assertIn("git clone", flat)
+        self.assertIn("setuptools>=78.1.1,<81.0.0", flat)
+        self.assertIn("--no-build-isolation", flat)
+
+
+if __name__ == "__main__":
+    unittest.main()

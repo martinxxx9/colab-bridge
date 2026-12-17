@@ -8,6 +8,8 @@ from pathlib import Path
 from urllib.parse import quote
 from urllib.request import urlopen
 
+import backends
+
 
 # Resolve filenames and sizes on demand, like a pasted Hugging Face URL.
 EXTRA_REPOS = (
@@ -36,31 +38,101 @@ class Model:
     limit: int
     projection: str = ""
     quant: str = ""
+    # Multimotor: valores por defecto = comportamiento GGUF historico.
+    format: str = "gguf"
+    backend: str = "llamacpp"
+    architecture: str = ""
+    params_total_b: float = 0.0
+    params_active_b: float = 0.0
+    quant_label: str = ""
+    download_gib: float = 0.0
+    files: tuple = ()
+    gpu_requirement: str = ""
+    vision: bool = False
+    note: str = ""
+
+    @property
+    def backend_label(self):
+        motor = backends.BACKENDS.get(self.backend)
+        return motor.label if motor else self.backend
+
+    @property
+    def format_label(self):
+        return "Safetensors" if self.format == "safetensors" else "GGUF"
 
     def memory(self, context, vision=False):
-        return self.size + max(2.4, self.size * .12) + context * self.kv / 1048576 + (1.2 if vision and self.projection else 0)
+        if self.format == "gguf":
+            return self.size + max(2.4, self.size * .12) + context * self.kv / 1048576 + (1.2 if vision and self.projection else 0)
+        # MoE: residen los parametros TOTALES aunque se activen pocos por token.
+        return backends.estimate_memory_gib(self.size, self.kv, context, self.backend)
 
     def context(self, available, vision=False, requested=0):
         if self.projection and available < 48 and not requested and self.limit >= 32768:
             requested = 32768 if self.memory(32768, vision) <= available else 0
-        options = [requested] if requested else [131072, 65536, 32768, 16384, 8192, 4096]
-        return next((n for n in options if n <= self.limit and self.memory(n, vision) <= available), 0)
+        if requested:
+            options = [requested]
+        elif self.format == "gguf":
+            options = [131072, 65536, 32768, 16384, 8192, 4096]
+        else:
+            options = [1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096]
+        budget = available if self.format == "gguf" else available * .95
+        return next((n for n in options if n <= self.limit and self.memory(n, vision) <= budget), 0)
+
+    def compatibility(self, gpu_name="", vram_gib=0, compute_capability=None, context=0):
+        return backends.compatibility(self.backend, gpu_name, vram_gib,
+                                      compute_capability, self.size, self.kv, context)
 
     def args(self, context, vision):
         alias = re.sub("[^a-z0-9]+", "-", self.name.lower()).strip("-")[:44] or "model"
         alias += "-" + hashlib.sha256((self.repo + "/" + self.file).encode()).hexdigest()[:7]
-        return ["up", "--existing", "--test-tools", "--tunnel", "ssh", "--provider", "colab",
+        base = ["up", "--existing", "--test-tools", "--tunnel", "ssh", "--provider", "colab",
                 "--repo", self.repo, "--model-file", self.file, "--alias", alias,
-                *(["--quant", self.quant] if self.quant else []),
                 "--display-name", self.name + " · Colab", "--context", str(context),
-                "--output", str(min(16384, context // 2)), "--size-gib", str(self.size),
-                *(["--mmproj-file", self.projection] if vision and self.projection else ["--no-mmproj"])]
+                "--output", str(min(16384, context // 2)), "--size-gib", str(self.size)]
+        if self.format == "gguf":
+            return base + [*(["--quant", self.quant] if self.quant else []),
+                           *(["--mmproj-file", self.projection] if vision and self.projection
+                             else ["--no-mmproj"])]
+        # Safetensors: la cuantizacion Q4/Q6 no aplica; motor automatico ya
+        # resuelto y archivos exactos a descargar en la VM.
+        return base + ["--backend", self.backend, "--format", self.format,
+                       "--architecture", self.architecture,
+                       "--model-files", ",".join(self.files),
+                       "--kv-kib", str(self.kv), "--context-limit", str(self.limit),
+                       "--download-gib", str(self.download_gib or self.size),
+                       *(["--vision"] if self.vision else []), "--no-mmproj"]
 
 
 @lru_cache(maxsize=4)
 def _catalog_rows(source, mtime_ns, size, inode):
     # sync_catalog replaces the file atomically. Invalidate even for same-size updates.
     return json.loads(source.read_text("utf-8-sig"))
+
+
+def safetensors_catalog(path=None):
+    """Catalogo Safetensors separado: catalog.json sigue siendo solo GGUF
+    posicional para no romper sync_catalog ni clientes viejos."""
+    source = path if path and path.is_file() else Path(__file__).with_name("catalog_safetensors.json")
+    try:
+        rows = json.loads(source.read_text("utf-8-sig"))
+    except (OSError, ValueError):
+        return
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            files = tuple(row["files"])
+            yield Model(row["name"], row["repo"], files[0], row.get("category", "General"),
+                        float(row["size_gib"]), int(row.get("kv_kib", 128)),
+                        int(row.get("context", 32768)),
+                        format="safetensors", backend=row.get("backend", "vllm"),
+                        architecture=row.get("architecture", ""),
+                        params_total_b=float(row.get("params_total_b", 0)),
+                        params_active_b=float(row.get("params_active_b", 0)),
+                        quant_label=row.get("quant", ""),
+                        download_gib=float(row.get("download_gib", row["size_gib"])),
+                        files=files, gpu_requirement=row.get("gpu_requirement", ""),
+                        vision=bool(row.get("vision")), note=row.get("note", ""))
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
 
 
 def catalog(quant, path=None):
@@ -72,6 +144,9 @@ def catalog(quant, path=None):
         if size:
             file = repo.split("/")[1].removesuffix("-GGUF") + "-" + quant + ".gguf"
             yield Model(name + " · " + quant, repo, file, category, size, kv, limit, *proj, quant=quant)
+    # La cuantizacion Q4/Q6 solo aplica a GGUF; los Safetensors se listan
+    # siempre con su cuantizacion nativa.
+    yield from safetensors_catalog()
 
 
 def hf_json(path):
@@ -79,23 +154,120 @@ def hf_json(path):
         return json.loads(response.read(12000000))
 
 
+# Archivos que un repo Safetensors puede aportar a la inferencia. Todo lo
+# demas (codigo .py, auto_map, trust_remote_code) se rechaza: nunca se
+# ejecuta codigo arbitrario procedente de un repositorio.
+SAFE_CONFIG_FILES = frozenset({
+    "config.json", "generation_config.json", "tokenizer.json",
+    "tokenizer_config.json", "special_tokens_map.json", "vocab.json",
+    "merges.txt", "tokenizer.model", "chat_template.jinja",
+    "preprocessor_config.json", "processor_config.json",
+    "params.json", "tekken.json",
+})
+SAFE_FILE_RE = re.compile(r"[\w.+/-]+\.(safetensors|json|txt|model|jinja)$", re.I)
+
+
+def hf_file_json(repo, filename):
+    url = f"https://huggingface.co/{repo}/raw/main/{filename}"
+    with urlopen(url, timeout=18) as response:
+        return json.loads(response.read(4000000))
+
+
+def _safe_sibling(item):
+    f = item.get("rfilename", "")
+    size = item.get("size")
+    return (isinstance(size, int) and size > 0 and isinstance(f, str)
+            and not f.startswith(("/", "-", ".")) and ".." not in f
+            and bool(SAFE_FILE_RE.fullmatch(f)))
+
+
+def inspect_repo(repo, data):
+    """Modelos instalables de un repo HF ya consultado (GGUF y/o Safetensors).
+
+    Un repo Safetensors con arquitectura desconocida o que exija codigo
+    remoto devuelve un Model con backend vacio y la nota del motivo: la UI
+    lo muestra incompatible y no se descarga nada.
+    """
+    siblings = [i for i in data.get("siblings", []) if isinstance(i, dict)]
+    results = []
+    for item in siblings:
+        f, size = item.get("rfilename", ""), item.get("size")
+        if (isinstance(size, int) and size >= 2**20 and isinstance(f, str)
+                and re.fullmatch(r"[\w.+/-]+\.gguf", f, re.I)
+                and not f.startswith(("/", "-")) and ".." not in f
+                and not re.search("mmproj|[0-9]-of-[0-9]", f, re.I)):
+            results.append(Model(f[:-5], repo, f, "Externo", size / 2**30, 256, 8192))
+    shards = [i for i in siblings if _safe_sibling(i)
+              and i["rfilename"].lower().endswith(".safetensors")]
+    if not shards:
+        return results
+    names = {i["rfilename"].rsplit("/", 1)[-1] for i in siblings
+             if isinstance(i.get("rfilename"), str)}
+    needed = [i for i in siblings if _safe_sibling(i) and (
+        i["rfilename"].lower().endswith(".safetensors")
+        or i["rfilename"].rsplit("/", 1)[-1] in SAFE_CONFIG_FILES
+        or i["rfilename"].lower().endswith(".safetensors.index.json"))]
+    files = tuple(sorted(i["rfilename"] for i in needed))
+    download = sum(i["size"] for i in needed) / 2**30
+    weights = sum(i["size"] for i in shards) / 2**30
+    config = data.get("config") or {}
+    architecture = ""
+    model_type = str(config.get("model_type") or "")
+    archs = config.get("architectures") or []
+    if archs:
+        architecture = str(archs[0])
+    if not architecture and "config.json" in names:
+        try:
+            raw = hf_file_json(repo, "config.json")
+            model_type = model_type or str(raw.get("model_type") or "")
+            architecture = str((raw.get("architectures") or [""])[0])
+            if raw.get("auto_map"):
+                architecture = architecture or "auto_map"
+        except Exception:
+            pass
+    mistral_native = {"params.json", "tekken.json"} <= names
+    if mistral_native:
+        architecture = architecture or "MistralNative"
+    backend, reason = backends.choose_backend(
+        "safetensors", architecture, model_type, files, repo)
+    if config.get("auto_map") or architecture == "auto_map":
+        backend, reason = "", "remote-code"
+    note = ""
+    if not backend:
+        note = ("Arquitectura no verificada para vLLM; no se simula soporte."
+                if reason == "unknown-architecture" else
+                "Exige codigo remoto (auto_map/trust_remote_code); rechazado por seguridad."
+                if reason == "remote-code" else
+                "Sin motor compatible conocido; no se simula soporte.")
+    limit = 32768
+    for key in ("max_position_embeddings", "max_model_len", "n_ctx"):
+        value = config.get(key)
+        if isinstance(value, int) and 4096 <= value <= 2097152:
+            limit = value
+            break
+    if repo == backends.NEMOCHONK_REPO:
+        return results + list(safetensors_catalog())
+    results.append(Model(
+        repo.split("/")[1], repo, files[0] if files else "", "Externo",
+        round(weights, 2), 128, limit, format="safetensors", backend=backend,
+        architecture=architecture or model_type, download_gib=round(download, 2),
+        files=files, note=note))
+    return results
+
+
 def search(query):
-    repo = query.removeprefix("https://huggingface.co/").strip("/")
+    repo = query.strip()
+    for prefix in ("https://huggingface.co/", "http://huggingface.co/",
+                   "huggingface.co/"):
+        repo = repo.removeprefix(prefix)
+    repo = repo.strip("/")
     if "/" not in repo:
-        return [r["id"] for r in hf_json("?filter=gguf&limit=18&search=" + quote(repo))
-                if not r.get("private") and not r.get("gated")]
+        hits = hf_json("?limit=18&search=" + quote(repo))
+        return [r["id"] for r in hits if not r.get("private") and not r.get("gated")]
     repo = "/".join(repo.split("/")[:2])
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or ".." in repo:
         raise ValueError("Repositorio no válido")
     data = hf_json("/" + repo + "?blobs=true")
     if data.get("private") or data.get("gated"):
         return []
-    results = []
-    for item in data["siblings"]:
-        f = item["rfilename"]
-        size = item.get("size")
-        if (isinstance(size, int) and size >= 2**20 and
-                re.fullmatch(r"[\w.+/-]+\.gguf", f, re.I) and not f.startswith(("/", "-"))
-                and ".." not in f and not re.search("mmproj|[0-9]-of-[0-9]", f, re.I)):
-            results.append(Model(f[:-5], repo, f, "Externo", size / 2**30, 256, 8192))
-    return results
+    return inspect_repo(repo, data)
