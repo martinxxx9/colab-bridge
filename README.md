@@ -39,7 +39,7 @@ The card highlighted with "▶ You are here" shows the step you are on. You can 
 | Client | Follow the chosen client's guide and send a message | Verifies chat, tests tools, and opens the SSH tunnel |
 | End | Click Release GPU or enable release on close | Requests shutdown and reports any failure |
 
-Drive grants access to the VM and uses space in your account. Enable it only if you trust the code and files on that machine. If it fails, go back to GPUs and uncheck Drive. Using the cache reuses weights with the same name. Delete the Drive copy if you need to force another download.
+Drive is disabled by default and is optional. Without it, models use the temporary Colab VM storage and disappear when the session ends. Enable it only when you want to keep and reuse downloaded models between sessions. Drive grants access to the VM and uses space in your account. If it fails, go back to GPUs and uncheck Drive. Using the cache reuses weights with the same name. Delete the Drive copy if you need to force another download.
 
 ## First session
 

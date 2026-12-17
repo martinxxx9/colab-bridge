@@ -93,7 +93,7 @@ def app_steps(lang="en"):
         return [
             ("Conectar Google", "En Colab Bridge preme Conectar Google. Autoriza a conta no navegador, pega o código e preme Enviar."),
             ("Escoller gráfica", "Escolle unha GPU e un destino. Preme Buscar GPU. Podes cancelar a busca. O consumo comeza cando Colab asigna a máquina."),
-            ("Escoller modelo", "Activa Cabe na VRAM e consulta a ficha. Preme Instalar e conectar. Se usas a caché de Drive, autoriza o acceso."),
+            ("Escoller modelo", "Activa Cabe na VRAM e consulta a ficha. Preme Instalar e conectar. Drive está desactivado por defecto e só serve para conservar os modelos entre sesións; se o activas, autoriza o acceso."),
             ("Probar a conexión", "Preme Probar chat ou escolle o cliente no menú superior desta guía para configuralo."),
             ("Liberar a GPU", "Ao rematar, preme Liberar GPU para deter o consumo. En Opcións podes activar a liberación ao pechar."),
             ("Personalizar a aplicación", "En Opcións cambia o idioma e o tema ou actualiza o catálogo. Ver actividade amosa o rexistro."),
@@ -102,7 +102,7 @@ def app_steps(lang="en"):
         return [
             ("Conectar Google", "En Colab Bridge pulsa Conectar Google. Autoriza en el navegador, pega el código y pulsa Enviar."),
             ("Elegir gráfica", "Elige una tarjeta de GPU y un destino. Pulsa Buscar GPU. Puedes cancelar la búsqueda. El consumo empieza cuando Colab asigna la máquina."),
-            ("Elegir modelo", "Activa Cabe en VRAM y consulta la ficha. Pulsa Instalar y conectar. Si usas la caché de Drive, autoriza el acceso."),
+            ("Elegir modelo", "Activa Cabe en VRAM y consulta la ficha. Pulsa Instalar y conectar. Drive está desactivado por defecto y solo sirve para conservar los modelos entre sesiones; si lo activas, autoriza el acceso."),
             ("Probar la conexión", "Pulsa Probar chat o elige tu cliente en el menú superior de esta guía para configurarlo."),
             ("Liberar la GPU", "Al terminar, pulsa Liberar GPU para detener el consumo. En Opciones puedes activar la liberación al cerrar."),
             ("Personalizar la app", "En Opciones cambia el idioma y el tema o actualiza el catálogo. Ver actividad muestra el registro."),
@@ -110,7 +110,7 @@ def app_steps(lang="en"):
     return [
         ("Connect Google", "In Colab Bridge, click Connect Google. Authorize in your browser, paste the code and click Send."),
         ("Choose a GPU", "Pick a GPU and destination, then click Find GPU. You can cancel the search. Billing starts when Colab assigns a VM."),
-        ("Choose a model", "Enable Fits in VRAM and check Model details. Click Install & connect. Authorize Drive if you use its cache."),
+        ("Choose a model", "Enable Fits in VRAM and check Model details. Click Install & connect. Drive is off by default and only keeps models between sessions; authorize it if you enable the cache."),
         ("Test the connection", "Click Test chat or select your client at the top of this guide for setup instructions."),
         ("Release the GPU", "Click Release GPU when done to stop billing. You can enable Release GPU on close in Options."),
         ("Customize the app", "Use Options for language, theme and catalog updates. View activity opens the log."),
