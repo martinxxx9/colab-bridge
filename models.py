@@ -5,14 +5,18 @@ import hashlib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 from urllib.request import urlopen
 
 import backends
 
 
 # Resolve filenames and sizes on demand, like a pasted Hugging Face URL.
+ABIRAY_GSQ_REPO = "Abiray/Qwen4-35B-A3B-GSQ-RCO-Uncensored-abliterated-GGUF"
+ABIRAY_I1_REPO = "Abiray/Qwen4-35B-A3B-Uncensored-abliterated-i1-GGUF"
 EXTRA_REPOS = (
+    ABIRAY_GSQ_REPO,
+    ABIRAY_I1_REPO,
     "sergiogmn/Inkling-2-Mini-Cyber-GGUF",
     "rayanupc/Llama-3.2-3B-Cyber-Abliterated-GGUF",
     "mradermacher/Qwen3.5-9B-CyberSecurity-Abliterated-i1-GGUF",
@@ -84,15 +88,21 @@ class Model:
 
     def args(self, context, vision):
         alias = re.sub("[^a-z0-9]+", "-", self.name.lower()).strip("-")[:44] or "model"
-        alias += "-" + hashlib.sha256((self.repo + "/" + self.file).encode()).hexdigest()[:7]
+        identity = self.repo + "/" + self.file + ("," + ",".join(self.files) if self.files else "")
+        alias += "-" + hashlib.sha256(identity.encode()).hexdigest()[:7]
         base = ["up", "--existing", "--test-tools", "--tunnel", "ssh", "--provider", "colab",
                 "--repo", self.repo, "--model-file", self.file, "--alias", alias,
                 "--display-name", self.name + " · Colab", "--context", str(context),
                 "--output", str(min(16384, context // 2)), "--size-gib", str(self.size)]
         if self.format == "gguf":
-            return base + [*(["--quant", self.quant] if self.quant else []),
-                           *(["--mmproj-file", self.projection] if vision and self.projection
-                             else ["--no-mmproj"])]
+            extra = [*(["--quant", self.quant] if self.quant else [])]
+            if self.files:
+                extra += ["--format", "gguf", "--model-files", ",".join(self.files)]
+            if self.download_gib:
+                extra += ["--download-gib", str(self.download_gib)]
+            mmproj = (["--mmproj-file", self.projection] if vision and self.projection
+                      else ["--no-mmproj"])
+            return base + extra + mmproj
         # Safetensors: la cuantizacion Q4/Q6 no aplica; motor automatico ya
         # resuelto y archivos exactos a descargar en la VM.
         return base + ["--backend", self.backend, "--format", self.format,
@@ -186,6 +196,90 @@ def _safe_sibling(item):
             and bool(SAFE_FILE_RE.fullmatch(f)))
 
 
+GGUF_SHARD_RE = re.compile(
+    r"^(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
+
+
+def _gguf_sibling(item):
+    f, size = item.get("rfilename", ""), item.get("size")
+    return (isinstance(size, int) and size >= 2**20 and isinstance(f, str)
+            and re.fullmatch(r"[\w.+/-]+\.gguf", f, re.I)
+            and not f.startswith(("/", "-", ".")) and ".." not in f)
+
+
+def _gguf_results(repo, siblings):
+    items = [i for i in siblings if _gguf_sibling(i)]
+    groups = {}
+    standalone = []
+    for item in items:
+        f = item["rfilename"]
+        if re.search("mmproj", f, re.I):
+            continue
+        match = GGUF_SHARD_RE.fullmatch(f)
+        if match:
+            key = (match.group("prefix"), int(match.group("total")))
+            groups.setdefault(key, []).append((int(match.group("index")), item))
+        else:
+            standalone.append(item)
+
+    results = []
+    for (prefix, total), shards in groups.items():
+        ordered = sorted(shards, key=lambda pair: pair[0])
+        if (total < 1 or len(shards) != total
+                or [index for index, _ in ordered] != list(range(1, total + 1))):
+            continue
+        names = tuple(item["rfilename"] for _, item in ordered)
+        size = sum(item["size"] for _, item in ordered)
+        results.append(Model(prefix.rsplit("/", 1)[-1], repo, names[0], "Externo",
+                             size / 2**30, 256, 8192, files=names,
+                             download_gib=size / 2**30))
+
+    projection = next((i["rfilename"] for i in items
+                       if re.search("mmproj", i["rfilename"], re.I)), "")
+    if repo == ABIRAY_GSQ_REPO:
+        # Esta publicacion entrega el backbone como 00001 y la tabla PLE
+        # como ngram/*.gguf. llama-server acepta ese shard por --shard,
+        # sin renombrar ni ejecutar codigo del repositorio.
+        ngrams = [i for i in standalone if i["rfilename"].startswith("ngram/")]
+        for (prefix, total), shards in groups.items():
+            if total != 2 or len(shards) != 1:
+                continue
+            main = next((item for index, item in shards if index == 1), None)
+            if main is None:
+                continue
+            match = re.search(r"-((?:IQ|Q)[A-Za-z0-9_]+)-00001-of-00002\.gguf$",
+                              main["rfilename"], re.I)
+            quant = match.group(1) if match else "GGUF"
+            for ngram in ngrams:
+                ngram_name = ngram["rfilename"]
+                ngram_quant = ngram_name.rsplit("/", 1)[-1].removesuffix(".gguf").rsplit("-", 1)[-1]
+                names = (main["rfilename"], ngram_name)
+                download = (main["size"] + ngram["size"]) / 2**30
+                results.append(Model(
+                    f"{prefix.rsplit('/', 1)[-1]} · {ngram_quant} engram",
+                    repo, names[0], "Externo", main["size"] / 2**30, 256, 131072,
+                    projection=projection, params_total_b=35, params_active_b=3,
+                    quant_label=f"{quant} · GSQ-RCO uncensored/abliterated",
+                    download_gib=download, files=names, vision=bool(projection),
+                    note="El shard ngram se carga en RAM; se pasa como shard adicional."))
+
+    for item in standalone:
+        f = item["rfilename"]
+        # Un ngram de un repo con shards es un componente, no un modelo
+        # independiente; ofrecerlo como tal descargaria solo una tabla PLE.
+        if groups and f.startswith("ngram/"):
+            continue
+        if repo == ABIRAY_I1_REPO:
+            quant = f.rsplit("-", 1)[-1].removesuffix(".gguf")
+            results.append(Model(f[:-5], repo, f, "Externo", item["size"] / 2**30,
+                                 256, 131072, projection=projection,
+                                 params_total_b=35, params_active_b=3,
+                                 quant_label=quant, vision=bool(projection)))
+        else:
+            results.append(Model(f[:-5], repo, f, "Externo", item["size"] / 2**30, 256, 8192))
+    return results
+
+
 def inspect_repo(repo, data):
     """Modelos instalables de un repo HF ya consultado (GGUF y/o Safetensors).
 
@@ -194,14 +288,7 @@ def inspect_repo(repo, data):
     lo muestra incompatible y no se descarga nada.
     """
     siblings = [i for i in data.get("siblings", []) if isinstance(i, dict)]
-    results = []
-    for item in siblings:
-        f, size = item.get("rfilename", ""), item.get("size")
-        if (isinstance(size, int) and size >= 2**20 and isinstance(f, str)
-                and re.fullmatch(r"[\w.+/-]+\.gguf", f, re.I)
-                and not f.startswith(("/", "-")) and ".." not in f
-                and not re.search("mmproj|[0-9]-of-[0-9]", f, re.I)):
-            results.append(Model(f[:-5], repo, f, "Externo", size / 2**30, 256, 8192))
+    results = _gguf_results(repo, siblings)
     shards = [i for i in siblings if _safe_sibling(i)
               and i["rfilename"].lower().endswith(".safetensors")]
     if not shards:
@@ -261,18 +348,49 @@ def inspect_repo(repo, data):
 
 
 def search(query):
-    repo = query.strip()
-    for prefix in ("https://huggingface.co/", "http://huggingface.co/",
-                   "huggingface.co/"):
-        repo = repo.removeprefix(prefix)
-    repo = repo.strip("/")
+    value = query.strip()
+    parsed = urlparse(value)
+    repo = value
+    filename = ""
+    if (parsed.scheme in ("http", "https")
+            and parsed.netloc.lower() in ("huggingface.co", "www.huggingface.co")):
+        parts = [unquote(part) for part in parsed.path.split("/") if part]
+        if len(parts) >= 2:
+            repo = "/".join(parts[:2])
+            if len(parts) >= 5 and parts[2] == "blob":
+                filename = "/".join(parts[4:])
+    else:
+        for prefix in ("https://huggingface.co/", "http://huggingface.co/",
+                       "huggingface.co/", "www.huggingface.co/"):
+            if repo.startswith(prefix):
+                repo = repo[len(prefix):]
+                break
+        repo = repo.strip("/")
+        parts = repo.split("/")
+        if len(parts) >= 5 and parts[2] == "blob":
+            filename = "/".join(parts[4:])
+        repo = "/".join(parts[:2])
     if "/" not in repo:
+        if repo.lower().endswith(".gguf"):
+            # El QLineEdit puede mostrar solo el final de una URL larga. Si
+            # pegas el nombre exacto de uno de los repos nuevos, lo resolvemos
+            # sin necesidad de adivinar el propietario desde el nombre.
+            for candidate in (ABIRAY_GSQ_REPO, ABIRAY_I1_REPO):
+                data = hf_json("/" + candidate + "?blobs=true")
+                if data.get("private") or data.get("gated"):
+                    continue
+                if any(isinstance(i, dict) and i.get("rfilename") == repo
+                       for i in data.get("siblings", [])):
+                    results = inspect_repo(candidate, data)
+                    return [m for m in results if m.file == repo or repo in m.files]
         hits = hf_json("?limit=18&search=" + quote(repo))
         return [r["id"] for r in hits if not r.get("private") and not r.get("gated")]
-    repo = "/".join(repo.split("/")[:2])
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or ".." in repo:
         raise ValueError("Repositorio no válido")
     data = hf_json("/" + repo + "?blobs=true")
     if data.get("private") or data.get("gated"):
         return []
-    return inspect_repo(repo, data)
+    results = inspect_repo(repo, data)
+    if filename:
+        results = [m for m in results if m.file == filename or filename in m.files]
+    return results

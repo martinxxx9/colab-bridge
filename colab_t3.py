@@ -1310,17 +1310,21 @@ def resolve_up_options(args, previous):
     quant = args.quant or base.get("quant") or DEFAULT_QUANT
     model_files = [f for f in str(getattr(args, "model_files", None)
                                   or (",".join(base.get("model_files") or []))).split(",") if f]
-    for filename in model_files:
-        if (not re.fullmatch(r"[\w.+/-]+\.(safetensors|json|txt|model|jinja)", filename, re.I)
-                or filename.startswith(("/", "-", ".")) or ".." in filename):
-            raise ToolError(f"Archivo de modelo no permitido: {filename!r}. "
-                            "Solo pesos Safetensors y configuracion/tokenizador; "
-                            "nunca codigo de un repositorio.")
     architecture = getattr(args, "architecture", None) or base.get("architecture") or ""
     fmt = getattr(args, "format", None) or base.get("format") or (
-        "safetensors" if model_files else "gguf")
+        "safetensors" if model_files and any(not f.lower().endswith(".gguf") for f in model_files)
+        else "gguf")
     if fmt not in ("gguf", "safetensors"):
         raise ToolError(f"--format no valido: {fmt!r}")
+    for filename in model_files:
+        pattern = (r"[\w.+/-]+\.(safetensors|json|txt|model|jinja)" if fmt == "safetensors"
+                   else r"[\w.+/-]+\.gguf")
+        if (not re.fullmatch(pattern, filename, re.I)
+                or filename.startswith(("/", "-", ".")) or ".." in filename):
+            detail = ("Solo pesos Safetensors y configuracion/tokenizador; "
+                      "nunca codigo de un repositorio." if fmt == "safetensors"
+                      else "Solo archivos GGUF, sin rutas absolutas ni codigo de un repositorio.")
+            raise ToolError(f"Archivo de modelo no permitido: {filename!r}. {detail}")
     backend = getattr(args, "backend", None) or base.get("backend") or "auto"
     if backend == "auto":
         if backends is not None:
@@ -1346,8 +1350,8 @@ def resolve_up_options(args, previous):
 
     if fmt == "safetensors":
         model_file = args.model_file or (model_files[0] if model_files else repo.split("/")[-1])
-    elif args.model_file:
-        model_file = args.model_file
+    elif args.model_file or model_files:
+        model_file = args.model_file or model_files[0]
     elif repo == base.get("repo") and quant == base.get("quant") and base.get("model_file"):
         model_file = base["model_file"]
     elif repo == DEFAULT_REPO and quant == DEFAULT_QUANT:
@@ -2099,17 +2103,17 @@ def add_up_arguments(parser):
                         choices=("auto", "llamacpp", "vllm", "vllm-mistral-fork"),
                         help="Motor de inferencia (por defecto auto segun formato/arquitectura).")
     parser.add_argument("--format", default=None, choices=("gguf", "safetensors"),
-                        help="Formato del modelo (por defecto gguf, o safetensors si hay --model-files).")
+                        help="Formato del modelo (por defecto gguf; safetensors si --model-files no es GGUF).")
     parser.add_argument("--architecture", default=None,
                         help="Arquitectura declarada en config.json (modelos Safetensors).")
     parser.add_argument("--model-files", default=None,
-                        help="Archivos Safetensors/configuracion a descargar en la VM, separados por comas.")
+                        help="Shards GGUF o archivos Safetensors/configuracion, separados por comas.")
     parser.add_argument("--kv-kib", type=int, default=None,
                         help="Coste estimado de KV cache en KiB por token (Safetensors).")
     parser.add_argument("--context-limit", type=int, default=None,
                         help="Contexto maximo del modelo en tokens (Safetensors).")
     parser.add_argument("--download-gib", type=float, default=None,
-                        help="Descarga total estimada en GiB (Safetensors).")
+                        help="Descarga total estimada en GiB, incluidos shards adicionales.")
     parser.add_argument("--vision", action="store_true",
                         help="El modelo Safetensors acepta imagenes.")
     parser.add_argument("--quant", default=None, help=f"Cuantizacion del repo Qwen4 (por defecto {DEFAULT_QUANT}).")

@@ -121,6 +121,52 @@ class SearchTests(unittest.TestCase):
         self.assertEqual([m.format for m in results], ["gguf"])
         self.assertEqual(results[0].backend, "llamacpp")
 
+    def test_abiray_gsq_shards_and_direct_url(self):
+        main = "Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+        ngrams = ["ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+                  "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"]
+        data = self.siblings([(main, 16 * 2**30), (ngrams[0], 10 * 2**30),
+                              (ngrams[1], 20 * 2**30), ("mmproj-test.gguf", 2**20)])
+        with patch.object(models, "hf_json", return_value=data):
+            results = models.search("https://huggingface.co/" + models.ABIRAY_GSQ_REPO)
+            self.assertEqual(len(results), 2)
+            self.assertEqual({m.files[1] for m in results}, set(ngrams))
+            self.assertTrue(all(m.size == 16 for m in results))
+            direct = ("https://huggingface.co/" + models.ABIRAY_GSQ_REPO
+                      + "/blob/main/" + main)
+            filtered = models.search(direct)
+            self.assertEqual(len(filtered), 2)
+            self.assertTrue(all(m.file == main for m in filtered))
+            by_name = models.search(main)
+            self.assertEqual(len(by_name), 2)
+            self.assertTrue(all(m.file == main for m in by_name))
+        args = cli.build_parser().parse_args(results[0].args(8192, False))
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["format"], "gguf")
+        self.assertEqual(opts["model_files"], list(results[0].files))
+        self.assertEqual(opts["download_gib"], results[0].download_gib)
+
+    def test_complete_gguf_shard_group_is_downloadable(self):
+        data = self.siblings([("model-00001-of-00002.gguf", 4 * 2**30),
+                              ("model-00002-of-00002.gguf", 4 * 2**30)])
+        with patch.object(models, "hf_json", return_value=data):
+            results = models.search("org/model")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].files,
+                         ("model-00001-of-00002.gguf", "model-00002-of-00002.gguf"))
+        self.assertEqual(results[0].size, 8)
+        args = cli.build_parser().parse_args(results[0].args(8192, False))
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["format"], "gguf")
+        self.assertEqual(opts["model_files"], list(results[0].files))
+        cli_args = cli.build_parser().parse_args([
+            "up", "--repo", "org/model", "--format", "gguf",
+            "--model-files", ",".join(results[0].files)])
+        self.assertEqual(cli.resolve_up_options(cli_args, {})["model_file"], results[0].file)
+        single = self.siblings([("single-00001-of-00001.gguf", 2**30)])
+        with patch.object(models, "hf_json", return_value=single):
+            self.assertEqual(len(models.search("org/single")), 1)
+
     def test_search_safetensors_multishard(self):
         data = self.siblings([
             ("model-00001-of-00002.safetensors", 4 * 2**30),
@@ -255,6 +301,21 @@ class RemoteAgentTests(unittest.TestCase):
             agent.ensure_hf_hub = lambda: hub
             with self.assertRaises(ConnectionError):
                 agent.ensure_safetensors("org/model", ["a.safetensors"], 1)
+
+    def test_gguf_command_passes_additional_shards(self):
+        cmd = self.agent.gguf_command(
+            "llama-server", ["/models/main.gguf", "/models/ngram.gguf"],
+            None, 8192, 8090, "k", "m")
+        self.assertEqual(cmd[:5], ["llama-server", "-m", "/models/main.gguf",
+                                   "--shard", "/models/ngram.gguf"])
+        params = {"repo": "o/m", "alias": "m", "model_file": "main.gguf",
+                  "mmproj_file": "", "port": 8090, "api_key": "k", "format": "gguf",
+                  "model_files": ["main.gguf", "ngram.gguf"]}
+        cfg = self.agent.expected_config(params, 8192)
+        self.assertEqual(cfg["model_files"], ["main.gguf", "ngram.gguf"])
+        uncensored = {"model_file": "Qwen4-35B-A3B-Uncensored-i1-IQ3_M.gguf",
+                      "context": 4096}
+        self.assertEqual(self.agent.resolve_context(uncensored, {"vram_mib": 16384}), 4096)
 
     def test_expected_config_gguf_unchanged_safetensors_extended(self):
         gguf = {"repo": "o/m", "alias": "m", "model_file": "f.gguf",
