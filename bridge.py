@@ -13,45 +13,44 @@ LANGUAGES = {"en": "English", "es": "Español", "gl": "Galego"}
 
 CLIENTS = {
     "T3 Code": {
-        "en": "Install OpenCode and T3 Code. In T3 Code open Settings → Providers. Enable OpenCode if needed and click Refresh provider status. In the model picker search for “Colab”. Open a chat and ask it to calculate 17 × 3.",
-        "es": "Instala OpenCode y T3 Code. En T3 Code entra en Settings → Providers. Activa OpenCode si hace falta y pulsa Refresh provider status. En el selector de modelo busca «Colab». Abre un chat y pídele que calcule 17 × 3.",
-        "gl": 'Instala OpenCode e T3 Code. En Settings → Providers activa OpenCode e preme Refresh provider status. Busca «Colab» no selector de modelos e pregunta canto é 17 × 3.',
-        "gl": 'Instala OpenCode e T3 Code. En Settings → Providers activa OpenCode e preme Refresh provider status. Busca «Colab» no selector de modelos e pregunta canto é 17 × 3.',
+        "en": "Settings → Providers → enable/refresh OpenCode. Pick Colab, test 17 × 3.",
+        "es": "Settings → Providers → activa/actualiza OpenCode. Elige Colab y prueba 17 × 3.",
+        "gl": "Settings → Providers → activa/actualiza OpenCode. Escolle Colab e proba 17 × 3.",
     },
     "API compatible with OpenAI": {
-        "en": "Open your local client and choose OpenAI Compatible. Copy the URL, model and key from the Session screen. Send a test message. This session's key is used.",
-        "es": "Abre tu cliente local. Elige OpenAI Compatible. Copia URL, modelo y clave desde Conexión. Envía un mensaje de prueba. Se usa la clave de esta sesión.",
-        "gl": 'Escolle OpenAI Compatible no cliente local. Copia o URL, o modelo e a clave da sesión e envía unha mensaxe de proba.',
+        "en": "Use OpenAI Compatible with the URL, model and key from Session.",
+        "es": "Usa OpenAI Compatible con URL, modelo y clave de Conexión.",
+        "gl": "Usa OpenAI Compatible co URL, modelo e clave de Sesión.",
     },
     "OpenCode": {
-        "en": "Open a terminal in your project and run opencode. Type /models and choose the Colab model. Ask how much 17 × 3 is. You can also copy the test command from the Session screen or let Colab Bridge open OpenCode for you.",
-        "es": "Abre una terminal en tu proyecto. Ejecuta opencode. Escribe /models y elige el modelo de Colab. Pregunta cuánto es 17 × 3. También puedes copiar el comando de inicio desde aquí.",
-        "gl": 'Abre un terminal no teu proxecto e executa opencode. Escribe /models, escolle o modelo de Colab e pregunta canto é 17 × 3.',
+        "en": "Run opencode in your project; /models → Colab.",
+        "es": "Ejecuta opencode en tu proyecto; /models → Colab.",
+        "gl": "Executa opencode no teu proxecto; /models → Colab.",
     },
     "Cline": {
-        "en": "Open Cline in VS Code and go to its settings. Select OpenAI Compatible. Paste the base URL, the key and the model identifier. Save and try a file-reading task.",
-        "es": "Abre Cline en VS Code y entra en sus ajustes. Selecciona OpenAI Compatible. Pega la URL base, la clave y el identificador de modelo. Guarda y prueba una tarea de lectura.",
-        "gl": 'Abre os axustes de Cline en VS Code. Escolle OpenAI Compatible, pega o URL base, a clave e o identificador do modelo. Garda e proba a ler un ficheiro.',
+        "en": "Cline settings → OpenAI Compatible → URL, key, model.",
+        "es": "Ajustes de Cline → OpenAI Compatible → URL, clave, modelo.",
+        "gl": "Axustes de Cline → OpenAI Compatible → URL, clave, modelo.",
     },
     "Continue": {
-        "en": "Open Continue in VS Code. In the local configuration add a model with the openai provider. Put the URL in apiBase, the key in apiKey and the identifier in model. Save, select the model and test the chat.",
-        "es": "Abre Continue en VS Code. En la configuración local añade un modelo con proveedor openai. Usa la URL en apiBase, la clave en apiKey y el identificador en model. Guarda, selecciona el modelo y prueba el chat.",
-        "gl": 'En Continue, engade un modelo co provedor openai na configuración local. Introduce o URL en apiBase, a clave en apiKey e o identificador en model. Garda e proba o chat.',
+        "en": "Add an openai model: apiBase, apiKey, model.",
+        "es": "Añade un modelo openai: apiBase, apiKey, model.",
+        "gl": "Engade un modelo openai: apiBase, apiKey, model.",
     },
     "Open WebUI": {
-        "en": "In a local installation with access to this same localhost, open Admin Panel → Settings → Connections. Add an OpenAI connection, paste the URL and key and select the model. If you use Docker, localhost belongs to the container. Keep the tunnel private.",
-        "es": "En una instalación local con acceso a este mismo localhost, abre Admin Panel → Settings → Connections. Añade una conexión OpenAI, pega URL y clave y selecciona el modelo. Si usas Docker, localhost pertenece al contenedor. Mantén el túnel privado.",
-        "gl": 'Abre Admin Panel → Settings → Connections nunha instalación local. Engade unha conexión OpenAI, pega o URL e a clave e escolle o modelo. En Docker, localhost pertence ao contedor. Mantén o túnel privado.',
+        "en": "Admin → Settings → Connections → OpenAI with URL and key.",
+        "es": "Admin → Settings → Connections → OpenAI con URL y clave.",
+        "gl": "Admin → Settings → Connections → OpenAI con URL e clave.",
     },
     "Python": {
-        "en": "From the program folder run runtime\\python.exe examples\\chat.py on Windows or python3 examples/chat.py on Linux and macOS. Enter the URL, model and key when prompted.",
-        "es": "Desde la carpeta del programa ejecuta runtime\\python.exe examples\\chat.py en Windows o python3 examples\\chat.py en Linux y macOS. Introduce URL, modelo y clave cuando se soliciten.",
-        "gl": 'Desde o cartafol do programa executa runtime\\python.exe examples\\chat.py en Windows ou python3 examples/chat.py en Linux e macOS. Introduce o URL, o modelo e a clave cando se soliciten.',
+        "en": "Run runtime\\python.exe examples\\chat.py.",
+        "es": "Ejecuta runtime\\python.exe examples\\chat.py.",
+        "gl": "Executa runtime\\python.exe examples\\chat.py.",
     },
     "curl": {
-        "en": "Open Bash in the application folder. Run bash examples/chat.sh and enter the model and key. The example uses port 18080.",
-        "es": "Abre Bash en la carpeta de la aplicación. Ejecuta bash examples/chat.sh e introduce modelo y clave. El ejemplo usa el puerto 18080.",
-        "gl": 'Abre Bash no cartafol da aplicación. Executa bash examples/chat.sh e introduce o modelo e a clave. O exemplo usa o porto 18080.',
+        "en": "Run bash examples/chat.sh (port 18080).",
+        "es": "Ejecuta bash examples/chat.sh (puerto 18080).",
+        "gl": "Executa bash examples/chat.sh (porto 18080).",
     },
 }
 
@@ -65,55 +64,55 @@ def client_steps(client, lang="en"):
     """Pasos de la guía para conectar un cliente concreto."""
     if lang == "gl":
         return [
-            ("A túa conta", "Preme Conectar Google. Autoriza a conta no navegador, pega o código e preme Enviar. Non compartas o código."),
-            ("A túa gráfica", "Escolle a GPU e o cliente. Preme Buscar GPU. O consumo comeza ao asignar a VM. Se non hai capacidade, podes agardar ou cancelar."),
-            ("O teu modelo", "Escolle un perfil GGUF (llama.cpp) ou Safetensors (vLLM; NemoChonk usa o fork de Mistral e esixe H100/H200) e preme Instalar e conectar. O motor automático escolle o axeitado e unha GPU incompatible márcase antes de descargar. A selección automática omite este paso. Se usas Drive, autoriza o acceso e preme Enviar."),
+            ("A túa conta", "Preme Conectar Google, autoriza no navegador, pega o código e preme Enviar."),
+            ("A túa gráfica", "Escolle GPU e cliente; preme Buscar GPU. O consumo comeza ao asignar a VM. Podes esperar ou cancelar."),
+            ("O teu modelo", "Escolle GGUF (llama.cpp) ou Safetensors (vLLM; NemoChonk esixe H100/H200); preme Instalar e conectar. Con Drive, autoriza o acceso."),
             ("Conectar " + client, client_text(client, "gl")),
-            ("Comprobar e saír", "Proba o chat. Se falla no cliente, revisa o modelo, o URL e a clave. Ao rematar, preme Liberar GPU e agarda a confirmación. Se falla, revisa as sesións en Colab."),
+            ("Comprobar e saír", "Proba o chat; ao rematar, preme Liberar GPU."),
         ]
     if lang == "es":
         return [
-            ("Tu cuenta", "Pulsa Conectar Google. Si aparece Abrir Google, autoriza tu cuenta en el navegador, pega el código aquí y pulsa Enviar. Nunca compartas el código."),
-            ("Tu gráfica", "Elige la GPU y el cliente. Pulsa Buscar GPU. El programa espera y mide la memoria. El consumo empieza al asignarse la VM. Si Colab indica falta de capacidad, puedes esperar o cancelar con el botón rojo."),
-            ("Tu modelo", "Selecciona un perfil GGUF (llama.cpp) o Safetensors (vLLM; NemoChonk usa el fork de Mistral y exige H100/H200) y pulsa Instalar y conectar. El motor automático elige el adecuado y una GPU incompatible se marca antes de descargar. La selección automática omite este paso. Si activaste Drive, autoriza el acceso en el navegador y pulsa Enviar. Si falla, vuelve a Gráficas y desmarca Drive para usar la misma VM sin caché."),
+            ("Tu cuenta", "Pulsa Conectar Google, autoriza en el navegador, pega el código y pulsa Enviar."),
+            ("Tu gráfica", "Elige la GPU y el cliente; pulsa Buscar GPU. El consumo empieza al asignar la VM. Puedes esperar o cancelar."),
+            ("Tu modelo", "Elige GGUF (llama.cpp) o Safetensors (vLLM; NemoChonk exige H100/H200); pulsa Instalar y conectar. Con Drive, autoriza el acceso."),
             ("Conectar " + client, client_text(client, "es")),
-            ("Comprobar y salir", "Prueba el chat integrado. Si funciona aquí y falla en el cliente, revisa el modelo, la URL y la clave actual. Al terminar pulsa Liberar GPU y espera la confirmación. Si falla, revisa las sesiones en Colab."),
+            ("Comprobar y salir", "Prueba el chat; al terminar, pulsa Liberar GPU."),
         ]
     return [
-        ("Your account", "Click Connect Google. If Open Google appears, authorize your account in the browser, paste the code here and click Send. Never share the code."),
-        ("Your GPU", "Choose the GPU and the connection. Click Find GPU. The program waits and measures memory. Billing starts when the VM is assigned. If Colab reports no capacity you can wait, or cancel with the red button."),
-        ("Your model", "Select a GGUF profile (llama.cpp) or a Safetensors one (vLLM; NemoChonk uses the Mistral fork and requires H100/H200) and click Install & connect. The automatic engine picks the right one and an incompatible GPU is flagged before downloading. Automatic selection skips this step. If you enabled Drive, authorize access in the browser and click Send. If it fails, go back to GPUs and uncheck Drive to reuse the same VM without cache."),
+        ("Your account", "Click Connect Google, authorize in the browser, paste the code and click Send."),
+        ("Your GPU", "Pick a GPU and client; click Find GPU. Billing starts when the VM is assigned. Wait or cancel."),
+        ("Your model", "Pick GGUF (llama.cpp) or Safetensors (vLLM; NemoChonk requires H100/H200); click Install & connect. With Drive, authorize access."),
         ("Connect " + client, client_text(client, "en")),
-        ("Test and exit", "Try the built-in chat. If it works here but fails in your client, check the model, URL and current key. When you finish click Release GPU and wait for confirmation. If it fails, check the sessions in Colab."),
+        ("Test and exit", "Try chat; when done, click Release GPU."),
     ]
 
 
 def app_steps(lang="en"):
     if lang == "gl":
         return [
-            ("Conectar Google", "En Colab Bridge preme Conectar Google. Autoriza a conta no navegador, pega o código e preme Enviar."),
-            ("Escoller gráfica", "Escolle unha GPU e un destino. Preme Buscar GPU. Podes cancelar a busca. O consumo comeza cando Colab asigna a máquina."),
-            ("Escoller modelo", "Activa Cabe na VRAM e consulta a ficha. Preme Instalar e conectar. Drive está desactivado por defecto e só serve para conservar os modelos entre sesións; se o activas, autoriza o acceso."),
-            ("Probar a conexión", "Preme Probar chat ou escolle o cliente no menú superior desta guía para configuralo."),
-            ("Liberar a GPU", "Ao rematar, preme Liberar GPU para deter o consumo. En Opcións podes activar a liberación ao pechar."),
-            ("Personalizar a aplicación", "En Opcións cambia o idioma e o tema ou actualiza o catálogo. Ver actividade amosa o rexistro."),
+            ("Conectar Google", "En Colab Bridge preme Conectar Google, autoriza no navegador, pega o código e preme Enviar."),
+            ("Escoller gráfica", "Escolle GPU e destino; preme Buscar GPU. Podes cancelar. O consumo comeza ao asignar a máquina."),
+            ("Escoller modelo", "Activa Cabe na VRAM, revisa a ficha e preme Instalar e conectar. Drive é opcional para conservar modelos."),
+            ("Probar a conexión", "Preme Probar chat ou escolle o cliente na guía."),
+            ("Liberar a GPU", "Ao rematar, preme Liberar GPU. En Opcións podes activar a liberación ao pechar."),
+            ("Personalizar a aplicación", "En Opcións cambia idioma, tema ou catálogo. Ver actividade amosa o rexistro."),
         ]
     if lang == "es":
         return [
-            ("Conectar Google", "En Colab Bridge pulsa Conectar Google. Autoriza en el navegador, pega el código y pulsa Enviar."),
-            ("Elegir gráfica", "Elige una tarjeta de GPU y un destino. Pulsa Buscar GPU. Puedes cancelar la búsqueda. El consumo empieza cuando Colab asigna la máquina."),
-            ("Elegir modelo", "Activa Cabe en VRAM y consulta la ficha. Pulsa Instalar y conectar. Drive está desactivado por defecto y solo sirve para conservar los modelos entre sesiones; si lo activas, autoriza el acceso."),
-            ("Probar la conexión", "Pulsa Probar chat o elige tu cliente en el menú superior de esta guía para configurarlo."),
-            ("Liberar la GPU", "Al terminar, pulsa Liberar GPU para detener el consumo. En Opciones puedes activar la liberación al cerrar."),
-            ("Personalizar la app", "En Opciones cambia el idioma y el tema o actualiza el catálogo. Ver actividad muestra el registro."),
+            ("Conectar Google", "En Colab Bridge pulsa Conectar Google, autoriza en el navegador, pega el código y pulsa Enviar."),
+            ("Elegir gráfica", "Elige una tarjeta de GPU y un destino; pulsa Buscar GPU. Puedes cancelar. El consumo empieza al asignar la máquina."),
+            ("Elegir modelo", "Activa Cabe en VRAM, revisa la ficha y pulsa Instalar y conectar. Drive es opcional para conservar modelos."),
+            ("Probar la conexión", "Pulsa Probar chat o elige tu cliente en la guía."),
+            ("Liberar la GPU", "Al terminar, pulsa Liberar GPU. En Opciones puedes activar la liberación al cerrar."),
+            ("Personalizar la app", "En Opciones cambia idioma, tema o catálogo. Ver actividad muestra el registro."),
         ]
     return [
-        ("Connect Google", "In Colab Bridge, click Connect Google. Authorize in your browser, paste the code and click Send."),
-        ("Choose a GPU", "Pick a GPU and destination, then click Find GPU. You can cancel the search. Billing starts when Colab assigns a VM."),
-        ("Choose a model", "Enable Fits in VRAM and check Model details. Click Install & connect. Drive is off by default and only keeps models between sessions; authorize it if you enable the cache."),
-        ("Test the connection", "Click Test chat or select your client at the top of this guide for setup instructions."),
-        ("Release the GPU", "Click Release GPU when done to stop billing. You can enable Release GPU on close in Options."),
-        ("Customize the app", "Use Options for language, theme and catalog updates. View activity opens the log."),
+        ("Connect Google", "In Colab Bridge, click Connect Google, authorize in the browser, paste the code and click Send."),
+        ("Choose a GPU", "Pick a GPU and destination; click Find GPU. You can cancel. Billing starts when Colab assigns a VM."),
+        ("Choose a model", "Enable Fits in VRAM, check details and click Install & connect. Drive is optional model cache."),
+        ("Test the connection", "Click Test chat or pick your client in this guide."),
+        ("Release the GPU", "When done, click Release GPU. Options can release on close."),
+        ("Customize the app", "Options: language, theme, catalog. View activity opens the log."),
     ]
 
 

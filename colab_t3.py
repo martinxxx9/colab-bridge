@@ -1027,12 +1027,36 @@ def parse_gpus(value):
 
 
 # Adapted from GodGMN/colab-grab (MIT, (c) 2026 Sergio) -- see licenses/colab-grab.txt
+def _gpu_failure_kind(out):
+    """Clasifica el fallo de `colab new --gpu`: cuota, auth, limite, capacidad u otro."""
+    text = ANSI_RE.sub("", str(out or ""))
+    low = text.lower()
+    if re.search(r"\bHTTP\s*40[13]\b", text) or "invalid_grant" in low:
+        return "auth"
+    if "Backend rejected accelerator" in text or re.search(r"\bHTTP\s*400\b", text):
+        return "quota"
+    if re.search(r"\bHTTP\s*412\b", text) or "too many" in low or "precondition failed" in low:
+        return "limit"
+    if re.search(r"\bHTTP\s*(?:429|50[234])\b", text) or any(marker in text for marker in (
+            "ReadTimeout", "ConnectTimeout", "timed out", "Timeout", "ConnectionError",
+            "Connection refused", "Connection aborted", "ConnectionReset",
+            "RemoteDisconnected", "Max retries exceeded", "Temporary failure",
+            "NameResolutionError", "SSLError")):
+        return "capacity"
+    return "other"
+
+
+# Adapted from GodGMN/colab-grab (MIT, (c) 2026 Sergio) -- see licenses/colab-grab.txt
 def portable_grab(session, gpus, every, max_wait, high_mem):
-    """Adaptacion de GodGMN/colab-grab para Windows sin Bash (ver THIRD_PARTY.md)."""
+    """Reserva integrada (adaptacion de GodGMN/colab-grab; ver THIRD_PARTY.md)."""
     unit = {"h": 3600, "m": 60, "s": 1}.get(max_wait[-1], 1)
     deadline = time.monotonic() + int(max_wait.rstrip("hms")) * unit
     candidates = gpus.split(",")
+    # Sin reintentos internos del CLI (cada ronda la marca el backoff) y con
+    # un timeout acotado para que una peticion colgada no bloquee la busqueda.
     env = dict(colab_env(), COLAB_CLI_ASSIGN_RETRIES="0")
+    env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "90")
+    fail_streak = 0
     while candidates:
         for gpu in candidates.copy():
             step(f"Solicitando {gpu}...")
@@ -1042,10 +1066,18 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
             rc, out = run_stream(cmd, env=env, echo=False)
             if rc == 0:
                 return gpu
-            if "Backend rejected accelerator" in out:
+            kind = _gpu_failure_kind(out)
+            if kind == "auth":
+                raise ToolError(
+                    "Sesion de Colab caducada o sin permisos (HTTP 401/403). "
+                    "Ejecuta `colab-t3 login`."
+                )
+            if kind == "quota":
                 candidates.remove(gpu)
                 warn(f"{gpu} no disponible para esta cuenta.")
-            elif re.search(r"HTTP 50[234]", out):
+            elif kind == "limit":
+                step(f"{gpu} sin cupo temporal (limite de sesiones).")
+            elif kind == "capacity":
                 step(f"{gpu} sin capacidad.")
             else:
                 raise ToolError(_tail(out))
@@ -1054,7 +1086,10 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
             raise ToolError("Ninguna GPU de la lista tiene cuota.")
         if remaining <= 0:
             break
-        delay = min(remaining, every + secrets.randbelow(every // 2 + 1))
+        # Backoff creciente tras rondas fallidas: 60, 120, 240... hasta 10 min.
+        base = min(600, every * (2 ** min(fail_streak, 4)))
+        delay = min(remaining, base + secrets.randbelow(base // 2 + 1))
+        fail_streak += 1
         event = "GPU_RETRY" if delay < remaining else "GPU_TIMEOUT"
         step(f"Esperando disponibilidad en Colab... {event}={delay:.2f}")
         time.sleep(delay)
@@ -1064,50 +1099,10 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
 
 
 def grab_gpu(session, gpus, every, max_wait, high_mem):
-    """Ejecuta el colab-grab de GodGMN para conseguir la GPU."""
+    """Consigue una GPU con la reserva integrada (adaptacion de colab-grab)."""
     if every < MIN_EVERY:
         raise ToolError(f"--every debe ser >= {MIN_EVERY} segundos (limite de cortesia de colab-grab).")
-    if PORTABLE or os.name!="nt":
-        return portable_grab(session, gpus, every, max_wait, high_mem)
-    bash = find_bash()
-    if not bash:
-        raise ToolError(
-            "Se necesita Git Bash (Git para Windows) para ejecutar colab-grab. "
-            "Instala Git para Windows o define COLAB_T3_BASH."
-        )
-    script = ensure_colab_grab()
-    colab = ensure_colab_cli()
-    env = colab_env()
-    env["PATH"] = str(colab.parent) + os.pathsep + env.get("PATH", "")
-    # El CLI oficial reintenta internamente los 503 con esperas de 10/20/40 s,
-    # lo que haria que cada ronda de colab-grab durase minutos. Con 0, el 503
-    # vuelve al instante y es colab-grab quien marca el ritmo (>=60 s + jitter).
-    env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
-    cmd = [bash, script, "-s", session, "--gpu", gpus, "--every", str(int(every)), "--max-wait", str(max_wait)]
-    if high_mem:
-        cmd.append("--high-mem")
-    step(
-        f"No hay sesion activa '{session}'. Buscando GPU ({gpus}) con colab-grab "
-        f"(max. {max_wait}; reintentos ~cada {int(every)}s)..."
-    )
-    step("Consejo: si Colab no tiene cupo, esto puede tardar; puedes dejar la ventana abierta.")
-    rc, out = run_stream(cmd, env=env, echo=True)
-    if rc == 0:
-        match = re.search(r"GRABBED\s+(\S+)", out)
-        grabbed = match.group(1) if match else gpus.split(",")[0]
-        ok(f"GPU conseguida: {grabbed} (sesion '{session}')")
-        return grabbed
-    if rc == 2:
-        raise ToolError(
-            "Colab no concede cuota/permiso para ninguna de las GPUs pedidas (HTTP 400). "
-            "Revisa tu suscripcion de Colab o pide otra GPU."
-        )
-    if rc == 3:
-        raise ToolError(
-            f"Se agoto el tiempo maximo ({max_wait}) sin conseguir GPU. "
-            "No se creo ninguna sesion; puedes reintentar mas tarde."
-        )
-    raise ToolError("colab-grab fallo. Revisa la salida anterior.")
+    return portable_grab(session, gpus, every, max_wait, high_mem)
 
 
 def run_remote(agent_path, session, params, colab, timeout=0, echo=True):
@@ -1541,19 +1536,13 @@ def _save_opencode(state, *, base_url, context, output, served_model_id):
 def cmd_setup(args):
     emit("== colab-t3 setup ==")
     colab = ensure_colab_cli()
-    grab = "integrado" if PORTABLE or os.name!="nt" else ensure_colab_grab()
-    bash = find_bash()
     identity = ensure_ssh_identity(None)
     ssh = _ssh_exe()
     opencode = shutil.which("opencode")
     ok(f"Colab CLI:    {colab}")
-    ok(f"colab-grab:   {grab}")
-    if PORTABLE:
-        ok("Reserva integrada sin Bash.")
-    elif bash:
-        ok(f"Git Bash:     {bash}")
-    else:
-        warn("Git Bash no encontrado: solo podras reutilizar sesiones activas, no captar una nueva.")
+    ok("colab-grab:   integrado (sin Bash)")
+    if find_bash():
+        ok("Git Bash:     disponible (opcional)")
     if ssh:
         ok(f"SSH:          {ssh}")
     else:
@@ -1601,20 +1590,10 @@ def cmd_doctor(args):
         warn("Colab CLI no instalado en ~/.colab-t3/venv. Ejecuta `colab-t3 setup`.")
         problems += 1
 
-    if PORTABLE or colab_grab_script().exists():
-        ok("Reserva integrada" if PORTABLE else f"colab-grab: {colab_grab_script()}")
-    else:
-        warn("colab-grab no descargado todavia. Ejecuta `colab-t3 setup`.")
-        problems += 1
-
+    ok("Reserva integrada (sin Bash).")
     bash = find_bash()
-    if PORTABLE:
-        ok("Reserva integrada sin Bash.")
-    elif bash:
-        ok(f"Git Bash: {bash}")
-    else:
-        warn("Git Bash no encontrado (necesario para captar GPU con colab-grab).")
-        problems += 1
+    if bash:
+        ok(f"Git Bash: {bash} (opcional)")
 
     ssh = _ssh_exe()
     if ssh:
@@ -1720,8 +1699,6 @@ def cmd_up(args):
              "Blackwell SM100/103. Con otra GPU el agente rechazara el modelo "
              "antes de descargarlo; se recomienda --gpu H100.")
     colab = ensure_colab_cli()
-    if args.command == "reserve" and not PORTABLE and os.name=="nt" and not find_bash():
-        raise ToolError("Para ejecutar desde el codigo fuente instala Git Bash o usa el ZIP portable.")
 
     # 1) Sesion de Colab: reutilizar si existe; si no, captarla con colab-grab.
     sessions = get_sessions(colab, echo=True)
