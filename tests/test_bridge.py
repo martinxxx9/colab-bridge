@@ -56,6 +56,46 @@ class Features(unittest.TestCase):
             with patch.object(bridge, "download", side_effect=AssertionError("download repeated")):
                 self.assertEqual(bridge.install(release, root=Path(root)), executable)
 
+    def test_install_recovers_incomplete_and_keeps_rollback(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
+            home, root = Path(home), Path(root)
+            extracted = home / "ColabBridge-test" / "Colab-Bridge"
+            extracted.mkdir(parents=True)
+            (extracted / "Colab-Bridge.exe").write_bytes(b"new")
+            (extracted / "colab_t3.py").write_text('VERSION = "2.0.0"\n', encoding="utf-8")
+            for version in ("1.0.0", "1.5.0"):
+                old = root / version / "Colab-Bridge"
+                old.mkdir(parents=True)
+                (old / "Colab-Bridge.exe").write_bytes(b"old")
+                (old / "colab_t3.py").write_text(f'VERSION = "{version}"\n', encoding="utf-8")
+            incomplete = root / "2.0.0" / "Colab-Bridge"
+            incomplete.mkdir(parents=True)
+            (incomplete / "partial").write_bytes(b"partial")
+            with patch.object(bridge, "download", return_value=extracted):
+                executable = bridge.install({"tag_name": "v2.0.0"}, root=root)
+            self.assertEqual(executable, root / "2.0.0" / "Colab-Bridge" / "Colab-Bridge.exe")
+            self.assertEqual(executable.read_bytes(), b"new")
+            self.assertFalse((incomplete / "partial").exists())
+            self.assertTrue((root / "1.5.0" / "Colab-Bridge" / "Colab-Bridge.exe").is_file())
+            self.assertFalse((root / "1.0.0").exists())
+            self.assertEqual(list(home.iterdir()), [])
+            self.assertEqual(list((root / "2.0.0").iterdir()), [root / "2.0.0" / "Colab-Bridge"])
+
+    def test_install_cleans_staging_after_copy_failure(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
+            home, root = Path(home), Path(root)
+            extracted = home / "ColabBridge-test" / "Colab-Bridge"
+            extracted.mkdir(parents=True)
+            (extracted / "Colab-Bridge.exe").write_bytes(b"new")
+            (extracted / "colab_t3.py").write_text('VERSION = "2.0.0"\n', encoding="utf-8")
+            with patch.object(bridge, "download", return_value=extracted), \
+                    patch.object(bridge.shutil, "copytree", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    bridge.install({"tag_name": "v2.0.0"}, root=root)
+            self.assertFalse((root / "2.0.0" / "Colab-Bridge").exists())
+            self.assertEqual(list((root / "2.0.0").iterdir()), [])
+            self.assertEqual(list(home.iterdir()), [])
+
     def test_install_rejects_wrong_package_version(self):
         name = "Colab-Bridge-Windows-x64.zip"
         url = f"https://github.com/{bridge.REPO}/releases/download/v2.0.0/{name}"
@@ -90,6 +130,23 @@ class Features(unittest.TestCase):
             restart = bridge.restart_script(executable, 42)
             self.assertIn("Wait-Process -Id 42", restart)
             self.assertIn("Start-Process", restart)
+
+    def test_shortcuts_use_real_desktop_and_match_any_install(self):
+        with tempfile.TemporaryDirectory() as folder:
+            desktop = Path(folder) / "OneDrive" / "Desktop"
+            desktop.mkdir(parents=True)
+            link = desktop / "Colab Bridge.lnk"
+            link.write_bytes(b"fixture")
+            executable = Path(folder) / "manual" / "Colab-Bridge.exe"
+            with patch.dict(os.environ, {"APPDATA": str(Path(folder) / "AppData")}), \
+                    patch.object(bridge, "_desktop_folder", return_value=desktop), \
+                    patch.object(bridge.subprocess, "run") as run:
+                bridge.update_shortcuts(executable)
+            self.assertEqual(run.call_count, 1)
+            command = run.call_args.args[0]
+            self.assertIn(str(link), command[-1])
+            self.assertIn("GetFileName", command[-1])
+            self.assertNotIn("ColabBridge.*", command[-1])
 
     def test_usage(self):
         self.assertIn("5.0 h", bridge.usage("Current balance: 10 compute units\nUsage rate: 2.00/hr"))

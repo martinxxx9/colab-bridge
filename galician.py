@@ -177,4 +177,9 @@ TEXT = {
     'Tiempo': 'Tempo',
     'Aquí aparece la salida del CLI.': 'Aquí aparece a saída da CLI.',
     'Comando copiado.': 'Comando copiado.',
+    'Actualización instalada. Libera la sesión activa antes de reiniciar.': 'Actualización instalada. Libera a sesión activa antes de reiniciar.',
+    'No se pudo reiniciar la aplicación actualizada.': 'Non se puido reiniciar a aplicación actualizada.',
+    'Actualización instalada. Reiniciando…': 'Actualización instalada. Reiniciando…',
+    'Instalando actualización…': 'Instalando actualización…',
+    'Reiniciar ahora': 'Reiniciar agora',
 }

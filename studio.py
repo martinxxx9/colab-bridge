@@ -539,6 +539,7 @@ class Studio(QWidget):
         self.last_ram = self.prefs.value("ram", False, type=bool)
         self.page, self.tiles = 0, []
         self.pending = self.cancelled = False
+        self.pending_restart = None
         self.google_connected = False
         self._probe_reason = ""
         self._probe_job = ""
@@ -663,11 +664,14 @@ class Studio(QWidget):
         self.action.setMaximumWidth(290)
         self.cancel = button(self.t("Cancel search", "Cancelar búsqueda"), self.stop, "stop")
         self.cancel.setMinimumWidth(170)
+        self.restart_update = button(self.t("Restart now", "Reiniciar ahora"),
+                                     self.restart_pending, "primary")
+        self.restart_update.hide()
         self.job_time = label("00:00", "jobTime")
         self.job_time.setAlignment(Qt.AlignCenter)
         self.job_time.setMinimumWidth(84)
         self.job_time.hide()
-        status_row = row(self.hint, self.job_time, self.cancel, self.action)
+        status_row = row(self.hint, self.job_time, self.cancel, self.restart_update, self.action)
         status_row.setStretch(0, 1)
         f.addLayout(status_row)
         self.auth = QLineEdit()
@@ -806,6 +810,7 @@ class Studio(QWidget):
         self.refresh_balance()
         self.back.setText(self.t("←  GPUs", "←  Gráficas"))
         self.release.setText(self.t("Release GPU", "Liberar GPU"))
+        self.restart_update.setText(self.t("Restart now", "Reiniciar ahora"))
         self.login.setText(self.t("Google connected", "Google conectado") if self.google_connected
                            else self.t("Connect Google", "Conectar Google"))
         self.cancel.setText(self.t("Cancel search", "Cancelar búsqueda"))
@@ -997,11 +1002,21 @@ class Studio(QWidget):
     def check_version(self, silent):
         self.background("version" if silent else "version-manual", lambda: bridge.latest(cli.VERSION))
 
-    def restart(self, executable):
+    def _restart_blocked(self):
         active_server = isinstance(self.info, dict) and self.info.get("server_running")
-        if self.job or self.pending or active_server:
+        return bool(self.job or self.pending or active_server)
+
+    def restart_pending(self):
+        if self.pending_restart is not None:
+            self.restart(self.pending_restart)
+
+    def restart(self, executable):
+        executable = Path(executable)
+        self.pending_restart = executable
+        if self._restart_blocked():
             self.error(self.t("Update installed. Release the active session before restarting.",
                               "Actualización instalada. Libera la sesión activa antes de reiniciar."))
+            self.controls()
             return
         command = bridge.restart_script(executable, os.getpid())
         try:
@@ -1009,10 +1024,12 @@ class Studio(QWidget):
                 "-NoProfile", "-WindowStyle", "Hidden", "-Command", command])
         except Exception as exc:
             self.error(str(exc))
+            self.controls()
             return
         if not started:
             self.error(self.t("Could not restart the updated application.",
                               "No se pudo reiniciar la aplicación actualizada."))
+            self.controls()
             return
         self.hint.setText(self.t("Update installed. Restarting…", "Actualización instalada. Reiniciando…"))
         QApplication.quit()
@@ -1159,14 +1176,15 @@ class Studio(QWidget):
                 elif QMessageBox.question(self, self.t("New version", "Nueva versión"),
                                           self.t(f"Install {data['tag_name']} automatically and restart?",
                                                  f"Instalar {data['tag_name']} automáticamente y reiniciar?",
-                                                 f"Instalar {data['tag_name']} automaticamente y reiniciar?")) == QMessageBox.Yes:
+                                                 f"¿Instalar {data['tag_name']} automaticamente e reiniciar?")) == QMessageBox.Yes:
                     self.hint.setText(self.t("Installing update…", "Instalando actualización…"))
                     self.background("download", lambda: bridge.install_and_activate(data))
             elif kind == "version-manual":
                 if not self.job:
                     self.hint.setText(self.t("You are up to date · ", "Estás al día · ") + cli.VERSION)
         elif kind == "download":
-            self.restart(Path(data))
+            self.pending_restart = Path(data)
+            self.restart(self.pending_restart)
 
     def handle_probe(self, sessions):
         if self.job or self.page != 0:
@@ -1982,6 +2000,10 @@ class Studio(QWidget):
         self.release.setEnabled(not busy and self.has_gpu())
         self.release.setToolTip(self.t("Stop the Colab VM and release the GPU", "Detener la VM de Colab y liberar la GPU")
                                 if self.has_gpu() else self.t("No GPU in use", "No hay ninguna GPU en uso"))
+        can_restart = (getattr(self, "pending_restart", None) is not None
+                       and not self._restart_blocked())
+        self.restart_update.setVisible(can_restart)
+        self.restart_update.setEnabled(can_restart)
         # Opciones sigue disponible durante la busqueda; las acciones incompatibles se desactivan dentro.
         self.options.setEnabled(True)
         self.sync_menu_state()

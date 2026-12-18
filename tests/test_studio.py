@@ -569,11 +569,22 @@ class Desktop(unittest.TestCase):
         w.set_language("gl")
         self.assertEqual(w.prefs.value("lang"), "gl")
         self.assertIn("Opcións", w.options.text())
+        self.assertEqual(w.restart_update.text(), "Reiniciar agora")
         self.assertEqual(w.category_label("General"), "Xeral")
         self.assertEqual(bridge.app_steps("gl")[1][0], "Escoller gráfica")
         for client in bridge.CLIENTS:
             self.assertEqual(bridge.client_steps(client, "gl")[0][0], "A túa conta")
             self.assertNotEqual(bridge.client_text(client, "gl"), bridge.client_text(client))
+        w.set_language("en")
+
+    def test_galician_update_confirmation(self):
+        w = self.w
+        w.set_language("gl")
+        with patch.object(studio.os, "name", "nt"):
+            with patch.object(studio.QMessageBox, "question", return_value=studio.QMessageBox.No) as question:
+                w.result("version", {"tag_name": "v9.9.9"})
+        self.assertEqual(question.call_args.args[2],
+                         "¿Instalar v9.9.9 automaticamente e reiniciar?")
         w.set_language("en")
 
     def test_api_only(self):
@@ -630,6 +641,27 @@ class Desktop(unittest.TestCase):
         with patch.object(studio.QProcess, "startDetached", return_value=True) as start, \
                 patch.object(studio.QApplication, "quit") as quit:
             self.w.restart(Path("C:/new/Colab-Bridge.exe"))
+        start.assert_called_once()
+        quit.assert_called_once()
+
+    def test_restart_pending_becomes_available_after_release(self):
+        w = self.w
+        executable = Path("C:/new/Colab-Bridge.exe")
+        w.info = {"server_running": True}
+        w.pending = True
+        w.job = None
+        with patch.object(studio.QProcess, "startDetached") as start:
+            w.restart(executable)
+        start.assert_not_called()
+        self.assertEqual(w.pending_restart, executable)
+        self.assertTrue(w.restart_update.isHidden())
+        w.info = None
+        w.pending = False
+        w.controls()
+        self.assertFalse(w.restart_update.isHidden())
+        with patch.object(studio.QProcess, "startDetached", return_value=True) as start:
+            with patch.object(studio.QApplication, "quit") as quit:
+                w.restart_update.click()
         start.assert_called_once()
         quit.assert_called_once()
 

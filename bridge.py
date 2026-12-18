@@ -230,6 +230,36 @@ def _ps_quote(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _version_folders(root):
+    """Return managed semantic-version folders, excluding temporary staging."""
+    if not root.is_dir():
+        return []
+    try:
+        folders = list(root.iterdir())
+    except OSError:
+        return []
+    return [folder for folder in folders
+            if folder.is_dir() and not folder.is_symlink()
+            and re.fullmatch(r"\d+\.\d+\.\d+", folder.name)]
+
+
+def _previous_version(root, current):
+    candidates = [folder.name for folder in _version_folders(root)
+                  if folder.name != current
+                  and _valid_install(folder / "Colab-Bridge", folder.name)]
+    return max(candidates, key=lambda value: tuple(map(int, value.split("."))), default=None)
+
+
+def _cleanup_old_installs(root, current, previous):
+    """Keep the new version and one valid rollback; remove other managed versions."""
+    keep = {current}
+    if previous:
+        keep.add(previous)
+    for folder in _version_folders(root):
+        if folder.name not in keep:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 def install(release, root=None):
     """Install a verified Windows release side-by-side and return its executable."""
     tag = release.get("tag_name", "")
@@ -243,30 +273,109 @@ def install(release, root=None):
         root = Path(root)
     destination = root / version / "Colab-Bridge"
     executable = destination / "Colab-Bridge.exe"
+    previous = _previous_version(root, version)
     if _valid_install(destination, version):
+        _cleanup_old_installs(root, version, previous)
         return executable
-    if destination.exists():
-        raise FileExistsError(f"Installation exists but is incomplete: {destination}")
 
     extracted = download(release)
+    staging = None
     try:
         if not _valid_install(extracted, version):
             raise ValueError("Package version does not match release")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            shutil.copytree(extracted, destination)
-        except Exception:
-            shutil.rmtree(destination, ignore_errors=True)
-            raise
+        staging = Path(tempfile.mkdtemp(prefix=f".{version}-", dir=destination.parent))
+        shutil.copytree(extracted, staging, dirs_exist_ok=True)
+        if not _valid_install(staging, version):
+            raise ValueError("Installed package failed verification")
+        if destination.exists():
+            # A previous interrupted copy is not a valid installation. Replace
+            # it only after the verified staging copy is ready to be renamed.
+            if _valid_install(destination, version):
+                return executable
+            if destination.is_dir():
+                shutil.rmtree(destination)
+            else:
+                destination.unlink()
+        staging.replace(destination)
         if not _valid_install(destination, version):
             shutil.rmtree(destination, ignore_errors=True)
             raise ValueError("Installed package failed verification")
+        _cleanup_old_installs(root, version, previous)
         return executable
     finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
         # download() creates this private staging directory; never remove a
         # caller-supplied or pre-existing installation during cleanup.
         if extracted.parent.name.startswith("ColabBridge-"):
             shutil.rmtree(extracted.parent, ignore_errors=True)
+
+
+def _known_desktop_folder():
+    """Return SHGetKnownFolderPath(FOLDERID_Desktop), if available."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import uuid
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data", ctypes.c_ubyte * 16)]
+
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(GUID), wintypes.DWORD, wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_wchar_p)]
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+        guid = GUID.from_buffer_copy(
+            uuid.UUID("B4BFCC3A-DB2C-424C-B029-7FE99A87C641").bytes_le)
+        path = ctypes.c_wchar_p()
+        try:
+            result = shell32.SHGetKnownFolderPath(
+                ctypes.byref(guid), 0, None, ctypes.byref(path))
+            if result == 0 and path.value:
+                return Path(path.value)
+        finally:
+            if path.value:
+                ole32.CoTaskMemFree(ctypes.cast(path, ctypes.c_void_p))
+    except (ImportError, AttributeError, OSError):
+        pass
+    return None
+
+
+def _desktop_folder():
+    """Resolve the real Desktop folder, including OneDrive redirection."""
+    known = _known_desktop_folder()
+    if known is not None:
+        return known
+    candidates = []
+    if os.name == "nt":
+        try:
+            import winreg
+        except ImportError:
+            winreg = None
+        if winreg is not None:
+            base = r"Software\Microsoft\Windows\CurrentVersion\Explorer"
+            for key_name in ("Shell Folders", "User Shell Folders"):
+                try:
+                    with winreg.OpenKey(
+                            winreg.HKEY_CURRENT_USER, base + "\\" + key_name) as key:
+                        value, _ = winreg.QueryValueEx(key, "Desktop")
+                    if value:
+                        candidates.append(Path(os.path.expandvars(value)))
+                except OSError:
+                    continue
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    if candidates:
+        return candidates[0]
+    return Path.home() / "Desktop"
 
 
 def update_shortcuts(executable, links=None):
@@ -275,8 +384,8 @@ def update_shortcuts(executable, links=None):
     if links is None:
         appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
         start = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-        links = [Path.home() / "Desktop" / "Colab Bridge.lnk",
-                 Path.home() / "Desktop" / "Colab-Bridge.lnk",
+        desktop = _desktop_folder()
+        links = [desktop / "Colab Bridge.lnk", desktop / "Colab-Bridge.lnk",
                  start / "Colab Bridge.lnk", start / "Colab-Bridge.lnk"]
     for link in links:
         link = Path(link)
@@ -285,7 +394,7 @@ def update_shortcuts(executable, links=None):
         script = (
             f"$p={_ps_quote(link)}; if (Test-Path $p) {{ "
             "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); "
-            "if ($s.TargetPath -match 'ColabBridge.*Colab-Bridge\\.exe$') { "
+            "if ([System.IO.Path]::GetFileName($s.TargetPath) -ieq 'Colab-Bridge.exe') { "
             f"$s.TargetPath={_ps_quote(executable)}; "
             f"$s.WorkingDirectory={_ps_quote(executable.parent)}; $s.Save(); }} }}"
         )
