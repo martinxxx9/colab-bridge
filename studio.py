@@ -50,6 +50,18 @@ def gpu_index_for_name(name):
         if needle in text:
             return index
     return None
+
+
+def notification_sound():
+    """Reproduce el aviso sonoro del sistema al encontrar una GPU."""
+    if os.name == "nt":
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            return
+        except Exception:
+            pass
+    QApplication.beep()
 CATEGORIES = [
     ("All", "Todos", "Todos"),
     ("Coding", "Programación", "Programación"),
@@ -770,6 +782,19 @@ class Studio(QWidget):
             bar.setValue(min(100, max(0, percent)))
             bar.setVisible(detail != "—")
 
+    def notify_gpu_found(self, info):
+        name = (info or {}).get("gpu_name") or "GPU"
+        if self.prefs.value("notify_gpu", True, type=bool):
+            try:
+                notification_sound()
+            except Exception:
+                pass
+            QApplication.alert(self, 0)
+        self.hint.setText(self.t(
+            f"GPU found: {name} · choose a model",
+            f"GPU encontrada: {name} · elige un modelo",
+            f"GPU atopada: {name} · escolle un modelo"))
+
     def refresh_balance(self):
         self.balance.setText(bridge.usage(getattr(self, "usage_raw", ""), self.lang, compact=True))
         self.balance.setToolTip(self.t("Hourly usage across all Colab sessions",
@@ -829,6 +854,8 @@ class Studio(QWidget):
         self.options_menu.addSeparator()
         for text, key, default in [(self.t("Dark theme", "Tema oscuro"), "dark", True),
                                    (self.t("Release GPU on close", "Liberar GPU al cerrar"), "auto_down", False),
+                                   (self.t("Notify when GPU is found", "Avisar al encontrar GPU",
+                                           "Avisar ao atopar GPU"), "notify_gpu", True),
                                    (self.t("Reconnect SSH", "Reconectar SSH"), "reconnect", True),
                                    (self.t("Check for updates on launch", "Buscar versiones al abrir"), "updates", True),
                                    (self.t("Refresh catalog on launch", "Actualizar catálogo al abrir"), "catalog", True)]:
@@ -2151,6 +2178,7 @@ class Studio(QWidget):
             self.update_vm(self.info)
             self.started = time.monotonic()
             self.show_page(1)
+            self.notify_gpu_found(self.info)
             if self.install_auto and self.selected:
                 self.next()
             else:

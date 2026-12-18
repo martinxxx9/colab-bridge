@@ -119,6 +119,8 @@ bash examples/chat.sh
 
 Both examples prompt for the model ID and key interactively and send an arithmetic request to `/v1/chat/completions`. The API exposes the features supported by the active engine (llama.cpp or vLLM). Each client may require different options.
 
+When Colab assigns the GPU, the assistant plays the system notification sound, flashes its taskbar button, and shows a **GPU found** message. You can disable the sound and alert in **Options → Notify when GPU is found**.
+
 #### Terminal client (advanced)
 
 The source also includes the `colab-t3` command-line client in `colab_t3.py` for scripted or headless use. From a source checkout run `python colab_t3.py --help` (on Windows with the development environment, `.\.venv\Scripts\python.exe colab_t3.py --help`). Common commands are `login`, `up`, `reserve`, `status`, `logs`, `reconnect`, and `down`. Use `--tunnel ssh` to restrict the connection to the private local tunnel; `--secure` keeps the API key in the system keyring. The graphical assistant is the recommended option for most users.
@@ -133,7 +135,7 @@ GPU capacity requests repeat in rounds starting at 60–90 seconds (60 s base pl
 
 **Model details** shows the repository, filename, format, engine, quantization, parameters when available, context limit, estimated VRAM, compatibility, and download size, even for models that do not fit. **More models** lists 11 additional repositories. Available GGUF variants are fetched from Hugging Face when selected. Check the license and compatibility before installation.
 
-**Options** gives access to **Status**, **Logs**, **Configure OpenCode**, **Diagnostics**, and **Prepare**; direct CLI actions are disabled while a job is running, and **Configure OpenCode** is disabled in API mode. It also lets you toggle **Dark theme**, **Release GPU on close**, **Reconnect SSH**, **Check for updates on launch**, and **Refresh catalog on launch**; choose **English**, **Español**, or **Galego** under **Language**; and run **Refresh catalog now** or **Check for updates now**. **Release GPU on close** requires a normal close with a detected session. If a task is running, cancel it and then confirm shutdown. A computer lock or forced close can leave the session active.
+**Options** gives access to **Status**, **Logs**, **Configure OpenCode**, **Diagnostics**, and **Prepare**; direct CLI actions are disabled while a job is running, and **Configure OpenCode** is disabled in API mode. It also lets you toggle **Dark theme**, **Release GPU on close**, **Notify when GPU is found**, **Reconnect SSH**, **Check for updates on launch**, and **Refresh catalog on launch**; choose **English**, **Español**, or **Galego** under **Language**; and run **Refresh catalog now** or **Check for updates now**. **Release GPU on close** requires a normal close with a detected session. If a task is running, cancel it and then confirm shutdown. A computer lock or forced close can leave the session active.
 
 **View activity** opens the **CLI ACTIVITY** console with a dark background, monospaced text, line-type colors (steps, confirmations, and errors), and **Copy** and **Clear** buttons. The console can be shown or hidden without losing its contents and is the recommended way to review what the program is doing.
 
@@ -286,6 +288,8 @@ bash examples/chat.sh
 
 Ambos ejemplos piden el ID de modelo y la clave de forma interactiva y envían una petición aritmética a `/v1/chat/completions`. La API expone las funciones que admite el motor activo (llama.cpp o vLLM). Cada cliente puede requerir opciones distintas.
 
+Cuando Colab asigna la GPU, el asistente reproduce el sonido de notificación del sistema, hace parpadear su botón en la barra de tareas y muestra un mensaje **GPU encontrada**. Puedes desactivar el sonido y el aviso en **Opciones → Avisar al encontrar GPU**.
+
 #### Cliente de terminal (avanzado)
 
 El código fuente también incluye el cliente de línea de comandos `colab-t3` en `colab_t3.py` para uso con scripts o sin interfaz gráfica. Desde una copia del código ejecuta `python colab_t3.py --help` (en Windows con el entorno de desarrollo, `.\.venv\Scripts\python.exe colab_t3.py --help`). Los comandos habituales son `login`, `up`, `reserve`, `status`, `logs`, `reconnect` y `down`. Usa `--tunnel ssh` para limitar la conexión al túnel local privado; `--secure` guarda la clave de API en el llavero del sistema. El asistente gráfico es la opción recomendada para la mayoría de usuarios.
@@ -300,7 +304,7 @@ Las peticiones de capacidad de GPU se repiten en rondas que empiezan en 60–90 
 
 **Ficha del modelo** muestra el repositorio, el nombre de archivo, el formato, el motor, la cuantización, los parámetros cuando están disponibles, el límite de contexto, la VRAM estimada, la compatibilidad y el tamaño de descarga, incluso en modelos que no caben. **Más modelos** muestra 11 repositorios adicionales. Las variantes GGUF disponibles se consultan en Hugging Face al seleccionarlas. Revisa la licencia y la compatibilidad antes de instalar.
 
-**Opciones** da acceso a **Estado**, **Registros**, **Configurar OpenCode**, **Diagnóstico** y **Preparar**; las acciones directas de la CLI se desactivan mientras hay una tarea en curso y **Configurar OpenCode** se desactiva en modo API. También permite activar o desactivar **Tema oscuro**, **Liberar GPU al cerrar**, **Reconectar SSH**, **Buscar versiones al abrir** y **Actualizar catálogo al abrir**; elegir **English**, **Español** o **Galego** en **Idioma**; y ejecutar **Actualizar catálogo ahora** o **Buscar actualizaciones ahora**. **Liberar GPU al cerrar** requiere un cierre normal con una sesión detectada. Si hay una tarea en curso, cancélala y confirma la parada. Bloquear el equipo o forzar el cierre puede dejar la sesión activa.
+**Opciones** da acceso a **Estado**, **Registros**, **Configurar OpenCode**, **Diagnóstico** y **Preparar**; las acciones directas de la CLI se desactivan mientras hay una tarea en curso y **Configurar OpenCode** se desactiva en modo API. También permite activar o desactivar **Tema oscuro**, **Liberar GPU al cerrar**, **Avisar al encontrar GPU**, **Reconectar SSH**, **Buscar versiones al abrir** y **Actualizar catálogo al abrir**; elegir **English**, **Español** o **Galego** en **Idioma**; y ejecutar **Actualizar catálogo ahora** o **Buscar actualizaciones ahora**. **Liberar GPU al cerrar** requiere un cierre normal con una sesión detectada. Si hay una tarea en curso, cancélala y confirma la parada. Bloquear el equipo o forzar el cierre puede dejar la sesión activa.
 
 **Ver actividad** abre la consola **CLI ACTIVITY** con fondo oscuro, texto monoespaciado, colores por tipo de línea (pasos, confirmaciones y errores) y botones **Copiar** y **Limpiar**. La consola se puede mostrar u ocultar sin perder su contenido y es la forma recomendada de revisar lo que hace el programa.
 

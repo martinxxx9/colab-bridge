@@ -1,5 +1,26 @@
 # Colab Bridge
 
+## Equipo de modelos
+
+| Rol | Modelo | Uso |
+| --- | --- | --- |
+| Builder | DeepSeek Flash (OpenCode, gratis), Astra o Neon | El que se prefiera en cada tarea, según ganas, velocidad o cuota |
+| Review final | Sonnet 5.5 low → Opus 5.5 low | Todo diff no trivial; Opus solo si toca algo sensible |
+| Scout / clerk | DeepSeek si está libre; si no, Luna 5.6 low o Hydrogen | Búsqueda, resúmenes, commits y descripciones de PR |
+
+- Un builder por tarea, de principio a fin: no se cambia de modelo a mitad.
+- El revisor nunca es de la misma familia que el builder. Si el builder fue DeepSeek, el fallback de review (cuando no hay Sonnet/Opus) es Astra o Neon, nunca DeepSeek; si fue Astra o Neon, el fallback puede ser DeepSeek.
+- Scout y clerk no usan el mismo modelo que el builder en ese momento, para no compartir límite de ritmo.
+- Review final: sesión nueva, solo lectura, con `git diff main...rama` y los criterios de aceptación. Devuelve hallazgos con archivo y línea, ordenados por gravedad; no edita. Si el diff es trivial (menos de 5 líneas), se omite.
+  - Prompt base: "Revisa este diff contra los criterios de aceptación. Lista solo defectos reales (corrección, regresiones, seguridad) con archivo y línea. Si no hay hallazgos, dilo."
+
+## Contexto y tokens
+
+- El hilo es efímero; el repo es la memoria. Las decisiones van a `docs/decisions.md`, a la descripción del PR o al código, no al chat.
+- Al empezar un hilo nuevo, referenciar el PR, commit o archivo; no pegar transcripciones.
+- No releer el repo entero: buscar con grep/glob y leer solo lo necesario. Leer un archivo antes de editarlo.
+- No generar `context.md` de traspaso salvo corte obligado a mitad de tarea; en ese caso, 10 líneas: objetivo, estado, siguiente paso, test que falla.
+
 ## Entrega mediante pull request
 
 - Trabaja en una rama por tarea desde origin/main actualizado. Usa feature/, fix/, refactor/, docs/, chore/ o release/. Respeta los cambios locales y los worktrees de otros hilos.
