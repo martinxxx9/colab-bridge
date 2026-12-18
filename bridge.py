@@ -1,8 +1,10 @@
 """Perfiles, textos de ayuda, descargas y actualizaciones de Colab Bridge."""
 import hashlib
 import json
+import os
 import re
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from urllib.request import urlopen
@@ -209,3 +211,99 @@ def download(release):
                 shutil.rmtree(folder, ignore_errors=True)
                 raise
     return folder / "Colab-Bridge"
+
+
+def _version_from_install(folder):
+    try:
+        text = (folder / "colab_t3.py").read_text("utf-8-sig")
+    except (OSError, UnicodeError):
+        return ""
+    match = re.search(r"^VERSION\s*=\s*['\"]([^'\"]+)['\"]", text, re.M)
+    return match.group(1) if match else ""
+
+
+def _valid_install(folder, version):
+    return (folder / "Colab-Bridge.exe").is_file() and _version_from_install(folder) == version
+
+
+def _ps_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def install(release, root=None):
+    """Install a verified Windows release side-by-side and return its executable."""
+    tag = release.get("tag_name", "")
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        raise ValueError("Release no válida")
+    version = tag[1:]
+    if root is None:
+        local = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        root = local / "Programs" / "ColabBridge"
+    else:
+        root = Path(root)
+    destination = root / version / "Colab-Bridge"
+    executable = destination / "Colab-Bridge.exe"
+    if _valid_install(destination, version):
+        return executable
+    if destination.exists():
+        raise FileExistsError(f"Installation exists but is incomplete: {destination}")
+
+    extracted = download(release)
+    try:
+        if not _valid_install(extracted, version):
+            raise ValueError("Package version does not match release")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copytree(extracted, destination)
+        except Exception:
+            shutil.rmtree(destination, ignore_errors=True)
+            raise
+        if not _valid_install(destination, version):
+            shutil.rmtree(destination, ignore_errors=True)
+            raise ValueError("Installed package failed verification")
+        return executable
+    finally:
+        # download() creates this private staging directory; never remove a
+        # caller-supplied or pre-existing installation during cleanup.
+        if extracted.parent.name.startswith("ColabBridge-"):
+            shutil.rmtree(extracted.parent, ignore_errors=True)
+
+
+def update_shortcuts(executable, links=None):
+    """Point Colab Bridge shortcuts at a newly installed executable."""
+    executable = Path(executable)
+    if links is None:
+        appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+        start = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        links = [Path.home() / "Desktop" / "Colab Bridge.lnk",
+                 Path.home() / "Desktop" / "Colab-Bridge.lnk",
+                 start / "Colab Bridge.lnk", start / "Colab-Bridge.lnk"]
+    for link in links:
+        link = Path(link)
+        if not link.is_file():
+            continue
+        script = (
+            f"$p={_ps_quote(link)}; if (Test-Path $p) {{ "
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); "
+            "if ($s.TargetPath -match 'ColabBridge.*Colab-Bridge\\.exe$') { "
+            f"$s.TargetPath={_ps_quote(executable)}; "
+            f"$s.WorkingDirectory={_ps_quote(executable.parent)}; $s.Save(); }} }}"
+        )
+        subprocess.run(["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden",
+                        "-Command", script], check=True, capture_output=True, timeout=30)
+
+
+def install_and_activate(release):
+    executable = install(release)
+    update_shortcuts(executable)
+    return executable
+
+
+def restart_script(executable, pid):
+    """Wait for the current Python process to exit before starting the new one."""
+    executable = Path(executable)
+    return (
+        f"try {{ Wait-Process -Id {int(pid)} -ErrorAction Stop }} catch {{ }}; "
+        f"Start-Process -FilePath {_ps_quote(executable)} "
+        f"-WorkingDirectory {_ps_quote(executable.parent)}"
+    )

@@ -13,7 +13,7 @@ from pathlib import Path
 from math import cos, tau
 from string import Template
 
-from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile
+from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile, QProcess
 from PySide6.QtGui import (QColor, QDesktopServices, QPainter, QPen, QPolygonF, QTextCursor, QIcon,
                            QImage, QPixmap, QTextCharFormat, QActionGroup)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFrame, QGridLayout,
@@ -997,6 +997,26 @@ class Studio(QWidget):
     def check_version(self, silent):
         self.background("version" if silent else "version-manual", lambda: bridge.latest(cli.VERSION))
 
+    def restart(self, executable):
+        active_server = isinstance(self.info, dict) and self.info.get("server_running")
+        if self.job or self.pending or active_server:
+            self.error(self.t("Update installed. Release the active session before restarting.",
+                              "Actualización instalada. Libera la sesión activa antes de reiniciar."))
+            return
+        command = bridge.restart_script(executable, os.getpid())
+        try:
+            started = QProcess.startDetached("powershell.exe", [
+                "-NoProfile", "-WindowStyle", "Hidden", "-Command", command])
+        except Exception as exc:
+            self.error(str(exc))
+            return
+        if not started:
+            self.error(self.t("Could not restart the updated application.",
+                              "No se pudo reiniciar la aplicación actualizada."))
+            return
+        self.hint.setText(self.t("Update installed. Restarting…", "Actualización instalada. Reiniciando…"))
+        QApplication.quit()
+
     def probe(self):
         """Comprueba en segundo plano si la sesión existe de verdad en Colab."""
         def check():
@@ -1137,18 +1157,16 @@ class Studio(QWidget):
                 if os.name != "nt":
                     QDesktopServices.openUrl(QUrl("https://github.com/" + bridge.REPO + "/releases/latest"))
                 elif QMessageBox.question(self, self.t("New version", "Nueva versión"),
-                                          self.t(f"Download and verify {data['tag_name']} into a new folder?",
-                                                 f"¿Descargar y verificar {data['tag_name']} en una carpeta nueva?",
-                                                 f"Descargar e verificar {data['tag_name']} nun cartafol novo?")) == QMessageBox.Yes:
-                    self.hint.setText(self.t("Downloading update…", "Descargando actualización…"))
-                    self.background("download", lambda: bridge.download(data))
+                                          self.t(f"Install {data['tag_name']} automatically and restart?",
+                                                 f"Instalar {data['tag_name']} automáticamente y reiniciar?",
+                                                 f"Instalar {data['tag_name']} automaticamente y reiniciar?")) == QMessageBox.Yes:
+                    self.hint.setText(self.t("Installing update…", "Instalando actualización…"))
+                    self.background("download", lambda: bridge.install_and_activate(data))
             elif kind == "version-manual":
                 if not self.job:
                     self.hint.setText(self.t("You are up to date · ", "Estás al día · ") + cli.VERSION)
         elif kind == "download":
-            self.hint.setText(self.t("Update verified. Close this version and open the new executable.",
-                                     "Actualización verificada. Cierra esta versión y abre el nuevo ejecutable."))
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(data)))
+            self.restart(Path(data))
 
     def handle_probe(self, sessions):
         if self.job or self.page != 0:

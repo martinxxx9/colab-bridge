@@ -623,6 +623,24 @@ class Desktop(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][0], "down")
             self.assertTrue(self.w.exit_after_down)
 
+    def test_restart_detaches_and_quits(self):
+        self.w.info = None
+        self.w.pending = False
+        self.w.job = None
+        with patch.object(studio.QProcess, "startDetached", return_value=True) as start, \
+                patch.object(studio.QApplication, "quit") as quit:
+            self.w.restart(Path("C:/new/Colab-Bridge.exe"))
+        start.assert_called_once()
+        quit.assert_called_once()
+
+    def test_download_restarts_without_opening_folder(self):
+        executable = Path("C:/new/Colab-Bridge.exe")
+        with patch.object(self.w, "restart") as restart, \
+                patch.object(studio.QDesktopServices, "openUrl") as open_url:
+            self.w.result("download", executable)
+        restart.assert_called_once_with(executable)
+        open_url.assert_not_called()
+
     def test_t4_suggestion(self):
         w = self.w
         w.info = {"gpu_name": "Tesla T4", "free_gib": 14.56, "vram_gib": 15}
