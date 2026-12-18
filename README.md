@@ -139,7 +139,7 @@ GPU capacity requests repeat in rounds starting at 60–90 seconds (60 s base pl
 
 **View activity** opens the **CLI ACTIVITY** console with a dark background, monospaced text, line-type colors (steps, confirmations, and errors), and **Copy** and **Clear** buttons. The console can be shown or hidden without losing its contents and is the recommended way to review what the program is doing.
 
-On startup, GitHub is queried to update the catalog and check for new versions. The local catalog is kept if the connection fails. On Windows, accepting an update downloads, verifies, and extracts the ZIP into a new folder. The temporary ZIP is removed automatically. Close the previous version and open the new executable. On Linux and macOS it checks the new version on GitHub. You can disable both launch checks in **Options**.
+On startup, GitHub is queried to update the catalog and check for new versions. The local catalog is kept if the connection fails. On Windows, accepting an update downloads and verifies the ZIP, installs it side-by-side in the versioned Programs folder, updates Colab Bridge shortcuts, and restarts the app. Temporary files are removed automatically. On Linux and macOS it checks the new version on GitHub. You can disable both launch checks in **Options**.
 
 ### Privacy and diagnostics
 
@@ -308,7 +308,7 @@ Las peticiones de capacidad de GPU se repiten en rondas que empiezan en 60–90 
 
 **Ver actividad** abre la consola **CLI ACTIVITY** con fondo oscuro, texto monoespaciado, colores por tipo de línea (pasos, confirmaciones y errores) y botones **Copiar** y **Limpiar**. La consola se puede mostrar u ocultar sin perder su contenido y es la forma recomendada de revisar lo que hace el programa.
 
-Al iniciar se consulta GitHub para actualizar el catálogo y buscar versiones nuevas. Si falla la conexión se conserva el catálogo local. En Windows, al aceptar una actualización se descarga, verifica y extrae el ZIP en una carpeta nueva. El ZIP temporal se elimina automáticamente. Cierra la versión anterior y abre el nuevo ejecutable. En Linux y macOS se comprueba la nueva versión en GitHub. Puedes desactivar ambas comprobaciones al iniciar en **Opciones**.
+Al iniciar se consulta GitHub para actualizar el catálogo y buscar versiones nuevas. Si falla la conexión se conserva el catálogo local. En Windows, al aceptar una actualización se descarga y verifica el ZIP, se instala en paralelo en la carpeta versionada de Programs, se actualizan los accesos directos de Colab Bridge y se reinicia la aplicación. Los archivos temporales se eliminan automáticamente. En Linux y macOS se comprueba la nueva versión en GitHub. Puedes desactivar ambas comprobaciones al iniciar en **Opciones**.
 
 ### Privacidad y diagnóstico
 

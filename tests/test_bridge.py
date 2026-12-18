@@ -35,6 +35,62 @@ class Features(unittest.TestCase):
             self.assertEqual((root / "Colab-Bridge.exe").read_bytes(), b"fixture")
             self.assertEqual(list(root.parent.iterdir()), [root])
 
+    def test_install_verifies_version_and_cleans_staging(self):
+        name = "Colab-Bridge-Windows-x64.zip"
+        url = f"https://github.com/{bridge.REPO}/releases/download/v2.0.0/{name}"
+        buf = io.BytesIO()
+        with ZipFile(buf, "w") as archive:
+            archive.writestr("Colab-Bridge/Colab-Bridge.exe", b"fixture")
+            archive.writestr("Colab-Bridge/colab_t3.py", 'VERSION = "2.0.0"\n')
+        raw = buf.getvalue()
+        asset = {"name": name, "browser_download_url": url,
+                 "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
+        release = {"tag_name": "v2.0.0", "assets": [asset]}
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root, \
+                patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(bridge, "urlopen", side_effect=lambda *a, **k: io.BytesIO(raw)):
+            executable = bridge.install(release, root=Path(root))
+            self.assertEqual(executable, Path(root) / "2.0.0" / "Colab-Bridge" / "Colab-Bridge.exe")
+            self.assertTrue(executable.is_file())
+            self.assertEqual(list(Path(home).iterdir()), [])
+            with patch.object(bridge, "download", side_effect=AssertionError("download repeated")):
+                self.assertEqual(bridge.install(release, root=Path(root)), executable)
+
+    def test_install_rejects_wrong_package_version(self):
+        name = "Colab-Bridge-Windows-x64.zip"
+        url = f"https://github.com/{bridge.REPO}/releases/download/v2.0.0/{name}"
+        buf = io.BytesIO()
+        with ZipFile(buf, "w") as archive:
+            archive.writestr("Colab-Bridge/Colab-Bridge.exe", b"fixture")
+            archive.writestr("Colab-Bridge/colab_t3.py", 'VERSION = "1.0.0"\n')
+        raw = buf.getvalue()
+        asset = {"name": name, "browser_download_url": url,
+                 "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
+        release = {"tag_name": "v2.0.0", "assets": [asset]}
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root, \
+                patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(bridge, "urlopen", side_effect=lambda *a, **k: io.BytesIO(raw)):
+            with self.assertRaises(ValueError):
+                bridge.install(release, root=Path(root))
+            self.assertFalse((Path(root) / "2.0.0").exists())
+            self.assertEqual(list(Path(home).iterdir()), [])
+
+    def test_shortcuts_and_restart_script(self):
+        with tempfile.TemporaryDirectory() as folder:
+            link = Path(folder) / "Colab Bridge.lnk"
+            link.write_bytes(b"fixture")
+            executable = Path(folder) / "new" / "Colab-Bridge.exe"
+            with patch.object(bridge.subprocess, "run") as run:
+                bridge.update_shortcuts(executable, [link])
+            command = run.call_args.args[0]
+            self.assertEqual(command[:4], ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden"])
+            self.assertIn("TargetPath", command[-1])
+            self.assertIn(str(executable), command[-1])
+            self.assertEqual(command[-1].count("{"), command[-1].count("}"))
+            restart = bridge.restart_script(executable, 42)
+            self.assertIn("Wait-Process -Id 42", restart)
+            self.assertIn("Start-Process", restart)
+
     def test_usage(self):
         self.assertIn("5.0 h", bridge.usage("Current balance: 10 compute units\nUsage rate: 2.00/hr"))
         self.assertNotIn("h de saldo",bridge.usage("Current balance: 10\nUsage rate: 0.00/hr"))
