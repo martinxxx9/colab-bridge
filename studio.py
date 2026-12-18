@@ -30,13 +30,26 @@ PY = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(s
 
 # nombre (EN), nombre (ES), VRAM, valor para --gpu
 GPU_OPTIONS = [
-    ("A100, H100 & G4", "A100, H100 y G4", "40–96 GB", cli.DEFAULT_GPU),
+    ("A100, H100 & G4", "A100, H100 y G4", "40-96 GB", cli.DEFAULT_GPU),
     ("A100", "A100", "40 / 80 GB", "A100"),
     ("H100", "H100", "80 GB", "H100"),
     ("G4", "G4", "96 GB", "G4"),
     ("L4", "L4", "24 GB", "L4"),
     ("T4", "T4", "16 GB", "T4"),
 ]
+# Nombre real informado por la VM -> indice en GPU_OPTIONS.
+GPU_NAME_MATCHERS = (
+    ("A100", 1), ("H100", 2), ("H200", 2), ("G4", 3), ("RTX PRO 6000", 3),
+    ("L4", 4), ("T4", 5),
+)
+
+
+def gpu_index_for_name(name):
+    text = str(name or "").upper()
+    for needle, index in GPU_NAME_MATCHERS:
+        if needle in text:
+            return index
+    return None
 CATEGORIES = [
     ("All", "Todos", "Todos"),
     ("Coding", "Programación", "Programación"),
@@ -619,8 +632,8 @@ class Studio(QWidget):
         self.log.setReadOnly(True)
         self.log.setFixedHeight(150)
         self.log.document().setMaximumBlockCount(1500)
-        self.log.setPlaceholderText(self.t("Output from the Colab Bridge CLI will appear here.",
-                                           "Aquí aparecerá la salida del CLI de Colab Bridge."))
+        self.log.setPlaceholderText(self.t("CLI output appears here.",
+                                           "Aquí aparece la salida del CLI."))
         cl.addWidget(self.log)
         self.console.hide()
         self.layout_.addWidget(self.console)
@@ -780,8 +793,8 @@ class Studio(QWidget):
         self.options.setText(self.t("Options  ▾", "Opciones  ▾"))
         self.copy_log_btn.setText(self.t("Copy", "Copiar"))
         self.clear_log_btn.setText(self.t("Clear", "Limpiar"))
-        self.log.setPlaceholderText(self.t("Output from the Colab Bridge CLI will appear here.",
-                                           "Aquí aparecerá la salida del CLI de Colab Bridge."))
+        self.log.setPlaceholderText(self.t("CLI output appears here.",
+                                           "Aquí aparece la salida del CLI."))
         self.build_menu()
         self.show_page(self.page)
         if self.job:
@@ -1120,8 +1133,8 @@ class Studio(QWidget):
                 self.set_reserved(False)
                 if reason == "after_failure":
                     self.alert.hide()
-                self.hint.setText(self.t("Could not check Colab sessions. Open Options → Status to verify.",
-                                         "No se pudieron consultar las sesiones de Colab. Abre Opciones → Estado para comprobarlo."))
+                self.hint.setText(self.t("Could not check sessions. Open Options → Status.",
+                                         "No se pudieron consultar las sesiones. Abre Opciones → Estado."))
             return
         active = self.session in sessions
         if active:
@@ -1129,8 +1142,9 @@ class Studio(QWidget):
             if not self.info:
                 self.alert.hide()
                 self.hint.setText(self.t(
-                    f"A Colab VM '{self.session}' seems active. Click Find GPU to reuse it or Release GPU to stop it.",
-                    f"Parece haber una VM '{self.session}' activa en Colab. Pulsa Buscar GPU para reutilizarla o Liberar GPU para detenerla."))
+                    f"VM '{self.session}' active. Find GPU reuses it; Release GPU stops it.",
+                    f"VM '{self.session}' activa. Buscar GPU la reutiliza; Liberar GPU la detiene.",
+                    f"VM '{self.session}' activa. Buscar GPU reutilízaa; Liberar GPU deteráa."))
         else:
             if not self.info:
                 self.set_reserved(False)
@@ -1191,8 +1205,8 @@ class Studio(QWidget):
         return [(self.t(g[0], g[1]), g[2], g[3]) for g in GPU_OPTIONS]
 
     def intro_hint(self):
-        return self.t("First time: connect your Google account. You will need Colab compute units.",
-                      "Primera vez: conecta tu cuenta de Google. Necesitarás saldo de Colab.")
+        return self.t("Connect Google. Colab units required.",
+                      "Conecta Google. Necesitas saldo de Colab.")
 
     def show_page(self, page):
         self.serial += 1
@@ -1227,8 +1241,8 @@ class Studio(QWidget):
         header.addWidget(label([self.t("Choose your GPU", "Elige tu gráfica"),
                                 self.t("Choose a model", "Elige un modelo"),
                                 self.t("Your session", "Tu sesión")][page], "title"))
-        self.subtitle = label(self.t("Choose a GPU or let Colab try several in order.",
-                                     "Elige una GPU o deja que Colab pruebe varias en orden."), "small", True)
+        self.subtitle = label(self.t("Pick a GPU or try several in order.",
+                                     "Elige una GPU o prueba varias en orden."), "small", True)
         header.addWidget(self.subtitle)
         top = QHBoxLayout()
         top.setSpacing(18)
@@ -1301,21 +1315,19 @@ class Studio(QWidget):
         self.drive = QCheckBox(self.t("Keep models in Google Drive", "Conservar modelos en Google Drive"))
         self.drive.setChecked(bool(getattr(self, "use_drive", False)))
         self.drive.setToolTip(self.t(
-            "Optional cache only. Models are downloaded to the temporary Colab VM by default. "
-            "Enable this to keep them in MyDrive/ColabBridge/models for future sessions; you will authorize access in the browser.",
-            "Caché opcional. Por defecto, los modelos se descargan en la VM temporal de Colab. "
-            "Actívalo solo para conservarlos en MyDrive/ColabBridge/models entre sesiones; autorizarás el acceso en el navegador."))
+            "Optional cache in MyDrive/ColabBridge/models.",
+            "Caché opcional en MyDrive/ColabBridge/models."))
         l.addWidget(self.drive)
-        note = (self.t(f"The session uses units from the moment it is assigned. If the session '{self.session}' already exists, it will be reused.",
-                       f"La sesión consume unidades desde la asignación. Si ya existe la sesión {self.session}, se reutilizará.",
-                       f"A sesión consume unidades desde a asignación. Se xa existe a sesión {self.session}, reutilizarase."))
+        note = (self.t(f"Session '{self.session}' uses units once assigned; reused if it already exists.",
+                       f"La sesión {self.session} consume unidades al asignarse; se reutiliza si ya existe.",
+                       f"A sesión {self.session} consume unidades ao asignarse; reutilízase se xa existe."))
         self.session_note = label(note, "small", True)
         l.addWidget(self.session_note)
         self.automatic = QCheckBox(self.t("Auto-install the suggested model", "Instalar solo el modelo sugerido"))
         self.automatic.setChecked(bool(getattr(self, "install_auto", False)))
         self.automatic.setToolTip(self.t(
-            "Skips the model screen and installs the first compatible model for the detected VRAM.",
-            "Omite la pantalla de modelo e instala el primer modelo compatible con la VRAM detectada."))
+            "Installs the first compatible model directly.",
+            "Instala directamente el primer modelo compatible."))
         l.addWidget(self.automatic)
         self.box.addWidget(opt)
         self.hint.setText(self.intro_hint())
@@ -1328,12 +1340,24 @@ class Studio(QWidget):
             t.setChecked(i == n)
         name = self.gpu_options()[n][0]
         if n == 0:
-            self.subtitle.setText(self.t("A100, H100 and G4 will be tried in that order. You will receive a single GPU.",
-                                         "Se probarán A100, H100 y G4 en ese orden. Recibirás una sola GPU."))
+            self.subtitle.setText(self.t("Tries A100, H100 and G4 in order.",
+                                         "Prueba A100, H100 y G4 en orden."))
         else:
-            self.subtitle.setText(self.t(f"A {name} will be requested. We will check the real VRAM before installing.",
-                                         f"Solicitarás una {name}. Comprobaremos la VRAM real antes de instalar.",
-                                         f"Solicitarase unha {name}. Comprobaremos a VRAM real antes de instalar."))
+            self.subtitle.setText(self.t(f"Requests {name}; real VRAM is checked.",
+                                         f"Solicita {name}; se comprueba la VRAM real.",
+                                         f"Solicita {name}; compróbase a VRAM real."))
+
+    def sync_gpu_from_info(self, info):
+        """Alinea la seleccion del menu con la GPU real asignada por Colab."""
+        index = gpu_index_for_name((info or {}).get("gpu_name"))
+        if index is None or not (0 <= index < len(GPU_OPTIONS)):
+            return
+        self.gpu = index
+        self.prefs.setValue("gpu", GPU_OPTIONS[index][3])
+        self.prefs.sync()
+        for i, tile in enumerate(getattr(self, "tiles", [])):
+            if hasattr(tile, "setChecked"):
+                tile.setChecked(i == index)
 
     def set_searching_gpu(self, value):
         """Marca en las tarjetas la GPU que se esta solicitando ahora mismo."""
@@ -1350,7 +1374,7 @@ class Studio(QWidget):
         self.selected = None
         self.remote = None
         self.subtitle.setText(f"{self.info['gpu_name']}   ·   {self.available():.1f} GiB " +
-                              self.t("to choose a model (estimate)", "para elegir modelo (estimación)"))
+                              self.t("estimated", "estimados"))
         self.quant = Select(["Q4_K_M", "Q6_K"], self.t("Quantization", "Cuantización"))
         self.context = Select(["Auto", "4096", "8192", "16384", "32768", "65536", "131072",
                                "262144", "524288", "1048576"],
@@ -1383,8 +1407,8 @@ class Studio(QWidget):
         filters.setColumnStretch(2, 0)
         self.box.addLayout(filters)
         self.query = QLineEdit()
-        self.query.setPlaceholderText(self.t("Search Hugging Face or paste a GGUF/Safetensors repository URL",
-                                             "Buscar en Hugging Face o pegar URL de repositorio GGUF/Safetensors"))
+        self.query.setPlaceholderText(self.t("Hugging Face search or GGUF/Safetensors repo URL",
+                                             "Buscar en Hugging Face o URL GGUF/Safetensors"))
         self.query.returnPressed.connect(self.lookup)
         more = button(self.t("More models", "Más modelos"), lambda: None)
         menu = QMenu(more)
@@ -1435,8 +1459,8 @@ class Studio(QWidget):
         if isinstance(data, str) or not data:
             self.remote = []
             self.refresh()
-            self.note.setText(self.t("No complete public GGUF or Safetensors model found. Check the search or your connection.",
-                                     "Sin modelo GGUF o Safetensors público completo. Revisa la búsqueda o la conexión."))
+            self.note.setText(self.t("No complete public model found. Check the search or connection.",
+                                     "Sin modelo público completo. Revisa la búsqueda o la conexión."))
             return
         self.remote = data
         self.refresh()
@@ -1460,11 +1484,11 @@ class Studio(QWidget):
         self.hint.setText(self.t("Select a model that fits in the GPU.", "Selecciona un modelo que quepa en la GPU."))
         self.quant.setEnabled(not self.remote and self.backend.currentData() in ("auto", "llamacpp"))
         self.category.setEnabled(not self.remote)
-        self.note.setText(self.t("Memory estimate with weights, cache and margin. Compatibility is tested during installation.",
-                                 "Estimación de memoria con pesos, caché y margen. La compatibilidad se prueba al instalar.")
+        self.note.setText(self.t("Estimated VRAM with cache and margin. Compatibility is checked on install.",
+                                 "VRAM estimada con caché y margen. Compatibilidad comprobada al instalar.")
                          if not self.remote else
-                         self.t("External results, unverified. Public GGUF or Safetensors repos; unknown architectures are shown incompatible. Check the license before installing.",
-                                "Resultados externos sin validar. Repositorios GGUF o Safetensors públicos; las arquitecturas desconocidas se muestran incompatibles. Revisa la licencia antes de instalar."))
+                         self.t("External results, unverified. Unknown architectures are incompatible. Check the license.",
+                                "Resultados externos sin validar. Arquitecturas desconocidas incompatibles. Revisa la licencia."))
         browsing_repos = bool(self.remote and isinstance(self.remote[0], str))
         self.fits_only.setEnabled(not browsing_repos)
         if browsing_repos:
@@ -1523,8 +1547,8 @@ class Studio(QWidget):
                 self.choose(*first)
             if not any(tile.isEnabled() for tile in self.tiles):
                 self.hint.setText(self.t(
-                    "No model fits these settings. Try Auto context, a smaller model or another category.",
-                    "Ningún modelo cabe con estos ajustes. Prueba el contexto Auto, un modelo más pequeño u otra categoría."))
+                    "No model fits. Try Auto context, a smaller model or another category.",
+                    "Ningún modelo cabe. Prueba Auto, uno menor u otra categoría."))
         self.reflow()
 
     def model_details(self, model, ctx):
@@ -1655,8 +1679,8 @@ class Studio(QWidget):
             self.action.setText(self.t("Copy API URL", "Copiar URL de la API"))
         else:
             ok_text = (self.t("OpenCode recognises the model.", "OpenCode reconoce el modelo.") if "OpenCode reconoce" in self.buffer
-                       else self.t("Settings saved. OpenCode has not confirmed the model yet.",
-                                   "Configuración guardada. OpenCode aún no ha confirmado el modelo."))
+                       else self.t("Saved; OpenCode has not confirmed it yet.",
+                                   "Guardado; OpenCode aún no lo confirma."))
             l.addWidget(label(ok_text, "small", True))
         self.connection = st
         l.addWidget(label(self.t("Model  ", "Modelo  ") + st.get("resolved_model_id", st.get("alias", "")), "small", True))
@@ -1666,9 +1690,9 @@ class Studio(QWidget):
         l.addLayout(row(button(self.t("Change model", "Cambiar modelo"), lambda: self.show_page(1)),
                         button(self.t("Refresh data", "Actualizar datos"), self.poll), None))
         self.box.addWidget(card)
-        self.hardware = label(self.t("Checking temperature and usage…", "Consultando temperatura y uso…"), "small", True)
+        self.hardware = label(self.t("Checking GPU usage…", "Consultando uso de GPU…"), "small", True)
         l.addWidget(self.hardware)
-        self.cost = label(self.t("Account usage pending", "Consumo de la cuenta pendiente"), "small", True)
+        self.cost = label(self.t("Usage pending", "Consumo pendiente"), "small", True)
         l.addWidget(self.cost)
         self.box.addWidget(label(bridge.client_text(self.client, self.lang), "small", True))
         extra_buttons = [button(self.t("Test chat", "Probar chat"), self.chat),
@@ -1676,15 +1700,15 @@ class Studio(QWidget):
         if not self.api_only and self.client == "OpenCode":
             extra_buttons.append(button(self.t("Copy test command", "Copiar comando de prueba"), self.copy_test))
         self.box.addLayout(row(*extra_buttons, None))
-        self.hint.setText(self.t("In T3 Code, refresh OpenCode in Settings → Providers and select the Colab model.",
-                                 "En T3 Code, actualiza OpenCode en Settings → Providers y selecciona el modelo de Colab."))
+        self.hint.setText(self.t("T3 Code: Settings → Providers → refresh OpenCode → pick Colab.",
+                                 "T3 Code: Settings → Providers → actualiza OpenCode → elige Colab."))
         if self.api_only:
-            self.hint.setText(self.t("Paste the base URL, the model and the key into your local client. OpenCode is left untouched.",
-                                     "Pega la URL base, el modelo y la clave en tu cliente local. OpenCode queda sin cambios."))
+            self.hint.setText(self.t("Paste URL, model and key into your client. OpenCode is untouched.",
+                                     "Pega URL, modelo y clave en tu cliente. OpenCode no cambia."))
         elif self.client == "OpenCode":
             self.action.setText(self.t("Open OpenCode", "Abrir OpenCode"))
-            self.hint.setText(self.t("Choose your project folder. In OpenCode type /models and select Colab.",
-                                     "Elige la carpeta de tu proyecto. En OpenCode escribe /models y selecciona Colab."))
+            self.hint.setText(self.t("Open your project, run opencode and pick Colab via /models.",
+                                     "Abre tu proyecto, ejecuta opencode y elige Colab con /models."))
         self.poll()
 
     def copy_field(self, field):
@@ -1791,7 +1815,7 @@ class Studio(QWidget):
             self.job_time.setText(f"{elapsed // 60:02}:{elapsed % 60:02}")
         elif self.page == 2 and hasattr(self, "elapsed"):
             secs = int(time.monotonic() - (self.started or time.monotonic()))
-            self.elapsed.setText(f"{self.t('Time since detection', 'Tiempo desde la detección')}   {secs // 3600:02}:{secs // 60 % 60:02}:{secs % 60:02}    ·    {self.speed_text()}")
+            self.elapsed.setText(f"{self.t('Elapsed', 'Tiempo')}   {secs // 3600:02}:{secs // 60 % 60:02}:{secs % 60:02}    ·    {self.speed_text()}")
         if self.page in (1, 2) and time.monotonic() >= self.next_poll:
             self.poll()
 
@@ -1845,8 +1869,7 @@ class Studio(QWidget):
 
     def copy_test(self):
         QApplication.clipboard().setText('opencode run -m colab/' + self.connection["alias"] + ' "Calculate 17 times 3"')
-        self.hint.setText(self.t("Command copied. Run it in a terminal inside your project.",
-                                 "Comando copiado. Ejecútalo en una terminal del proyecto."))
+        self.hint.setText(self.t("Command copied.", "Comando copiado."))
 
     def open_opencode(self):
         exe = shutil.which("opencode")
@@ -2124,6 +2147,7 @@ class Studio(QWidget):
                                   "No se pudo leer la GPU. Comprueba la sesión o libérala."))
                 return
             self.info = json.loads(rows[-1])
+            self.sync_gpu_from_info(self.info)
             self.update_vm(self.info)
             self.started = time.monotonic()
             self.show_page(1)

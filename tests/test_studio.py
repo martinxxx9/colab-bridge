@@ -53,6 +53,53 @@ class Logic(unittest.TestCase):
             time_mock.sleep.assert_called_once_with(75)
             secrets_mock.randbelow.assert_called_once_with(31)
 
+    def test_gpu_failure_classification(self):
+        self.assertEqual(cli._gpu_failure_kind("HTTP 400"), "quota")
+        self.assertEqual(cli._gpu_failure_kind("[colab] Backend rejected accelerator 'A100'."), "quota")
+        self.assertEqual(cli._gpu_failure_kind("HTTP 401"), "auth")
+        self.assertEqual(cli._gpu_failure_kind("HTTP 403"), "auth")
+        self.assertEqual(cli._gpu_failure_kind("HTTP 412"), "limit")
+        self.assertEqual(cli._gpu_failure_kind("HTTP 503"), "capacity")
+        self.assertEqual(cli._gpu_failure_kind("requests.exceptions.ReadTimeout"), "capacity")
+        self.assertEqual(cli._gpu_failure_kind("error raro"), "other")
+
+    def test_portable_auth_fails_fast_without_retry(self):
+        with patch.object(cli, "emit"), \
+             patch.object(cli, "colab_exe", return_value=Path("colab.exe")), \
+             patch.object(cli, "colab_command", return_value=["colab"]), \
+             patch.object(cli, "run_stream", return_value=(1, "HTTP 401")), \
+             patch.object(cli, "time") as time_mock:
+            time_mock.monotonic.return_value = 0
+            with self.assertRaises(cli.ToolError) as error:
+                cli.portable_grab("test", "A100,H100", 60, "3h", False)
+            self.assertIn("login", str(error.exception))
+            time_mock.sleep.assert_not_called()
+
+    def test_portable_quota_exhausted_fails_fast(self):
+        with patch.object(cli, "emit"), \
+             patch.object(cli, "colab_exe", return_value=Path("colab.exe")), \
+             patch.object(cli, "colab_command", return_value=["colab"]), \
+             patch.object(cli, "run_stream", return_value=(1, "HTTP 400")), \
+             patch.object(cli, "time") as time_mock:
+            time_mock.monotonic.return_value = 0
+            with self.assertRaises(cli.ToolError) as error:
+                cli.portable_grab("test", "A100", 60, "3h", False)
+            self.assertIn("Ninguna GPU", str(error.exception))
+            time_mock.sleep.assert_not_called()
+
+    def test_portable_backoff_grows_after_consecutive_rounds(self):
+        with patch.object(cli, "emit"), \
+             patch.object(cli, "colab_exe", return_value=Path("colab.exe")), \
+             patch.object(cli, "colab_command", return_value=["colab"]), \
+             patch.object(cli, "run_stream", side_effect=[
+                 (1, "HTTP 503"), (1, "HTTP 412"), (0, "ok")]), \
+             patch.object(cli, "secrets") as secrets_mock, patch.object(cli, "time") as time_mock:
+            time_mock.monotonic.side_effect = [0, 0, 50, 200, 300]
+            secrets_mock.randbelow.side_effect = [15, 0]
+            self.assertEqual(cli.portable_grab("test", "A100", 60, "3h", False), "A100")
+            self.assertEqual([call.args[0] for call in time_mock.sleep.call_args_list], [75, 120])
+            self.assertEqual([call.args[0] for call in secrets_mock.randbelow.call_args_list], [31, 61])
+
     def test_fit(self):
         q = next(models.catalog("Q4_K_M"))
         self.assertEqual(q.context(39, True), 32768)
@@ -631,6 +678,25 @@ class Desktop(unittest.TestCase):
         w.done(0)
         self.assertEqual(w.page, 0)
         self.assertFalse(w.release.isEnabled())
+
+    def test_received_gpu_updates_menu_selection(self):
+        w = self.w
+        w.install_auto = False
+        w.pick(3)  # Se pidio G4.
+        w.prefs.setValue("gpu", "G4")
+        w.job = "reserve"
+        w.buffer = 'GPU_INFO={"gpu_name":"Tesla T4","vram_gib":15,"free_gib":14}\n'
+        w.done(0)
+        self.assertEqual(w.page, 1)
+        self.assertTrue(w.info["gpu_name"].startswith("Tesla T4"))
+        self.assertEqual(w.gpu, 5)
+        self.assertEqual(w.prefs.value("gpu"), "T4")
+        w.show_page(0)
+        self.assertEqual(w.gpu, 5)
+        self.assertTrue(w.tiles[5].isChecked())
+        self.assertTrue(w.alert.isHidden())
+        self.assertEqual(studio.gpu_index_for_name("NVIDIA RTX PRO 6000 Blackwell"), 3)
+        self.assertIsNone(studio.gpu_index_for_name("GPU desconocida"))
 
     def test_process(self):
         w = self.w

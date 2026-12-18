@@ -119,7 +119,7 @@ Both examples prompt for the model ID and key interactively and send an arithmet
 
 The dashboard queries VRAM, temperature, and usage when the GPU exposes them. The speed reflects the last measured generation. **Test chat** sends messages to the model and keeps up to six exchanges in memory for context. The balance and rate belong to the entire account. Estimated hours depend on current usage and do not guarantee the VM's duration.
 
-On startup, the assistant checks whether it can recover the previous model. If the server is still running and SSH drops, it tries to reconnect without requesting another machine. The Colab session is named `colab-bridge` by default. The **Release GPU** button is enabled only when a VM is actually in use: `colab sessions` is queried at startup and, after canceling a search, it checks whether the VM was actually created. The red **Cancel search** button stops the local wait and checks the real session status. While a search is running, the selected GPU card stays highlighted and the card currently being requested shows a **SEARCHING…** marker. GPU capacity requests repeat in rounds every 60–90 seconds (60 s base plus up to 50 % random jitter); 60 s is the courtesy floor set by `colab-grab` and the app never goes below it. During the search **Options** remains available for theme, language, catalog, and update checks; direct CLI actions (Status, Logs, etc.) are disabled until the job ends.
+On startup, the assistant checks whether it can recover the previous model. If the server is still running and SSH drops, it tries to reconnect without requesting another machine. The Colab session is named `colab-bridge` by default. The **Release GPU** button is enabled only when a VM is actually in use: `colab sessions` is queried at startup and, after canceling a search, it checks whether the VM was actually created. The red **Cancel search** button stops the local wait and checks the real session status. While a search is running, the selected GPU card stays highlighted and the card currently being requested shows a **SEARCHING…** marker. GPU capacity requests repeat in rounds starting at 60–90 seconds (60 s base plus up to 50 % random jitter); after consecutive failed rounds the wait backs off up to 10 minutes. 60 s is the courtesy floor set by `colab-grab` and the app never goes below it. A definitive account/quota error (HTTP 400/401/403) drops that GPU or stops immediately instead of retrying; temporary capacity, timeout, and session-limit errors (HTTP 412/502/503/504) keep the round search. If Colab assigns a different GPU than requested, the app accepts it and updates the GPU selection to the one actually received. During the search **Options** remains available for theme, language, catalog, and update checks; direct CLI actions (Status, Logs, etc.) are disabled until the job ends.
 
 **Model details** shows the full filename, repository, context limit and estimated VRAM, even for models that do not fit. **More models** lists 11 additional repositories. Available GGUF variants are fetched from Hugging Face when selected. Check the license and compatibility before installation.
 
@@ -137,7 +137,7 @@ On startup, GitHub is queried to update the catalog and check for new versions. 
 
 ## Development
 
-From a clean copy of the repository on Windows x64 with Python 3.12 and Git Bash, run in PowerShell:
+From a clean copy of the repository on Windows x64 with Python 3.12, run in PowerShell:
 
 ```powershell
 py -3.12 -m venv .venv
