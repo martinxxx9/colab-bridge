@@ -167,6 +167,9 @@ class Desktop(unittest.TestCase):
         self.w.poll = Mock()
         self.w.show()
         self.addCleanup(self.w.hide)
+        sound = patch.object(studio, "notification_sound")
+        self.notify_sound = sound.start()
+        self.addCleanup(sound.stop)
 
     def test_live_progress(self):
         w = self.w
@@ -678,6 +681,44 @@ class Desktop(unittest.TestCase):
         w.done(0)
         self.assertEqual(w.page, 0)
         self.assertFalse(w.release.isEnabled())
+
+    def test_gpu_found_notification(self):
+        w = self.w
+        w.install_auto = False
+        w.job = "reserve"
+        w.buffer = 'GPU_INFO={"gpu_name":"Tesla T4","vram_gib":15,"free_gib":14}\n'
+        with patch.object(studio.QApplication, "alert") as alert:
+            w.done(0)
+        self.notify_sound.assert_called_once()
+        alert.assert_called_once()
+        self.assertIn("GPU found", w.hint.text())
+        self.assertIn("Tesla T4", w.hint.text())
+        w.set_language("es")
+        w.notify_gpu_found({"gpu_name": "Tesla T4"})
+        self.assertIn("GPU encontrada", w.hint.text())
+        w.set_language("en")
+        # Se puede desactivar desde Opciones y la preferencia se conserva.
+        actions = {a.text(): a for a in w.options_menu.actions() if a.text()}
+        action = actions["Notify when GPU is found"]
+        self.assertTrue(action.isChecked())
+        action.trigger()
+        self.assertFalse(action.isChecked())
+        self.assertFalse(w.prefs.value("notify_gpu", True, type=bool))
+        self.notify_sound.reset_mock()
+        w.show_page(0)
+        w.job = "reserve"
+        w.buffer = 'GPU_INFO={"gpu_name":"Tesla T4","vram_gib":15,"free_gib":14}\n'
+        with patch.object(studio.QApplication, "alert") as alert:
+            w.done(0)
+        self.notify_sound.assert_not_called()
+        alert.assert_not_called()
+        self.assertIn("GPU found", w.hint.text())
+        actions = {a.text(): a for a in w.options_menu.actions() if a.text()}
+        actions["Notify when GPU is found"].trigger()
+        self.assertTrue(w.prefs.value("notify_gpu", True, type=bool))
+        w.set_language("es")
+        actions = {a.text(): a for a in w.options_menu.actions() if a.text()}
+        self.assertIn("Avisar al encontrar GPU", actions)
 
     def test_received_gpu_updates_menu_selection(self):
         w = self.w
