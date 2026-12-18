@@ -71,3 +71,34 @@ class ModelTests(unittest.TestCase):
                              "General", 4, 48, 8192, "mmproj.gguf")
         self.assertEqual(model.context(16, vision=True), 8192)
         self.assertEqual(model.context(16, vision=True, requested=32768), 0)
+
+    def test_muse_glimmer_catalog_entry(self):
+        q4 = [m for m in models.catalog("Q4_K_M")
+              if m.repo == "meta-models/Muse-Glimmer-1.5-30B-GGUF"]
+        self.assertEqual(len(q4), 1)
+        model = q4[0]
+        self.assertEqual(model.category, "General")
+        self.assertEqual(model.file, "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+        self.assertEqual(model.projection, "")
+        self.assertEqual(model.kv, 13)
+        self.assertEqual(model.limit, 1048576)
+        self.assertEqual(model.context(22.5), 131072)
+        self.assertEqual(model.context(15), 0)
+        args = cli.build_parser().parse_args(model.args(131072, True))
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["model_file"], "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+        self.assertEqual(opts["mmproj_file"], "")
+        q6 = [m for m in models.catalog("Q6_K")
+              if m.repo == "meta-models/Muse-Glimmer-1.5-30B-GGUF"]
+        self.assertEqual(q6, [])
+
+    def test_dflash_drafter_filtered_from_gguf_search(self):
+        siblings = [
+            {"rfilename": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 2 * 2**20},
+            {"rfilename": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "size": 2 * 2**20},
+            {"rfilename": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 2 * 2**20},
+            {"rfilename": "sub/dflash-draft.gguf", "size": 2 * 2**20},
+        ]
+        with patch.object(models, "hf_json", return_value={"siblings": siblings}):
+            found = models.search("meta-models/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual([m.file for m in found], ["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"])

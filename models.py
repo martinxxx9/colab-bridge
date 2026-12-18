@@ -213,7 +213,7 @@ def _gguf_results(repo, siblings):
     standalone = []
     for item in items:
         f = item["rfilename"]
-        if re.search("mmproj", f, re.I):
+        if re.search("mmproj", f, re.I) or re.search(r"(?:^|/)dflash-", f, re.I):
             continue
         match = GGUF_SHARD_RE.fullmatch(f)
         if match:
