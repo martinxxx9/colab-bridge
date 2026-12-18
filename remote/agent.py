@@ -390,7 +390,7 @@ def resolve_context(params, gpu):
     """Contexto pedido o automatico segun VRAM (A100 40GB -> 32768; 80GB -> 131072)."""
     model_file = str(params.get("model_file") or "")
     vram_mib = int(gpu["vram_mib"])
-    if "qwen4-35b" in model_file.lower() and vram_mib < 30000:
+    if "qwen4-35b-a3b-cyber" in model_file.lower() and vram_mib < 30000:
         raise RuntimeError(
             f"VRAM insuficiente ({vram_mib} MiB) para {model_file}. "
             "Se necesita una A100 de 40 GB u 80 GB."
@@ -782,6 +782,20 @@ def serve_command(backend, model, alias, port, api_key, context):
 # llama-server
 # ---------------------------------------------------------------------------
 
+def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias):
+    cmd = [str(server), "-m", str(model_paths[0])]
+    for shard in model_paths[1:]:
+        cmd += ["--shard", str(shard)]
+    if mmproj_path is not None:
+        cmd += ["--mmproj", str(mmproj_path)]
+    return cmd + [
+        "-ngl", "99", "-c", str(context), "--parallel", "1", "--jinja",
+        "--no-webui", "--host", "127.0.0.1", "--port", str(port),
+        "--alias", alias, "--api-key", api_key,
+        "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0",
+    ]
+
+
 def expected_config(params, context):
     cfg = {
         "repo": params.get("repo", ""),
@@ -800,6 +814,8 @@ def expected_config(params, context):
             "architecture": str(params.get("architecture") or ""),
             "model_files": [str(f) for f in params.get("model_files") or []],
         })
+    elif params.get("model_files"):
+        cfg["model_files"] = [str(f) for f in params["model_files"]]
     return cfg
 
 
@@ -914,6 +930,8 @@ def action_bootstrap(params):
 
     # 3) Espacio en disco antes de descargar nada.
     free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
+    gguf_files = [cfg["model_file"]] + [f for f in cfg.get("model_files") or []
+                                       if f != cfg["model_file"]]
     if safetensors:
         model_cached = safetensors_cached(MODELS / cfg["repo"], cfg.get("model_files") or [])
         download = float(params.get("download_gib") or params.get("size_gib") or 0)
@@ -921,8 +939,10 @@ def action_bootstrap(params):
         motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
         needed = motor_space + (2.0 if model_cached else download + 2.0)
     else:
-        model_cached = (MODELS / cfg["repo"] / cfg["model_file"]).is_file()
-        needed = 8.0 if model_cached else float(params.get("size_gib") or 34) + 8.0
+        model_cached = all((MODELS / cfg["repo"] / f).is_file()
+                           and (MODELS / cfg["repo"] / f).stat().st_size > 0 for f in gguf_files)
+        download = float(params.get("download_gib") or params.get("size_gib") or 34)
+        needed = 8.0 if model_cached else download + 8.0
     if free / 1024**3 < needed:
         raise RuntimeError(
             f"Poco espacio en disco: {free / 1024**3:.1f} GiB libres; se necesitan "
@@ -942,17 +962,10 @@ def action_bootstrap(params):
         start_label = "Iniciando vLLM..."
     else:
         server, tag_dir, env = ensure_llama(cfg["llama_tag"])
-        model_path = ensure_model(params["repo"], cfg["model_file"])
+        model_paths = [ensure_model(params["repo"], filename) for filename in gguf_files]
+        model_path = model_paths[0]
         mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None
-        cmd = [str(server), "-m", str(model_path)]
-        if mmproj_path is not None:
-            cmd += ["--mmproj", str(mmproj_path)]
-        cmd += [
-            "-ngl", "99", "-c", str(context), "--parallel", "1", "--jinja",
-            "--no-webui", "--host", "127.0.0.1", "--port", str(port),
-            "--alias", alias, "--api-key", api_key,
-            "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0",
-        ]
+        cmd = gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias)
         start_label = "Iniciando llama-server..."
 
     if port_in_use(port):
