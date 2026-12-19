@@ -346,13 +346,16 @@ class TestSecureRotation(unittest.TestCase):
             ["--secure"], prev,
             [{}, {ct.DEFAULT_SESSION: {"hardware": "A100"}}],
             [self._ok_result("new-key")], save_state=mock.Mock())
-        ct.cmd_up(args)
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_pc_token_123"}):
+            ct.cmd_up(args)
         params = ct.run_remote.call_args.args[2]
         self.assertTrue(params["rotate_key"])
         self.assertNotIn("api_key", params)
+        self.assertEqual(params["hf_token"], "hf_pc_token_123")
         save = ct.save_state
         self.assertNotIn("api_key", save.call_args_list[0].args[0])
         self.assertEqual(save.call_args_list[-1].args[0]["api_key"], "new-key")
+        self.assertNotIn("hf_pc_token_123", json.dumps([c.args[0] for c in save.call_args_list]))
 
     def test_failed_bootstrap_does_not_overwrite_keyring(self):
         vault = mock.Mock()

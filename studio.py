@@ -1916,7 +1916,11 @@ class Studio(QWidget):
 
     @staticmethod
     def mask_log(text, secrets=()):
-        redacted = backends.redact(text, secrets)
+        values = list(secrets)
+        token = models.hf_token()
+        if token:
+            values.append(token)
+        redacted = backends.redact(text, values)
         return re.sub(r"https://accounts\.google\.com/\S+", "[Google OAuth]", redacted)
 
     def _insert_log_lines(self, lines):
@@ -2742,6 +2746,9 @@ class Studio(QWidget):
                              (self.t("   ·   Vision", "   ·   Visión")
                               if (m.projection or m.vision) and self.vision.isChecked() else "") +
                              (self.t("   ·   Limited", "   ·   Limitado") if state == "limited" else ""))
+                if m.gated:
+                    badge += self.t("   ·   Gated (HF token)", "   ·   Gated (token HF)",
+                                    "   ·   Gated (token HF)")
                 is_previous = bool(previous and ctx and
                                    getattr(previous[0], "repo", None) == m.repo and
                                    getattr(previous[0], "file", None) == m.file)
@@ -2751,8 +2758,10 @@ class Studio(QWidget):
                         badge = self.t("Suggested   ·   ", "Sugerido   ·   ") + badge
                 if is_previous:
                     chosen = (len(self.tiles), m, ctx)
-                t = Tile(m.name, f"{m.size:.2f} GiB   ·   {self.category_label(m.category)}"
-                                 f"   ·   {m.format_label}   ·   {m.backend_label}", badge=badge)
+                detail = f"{m.size:.2f} GiB   ·   {self.category_label(m.category)}   ·   {m.format_label}   ·   {m.backend_label}"
+                if m.license:
+                    detail += f"   ·   {m.license}"
+                t = Tile(m.name, detail, badge=badge)
                 t.model_ref = (m.repo, m.file)
                 t.model_ctx = (m, ctx)
                 t.setEnabled(bool(ctx))
@@ -2773,17 +2782,17 @@ class Studio(QWidget):
                     "Ningún modelo cabe. Proba Auto, un modelo máis pequeno ou outra categoría."))
         self.reflow()
 
-    def model_details(self, model, ctx):
-        dialog = QDialog(self)
-        dialog.setWindowTitle(self.t("Model details", "Ficha del modelo"))
-        dialog.resize(min(560, self.width() - 40), 480)
-        layout = QVBoxLayout(dialog)
-        view = QTextBrowser()
-        view.setObjectName("guideBody")
+    def model_detail_fields(self, model, ctx):
         vision = bool((model.projection or model.vision) and self.vision.isChecked())
         fields = [
             ("Hugging Face", model.repo),
             (self.t("File", "Archivo"), model.file),
+            (self.t("License", "Licencia"), model.license or self.t(
+                "Not specified", "Sin especificar", "Sen especificar")),
+            (self.t("Access", "Acceso"), self.t(
+                "Gated — requires Hugging Face token", "Gated — requiere token de Hugging Face",
+                "Gated — require token de Hugging Face") if model.gated else
+             self.t("Public", "Público", "Público")),
             (self.t("Weights", "Pesos"), f"{model.size:.2f} GiB"),
             (self.t("Profile context limit", "Límite de contexto del perfil"), f"{model.limit:,} tokens"),
             (self.t("Available VRAM", "VRAM disponible"), f"{self.available():.1f} GiB"),
@@ -2828,6 +2837,16 @@ class Studio(QWidget):
             fields.append((self.t("External profile", "Perfil externo"),
                            self.t("Estimated limits. Check compatibility and license.",
                                   "Límites estimados. Revisa la compatibilidad y la licencia.")))
+        return fields
+
+    def model_details(self, model, ctx):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.t("Model details", "Ficha del modelo"))
+        dialog.resize(min(560, self.width() - 40), 480)
+        layout = QVBoxLayout(dialog)
+        view = QTextBrowser()
+        view.setObjectName("guideBody")
+        fields = self.model_detail_fields(model, ctx)
         view.setHtml(f"<h2>{html.escape(model.name)}</h2>" + "".join(
             f"<p><b>{key}</b><br>{html.escape(value)}</p>" for key, value in fields))
         layout.addWidget(view)
@@ -2844,9 +2863,15 @@ class Studio(QWidget):
         self.selected = m, ctx
         for n, t in enumerate(self.tiles):
             t.setChecked(n == i)
-        self.hint.setText(f"{m.name}   ·   {m.format_label}   ·   {m.backend_label}   ·   "
-                          f"{m.memory(ctx, self.vision.isChecked()):.1f} GiB " +
-                          self.t("estimated with context", "estimados con contexto"))
+        hint = (f"{m.name}   ·   {m.format_label}   ·   {m.backend_label}   ·   "
+                f"{m.memory(ctx, self.vision.isChecked()):.1f} GiB " +
+                self.t("estimated with context", "estimados con contexto"))
+        if m.gated:
+            hint += "   ·   " + self.t(
+                "Gated model: set HF_TOKEN before installing",
+                "Modelo gated: define HF_TOKEN antes de instalar",
+                "Modelo gated: define HF_TOKEN antes de instalar")
+        self.hint.setText(hint)
         self.action.setEnabled(not self.job)
 
     def reflow(self, force=False):
@@ -3230,6 +3255,15 @@ class Studio(QWidget):
                                   "Este modelo ya no es compatible con el estado actual de la GPU.",
                                   "Este modelo xa non é compatible co estado actual da GPU."))
                 self.refresh()
+                return
+            if m.gated and not models.hf_token():
+                self.error(self.t(
+                    "This model is gated on Hugging Face. Set HF_TOKEN in the environment before "
+                    "launching Colab Bridge so it can be sent to the VM for the download.",
+                    "Este modelo es gated en Hugging Face. Define HF_TOKEN en el entorno antes de "
+                    "abrir Colab Bridge para enviarlo a la VM en la descarga.",
+                    "Este modelo é gated en Hugging Face. Define HF_TOKEN no contorno antes de "
+                    "abrir Colab Bridge para envialo á VM na descarga."))
                 return
             self.selected = (m, ctx)
             args = m.args(ctx, self.vision.isChecked())

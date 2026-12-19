@@ -565,6 +565,34 @@ class Desktop(unittest.TestCase):
         self.assertIn("Billing starts", content)
         self.assertNotIn("paste the code", content)
 
+    def test_gated_and_license_are_shown_everywhere_and_guarded(self):
+        w = self.w
+        w.info = {"gpu_name": "Tesla T4", "vram_gib": 15, "free_gib": 14}
+        model = models.Model(
+            "Gated Model", "org/gated-model", "gated.gguf", "General", 4, 48, 8192,
+            license="llama3.3", gated=True)
+        w.show_page(1)
+        w.remote = [model]
+        w.refresh()
+        tile = w.tiles[0]
+        self.assertIn("llama3.3", tile.detail)
+        self.assertIn("Gated", tile.badge)
+        fields = dict(w.model_detail_fields(model, 8192))
+        self.assertEqual(fields["License"], "llama3.3")
+        self.assertIn("Gated", fields["Access"])
+        with patch.object(w, "run") as run, \
+                patch.dict(os.environ, {"HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""}):
+            w.selected = (model, 8192)
+            w.next()
+        run.assert_not_called()
+        self.assertIn("HF_TOKEN", w.last_error)
+        with patch.object(w, "run") as run, \
+                patch.dict(os.environ, {"HF_TOKEN": "hf_test_secret_12345"}):
+            w.selected = (model, 8192)
+            w.next()
+        run.assert_called_once()
+        self.assertNotIn("hf_test_secret_12345", " ".join(map(str, run.call_args.args[0])))
+
     def test_galego(self):
         w = self.w
         w.set_language("gl")

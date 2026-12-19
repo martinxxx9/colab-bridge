@@ -488,6 +488,26 @@ class RemoteAgentTests(unittest.TestCase):
             self.assertEqual(hub.snapshot_download.call_args.kwargs["token"], "hf_secreto12345")
             self.assertNotIn("hf_secreto12345", output.getvalue())
 
+    def test_explicit_hf_token_from_params_reaches_download_without_env(self):
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.MODELS = Path(tmp)
+            hub = Mock()
+            def fake_snapshot(repo_id, local_dir, allow_patterns, **kwargs):
+                for name in allow_patterns:
+                    path = Path(local_dir) / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"x" * (2 * 1024 * 1024))
+            hub.snapshot_download.side_effect = fake_snapshot
+            agent.ensure_hf_hub = lambda: hub
+            agent.set_hf_download_token("hf_param_secret")
+            self.addCleanup(agent.set_hf_download_token, "")
+            with patch.dict(os.environ, {"HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""}):
+                agent.ensure_safetensors("org/gated", ["a.safetensors"], 0.01)
+            self.assertEqual(hub.snapshot_download.call_args.kwargs["token"], "hf_param_secret")
+            with self.assertRaises(RuntimeError):
+                agent.set_hf_download_token("token con espacio")
+
     def test_gguf_command_passes_additional_shards(self):
         cmd = self.agent.gguf_command(
             "llama-server", ["/models/main.gguf", "/models/ngram.gguf"],

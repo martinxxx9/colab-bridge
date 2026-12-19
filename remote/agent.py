@@ -123,6 +123,28 @@ LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # Utilidades
 # ---------------------------------------------------------------------------
 
+_HF_DOWNLOAD_TOKEN = ""
+
+
+def set_hf_download_token(value):
+    """Token explicito recibido del PC por PARAMS (nunca argv/estado/logs)."""
+    global _HF_DOWNLOAD_TOKEN
+    token = str(value or "").strip()
+    if token and (len(token) > 512
+                  or any(ch.isspace() or ord(ch) < 32 for ch in token)):
+        raise RuntimeError("Token de Hugging Face no valido.")
+    _HF_DOWNLOAD_TOKEN = token
+    remember_secrets(token)
+    return token
+
+
+def _hf_download_token():
+    if _HF_DOWNLOAD_TOKEN:
+        return _HF_DOWNLOAD_TOKEN
+    return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+            or "").strip()
+
+
 def remember_secrets(*values):
     for value in values:
         if value:
@@ -1500,7 +1522,7 @@ def ensure_model(repo, filename):
     if isinstance(hub, types.ModuleType):
         payload = {"mode": "gguf", "repo_id": str(repo), "filename": filename,
                    "local_dir": str(folder)}
-        token = os.environ.get("HF_TOKEN")
+        token = _hf_download_token()
         if token:
             payload["token"] = token
         _run_hf_download_worker(
@@ -1510,7 +1532,7 @@ def ensure_model(repo, filename):
         )
         path = folder / filename
     else:
-        token = os.environ.get("HF_TOKEN")
+        token = _hf_download_token()
         extra = {"token": token} if token else {}
         path = Path(hub.hf_hub_download(repo_id=str(repo), filename=filename,
                                         local_dir=str(folder), **extra))
@@ -1640,7 +1662,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
     if isinstance(hub, types.ModuleType):
         payload = {"mode": "snapshot", "repo_id": str(repo), "local_dir": str(folder),
                    "allow_patterns": files}
-        token = os.environ.get("HF_TOKEN")
+        token = _hf_download_token()
         if token:
             payload["token"] = token
         _run_hf_download_worker(
@@ -1649,7 +1671,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
             progress=progress, interval=5.0,
         )
     else:
-        token = os.environ.get("HF_TOKEN")
+        token = _hf_download_token()
         extra = {"token": token} if token else {}
         hub.snapshot_download(repo_id=str(repo), local_dir=str(folder),
                               allow_patterns=files, **extra)
@@ -2643,6 +2665,8 @@ def _wait_port_free(port, timeout=5.0):
 
 def action_bootstrap(params):
     global MODELS
+    if params.get("hf_token"):
+        set_hf_download_token(params.get("hf_token"))
     validate_bootstrap_params(params)
     if params.get("drive"):
         drive = Path("/content/drive/MyDrive")
@@ -3405,6 +3429,8 @@ def main():
     nonce = params.get("_nonce")
     if isinstance(params.get("api_key"), str) and params.get("api_key"):
         remember_secrets(params["api_key"])
+    if params.get("hf_token"):
+        set_hf_download_token(params.get("hf_token"))
     try:
         if action == "bootstrap":
             with action_lock():

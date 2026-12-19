@@ -2370,6 +2370,9 @@ def run_remote(agent_path, session, params, colab, timeout=0, echo=True, idle_ti
                 result = parsed
     if isinstance(result, dict) and result.get("api_key"):
         out = out.replace(str(result["api_key"]), "***")
+    token = remote_params.get("hf_token")
+    if isinstance(token, str) and token:
+        out = out.replace(token, "***")
     return rc, out, result
 
 
@@ -3495,6 +3498,12 @@ def _cmd_up_locked(args):
     if (previous.get("session") == session and previous.get("remote_instance_id")
             and not rotate_key and not opts.get("restart")):
         params["_expected_instance_id"] = previous.get("remote_instance_id")
+    # El token HF explicito viaja solo en memoria en PARAMS hasta la VM; nunca
+    # se guarda en el estado local, no va en argv ni se imprime en logs.
+    hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+                or "").strip()
+    if hf_token:
+        params["hf_token"] = hf_token
     emit("")
     motor = {"llamacpp": "llama.cpp + modelo GGUF",
              "vllm": "vLLM + modelo Safetensors",

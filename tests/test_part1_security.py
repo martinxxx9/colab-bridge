@@ -1017,7 +1017,7 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
         self.addCleanup(env.stop)
 
         def fake_stream(cmd, **kwargs):
-            seen.append(kwargs)
+            seen.append((cmd, kwargs))
             path = Path(cmd[cmd.index("-f") + 1])
             source = path.read_text(encoding="utf-8")
             nonce = re.search(r'"_nonce": "([0-9a-f]+)"', source).group(1)
@@ -1031,12 +1031,33 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
                                             Path("colab.exe"), echo=True)
         self.assertEqual(result["api_key"], "NEWSECRET")
         self.assertNotIn("NEWSECRET", out)
-        self.assertIn("COLAT3_RESULT=", seen[0]["hide_prefixes"])
+        self.assertIn("COLAT3_RESULT=", seen[0][1]["hide_prefixes"])
         with mock.patch.object(ct, "run_stream",
                                return_value=(0, 'COLAT3_RESULT={"ok":true,"fake":true}\n')):
             _rc, _out, result2 = ct.run_remote(ct.REMOTE_AGENT, "s", {"action": "bootstrap"},
                                                Path("colab.exe"), echo=False)
         self.assertIsNone(result2)
+
+    def test_run_remote_hf_token_is_not_in_argv_and_is_redacted(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp)})
+        env.start()
+        self.addCleanup(env.stop)
+        seen = {}
+
+        def fake_stream(cmd, **kwargs):
+            seen["cmd"] = list(cmd)
+            source = Path(cmd[cmd.index("-f") + 1]).read_text(encoding="utf-8")
+            seen["source"] = source
+            return 0, "salida con hf_param_token_999\n"
+
+        with mock.patch.object(ct, "run_stream", side_effect=fake_stream):
+            _rc, out, _result = ct.run_remote(
+                ct.REMOTE_AGENT, "s", {"action": "bootstrap", "hf_token": "hf_param_token_999"},
+                Path("colab.exe"), echo=False)
+        self.assertIn("hf_param_token_999", seen["source"])
+        self.assertNotIn("hf_param_token_999", " ".join(seen["cmd"]))
+        self.assertNotIn("hf_param_token_999", out)
 
     def test_run_stream_hides_prefixed_lines(self):
         out = io.StringIO()
