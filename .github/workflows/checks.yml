@@ -21,7 +21,6 @@ jobs:
     env:
       BRIDGE_OFFLINE: '1'
       QT_QPA_PLATFORM: offscreen
-      COLAB_T3_HOME: ${{ runner.temp }}/colab-bridge-test
       BRIDGE_REQUIRE_QT: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -51,6 +50,8 @@ jobs:
       - name: Audit pinned dependencies
         run: python -m pip_audit -r requirements-win.txt
       - name: Run offline test suite with coverage
+        env:
+          COLAB_T3_HOME: ${{ runner.temp }}/colab-bridge-test
         run: |
           python -m coverage run --include="studio.py,bridge.py,models.py,backends.py,colab_t3.py,galician.py,remote/agent.py" -m unittest discover -s tests -v
           python -m coverage report --show-missing --fail-under=60
