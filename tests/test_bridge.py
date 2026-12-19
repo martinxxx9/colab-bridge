@@ -36,7 +36,7 @@ def write_install(folder, version, manifest=False):
     return folder
 
 
-def package_bytes(version="2.0.0", manifest=False, include=None):
+def package_bytes(version="2.0.0", manifest=True, include=None):
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp) / "Colab-Bridge"
         write_install(folder, version, manifest=manifest)
@@ -125,9 +125,9 @@ class Features(unittest.TestCase):
     def test_broken_install_is_rejected_and_repaired(self):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
             home, root = Path(home), Path(root)
-            extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0")
+            extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0", manifest=True)
             # Falta runtime/pythonw.exe en una instalacion existente: no es valida.
-            broken = write_install(root / "2.0.0" / "Colab-Bridge", "2.0.0")
+            broken = write_install(root / "2.0.0" / "Colab-Bridge", "2.0.0", manifest=True)
             (broken / "runtime" / "pythonw.exe").unlink()
             self.assertFalse(bridge._valid_install(broken, "2.0.0"))
             with patch.object(bridge, "download", return_value=extracted) as download:
@@ -158,9 +158,12 @@ class Features(unittest.TestCase):
             stale = Path(root) / "2.0.0" / ".2.0.0-orphan"
             stale.mkdir(parents=True)
             (stale / "partial").write_bytes(b"x")
+            unrelated = Path(root) / "2.0.0" / ".no-tocar"
+            unrelated.mkdir(parents=True)
             executable = bridge.install(release, root=Path(root))
             self.assertEqual(executable, Path(root) / "2.0.0" / "Colab-Bridge" / "Colab-Bridge.exe")
             self.assertFalse(stale.exists())
+            self.assertTrue(unrelated.is_dir())
             self.assertTrue(executable.is_file())
             self.assertEqual(list(Path(home).iterdir()), [])
             with patch.object(bridge, "download", side_effect=AssertionError("download repeated")):
@@ -169,9 +172,9 @@ class Features(unittest.TestCase):
     def test_install_recovers_incomplete_and_keeps_rollback(self):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
             home, root = Path(home), Path(root)
-            extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0")
-            for version in ("1.0.0", "1.5.0"):
-                write_install(root / version / "Colab-Bridge", version)
+            extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0", manifest=True)
+            for version, manifest in (("1.0.0", False), ("1.5.0", True)):
+                write_install(root / version / "Colab-Bridge", version, manifest=manifest)
             incomplete = root / "2.0.0" / "Colab-Bridge"
             incomplete.mkdir(parents=True)
             (incomplete / "partial").write_bytes(b"partial")
@@ -188,7 +191,7 @@ class Features(unittest.TestCase):
     def test_install_cleans_staging_after_copy_failure(self):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
             home, root = Path(home), Path(root)
-            extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0")
+            extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0", manifest=True)
             with patch.object(bridge, "download", return_value=extracted), \
                     patch.object(bridge.shutil, "copytree", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
@@ -222,18 +225,119 @@ class Features(unittest.TestCase):
             self.assertTrue((root / "2.0.0").is_dir())
             self.assertFalse((root / "1.0.0").exists())
 
+    def test_manifest_required_for_new_packages_but_legacy_install_ok(self):
+        import shutil
+        sandbox = Path(tempfile.mkdtemp(prefix="cb-legacy-"))
+        self.addCleanup(lambda: shutil.rmtree(sandbox, ignore_errors=True))
+        legacy = write_install(sandbox / "Colab-Bridge", "1.4.9", manifest=False)
+        self.assertTrue(bridge._valid_install(legacy, "1.4.9"))
+        self.assertFalse(bridge._verify_package(legacy, require_manifest=True))
+        # Una version nueva sin manifiesto ya no es valida.
+        sandbox2 = Path(tempfile.mkdtemp(prefix="cb-new-"))
+        self.addCleanup(lambda: shutil.rmtree(sandbox2, ignore_errors=True))
+        new_missing = write_install(sandbox2 / "Colab-Bridge", "2.0.0", manifest=False)
+        self.assertFalse(bridge._valid_install(new_missing, "2.0.0"))
+        raw = package_bytes(version="2.0.0", manifest=False)
+        release = release_for(raw)
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root, \
+                patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(bridge, "urlopen", side_effect=lambda *a, **k: io.BytesIO(raw)):
+            with self.assertRaises(ValueError):
+                bridge.download(release, root=Path(root))
+            self.assertEqual(list(Path(home).iterdir()), [])
+        sandbox3 = Path(tempfile.mkdtemp(prefix="cb-ext-"))
+        self.addCleanup(lambda: shutil.rmtree(sandbox3, ignore_errors=True))
+        extracted = write_install(sandbox3 / "Colab-Bridge", "2.0.0", manifest=False)
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(bridge, "download", return_value=extracted):
+            with self.assertRaises(ValueError):
+                bridge.install({"tag_name": "v2.0.0"}, root=Path(root))
+            self.assertFalse((Path(root) / "2.0.0" / "Colab-Bridge").exists())
+
+    def test_download_cleans_old_staging_and_checks_free_space(self):
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            old = home / "ColabBridge-old"
+            old.mkdir()
+            (old / "partial").write_bytes(b"x")
+            os.utime(old, (1, 1))
+            fresh = home / "ColabBridge-fresh"
+            fresh.mkdir()
+            (fresh / "partial").write_bytes(b"x")
+            with patch.object(Path, "home", return_value=home):
+                bridge._cleanup_download_staging()
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.is_dir())
+        release = release_for(package_bytes())
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root, \
+                patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(bridge, "_free_bytes", return_value=None):
+            with self.assertRaises(ValueError) as caught:
+                bridge.download(release, root=Path(root))
+            self.assertIn("No se pudo comprobar el espacio libre", str(caught.exception))
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root, \
+                patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(bridge, "_free_bytes", side_effect=[10**12, 10**12, 0]):
+            with self.assertRaises(ValueError):
+                bridge.download(release, root=Path(root))
+
+    def test_catalog_pair_rollback_and_dir_fsync(self):
+        original = Path("catalog.json").read_bytes()
+        st_original = Path("catalog_safetensors.json").read_bytes()
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "catalog.json"
+            st_dest = dest.parent / "catalog_safetensors.json"
+            with patch.object(bridge, "urlopen", side_effect=catalog_urlopen()):
+                bridge.sync_catalog(dest)
+            self.assertEqual(dest.read_bytes(), original)
+            # Falla el segundo replace: el primero se restaura y no queda pareja mixta.
+            real_replace = os.replace
+            calls = {"n": 0}
+            def flaky_replace(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("busy")
+                return real_replace(src, dst)
+            with patch.object(bridge, "urlopen",
+                              side_effect=catalog_urlopen(original + b" ",
+                                                          st_original + b" ")), \
+                    patch.object(bridge.os, "replace", side_effect=flaky_replace):
+                with self.assertRaises(OSError):
+                    bridge.sync_catalog(dest)
+            self.assertEqual(dest.read_bytes(), original)
+            self.assertEqual(st_dest.read_bytes(), st_original)
+            self.assertEqual({p.name for p in dest.parent.iterdir()},
+                             {"catalog.json", "catalog_safetensors.json"})
+            with patch.object(bridge, "urlopen", side_effect=catalog_urlopen(original + b" ")), \
+                    patch.object(bridge, "_fsync_dir") as fsync_dir:
+                bridge.sync_catalog(dest)
+            self.assertTrue(fsync_dir.called)
+
     def test_shortcuts_and_restart_script(self):
+        captured = {}
         with tempfile.TemporaryDirectory() as folder:
             link = Path(folder) / "Mi Colab renombrado.lnk"
             link.write_bytes(b"fixture")
             executable = Path(folder) / "new" / "Colab-Bridge.exe"
-            with patch.object(bridge.subprocess, "run") as run:
-                bridge.update_shortcuts(executable, [link])
-            command = run.call_args.args[0]
+            def fake_run(command, **kwargs):
+                captured["command"] = command
+                script = command[-1]
+                import re as _re
+                match = _re.search(r"Get-Content -LiteralPath '((?:[^']|'')*)'", script)
+                self.assertIsNotNone(match)
+                list_path = Path(match.group(1).replace("''", "'"))
+                captured["links"] = json.loads(list_path.read_text(encoding="utf-8"))
+                return type("Result", (), {"stdout": "1\n"})()
+            with patch.object(bridge.subprocess, "run", side_effect=fake_run) as run:
+                updated = bridge.update_shortcuts(executable, [link])
+            self.assertEqual(updated, 1)
+            command = captured["command"]
             self.assertEqual(command[:4], ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden"])
             self.assertIn("TargetPath", command[-1])
             self.assertIn(str(executable), command[-1])
-            self.assertIn(str(link), command[-1])
+            self.assertEqual(captured["links"], [str(link)])
+            self.assertLess(len(command[-1]), 2000)
+            self.assertIn("StartsWith", command[-1])
             self.assertEqual(command[-1].count("{"), command[-1].count("}"))
             restart = bridge.restart_script(executable, 42)
             self.assertIn("Wait-Process -Id 42", restart)
@@ -246,15 +350,35 @@ class Features(unittest.TestCase):
             link = desktop / "Otro nombre.lnk"
             link.write_bytes(b"fixture")
             executable = Path(folder) / "manual" / "Colab-Bridge.exe"
+            def fake_run(command, **kwargs):
+                script = command[-1]
+                import re as _re
+                match = _re.search(r"Get-Content -LiteralPath '((?:[^']|'')*)'", script)
+                list_path = Path(match.group(1).replace("''", "'"))
+                captured_links = json.loads(list_path.read_text(encoding="utf-8"))
+                self.assertEqual(captured_links, [str(link)])
+                self.assertIn("GetFileName", script)
+                self.assertNotIn("ColabBridge.*", script)
+                return type("Result", (), {"stdout": "0\n"})()
             with patch.dict(os.environ, {"APPDATA": str(Path(folder) / "AppData")}), \
                     patch.object(bridge, "_desktop_folder", return_value=desktop), \
-                    patch.object(bridge.subprocess, "run") as run:
-                bridge.update_shortcuts(executable)
+                    patch.object(bridge.subprocess, "run", side_effect=fake_run) as run:
+                self.assertEqual(bridge.update_shortcuts(executable), 0)
             self.assertEqual(run.call_count, 1)
-            command = run.call_args.args[0]
-            self.assertIn(str(link), command[-1])
-            self.assertIn("GetFileName", command[-1])
-            self.assertNotIn("ColabBridge.*", command[-1])
+
+    def test_shortcuts_failure_does_not_raise(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as folder:
+            link = Path(folder) / "a.lnk"
+            link.write_bytes(b"fixture")
+            executable = Path(folder) / "Colab-Bridge.exe"
+            err = io.StringIO()
+            with patch.object(bridge.subprocess, "run", side_effect=OSError("powershell missing")), \
+                    contextlib.redirect_stderr(err):
+                self.assertEqual(bridge.update_shortcuts(executable, [link]), 0)
+            self.assertIn("powershell missing", bridge.LAST_SHORTCUT_ERROR)
+            self.assertIn("accesos directos", err.getvalue())
 
     def test_usage(self):
         self.assertIn("5.0 h", bridge.usage("Current balance: 10 compute units\nUsage rate: 2.00/hr"))
@@ -279,8 +403,8 @@ class Features(unittest.TestCase):
                     patch("os.replace", side_effect=OSError("busy")):
                 with self.assertRaises(OSError):
                     bridge.sync_catalog(dest)
-            self.assertEqual(list(dest.parent.iterdir()),
-                             [dest, dest.parent / "catalog_safetensors.json"])
+            self.assertEqual(set(dest.parent.iterdir()),
+                             {dest, dest.parent / "catalog_safetensors.json"})
             self.assertEqual(dest.read_bytes(), original)
             malicious = [["name", "../bad-GGUF", "General", 1, 2, 3, 4096]]
             with patch.object(bridge, "urlopen",
@@ -311,6 +435,10 @@ class Features(unittest.TestCase):
         row = list(base[0])
         row[12] = "quizas"  # gated no valido
         bad_rows.append([row])
+        row = list(base[0])
+        row[4] = row[3] + 1  # q6 y archivo explicito a la vez
+        row[8] = "Qwen4-35B-A3B-Cyber-Q6_K.gguf"
+        bad_rows.append([row])
         with tempfile.TemporaryDirectory() as folder:
             dest = Path(folder) / "catalog.json"
             for rows in bad_rows:
@@ -339,6 +467,11 @@ class Features(unittest.TestCase):
         self.assertTrue(details["vision"] and details["tools"])
         self.assertIn("131,072", details["text"])
         self.assertIn("Vision: yes", details["text"])
+        galician = bridge.connection_details({
+            "context": 32768, "output": 8192, "vision": True, "tools_ok": True}, "gl")
+        self.assertIn("Saída máxima: 8,192", galician["text"])
+        self.assertIn("Ferramentas: si", galician["text"])
+        self.assertIn("Visión: si", galician["text"])
         for client in ("Cline", "Continue", "Open WebUI"):
             self.assertIn("Connection", bridge.client_text(client, "en"))
             self.assertIn("Conexión", bridge.client_text(client, "es"))

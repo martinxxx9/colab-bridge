@@ -24,6 +24,7 @@ import base64
 import codecs
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
@@ -2523,7 +2524,7 @@ def resolve_up_options(args, previous):
         "download_gib": (_state_float(getattr(args, "download_gib", None), None)
                          if getattr(args, "download_gib", None) is not None
                          else _state_float(base.get("download_gib"), 0.0)) or 0.0,
-        "vision": bool(getattr(args, "vision", False) or _state_bool(base.get("vision"))),
+        "vision": bool(getattr(args, "vision", False)),
         "force_ssh": bool(getattr(args, "force_ssh", False)),
     }
 

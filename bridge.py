@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.request import urlopen
 from zipfile import ZipFile
 
+import models
+
 REPO = "martinxxx9/colab-bridge"
 LANGUAGES = {"en": "English", "es": "Español", "gl": "Galego"}
 
@@ -24,6 +26,10 @@ MAX_UNCOMPRESSED_BYTES = 4 * 1024 ** 3
 MAX_COMPRESSION_RATIO = 200
 CATALOG_MAX_BYTES = 256000
 MANIFEST_NAME = "install-manifest.json"
+LAST_SHORTCUT_ERROR = ""
+# Primera version que debe traer manifiesto obligatorio; las anteriores se
+# aceptan sin manifiesto al comprobar instalaciones ya existentes (rollback).
+MANIFEST_REQUIRED_FROM = (1, 4, 10)
 # Archivos imprescindibles para que una instalacion arranque y pueda repararse.
 REQUIRED_INSTALL_FILES = (
     "Colab-Bridge.exe",
@@ -96,8 +102,14 @@ def connection_details(state, lang="en"):
         context = output = 0
     vision = bool(state.get("vision") or state.get("mmproj_file"))
     tools = bool(state.get("tools_ok"))
-    if lang in ("es", "gl"):
-        label_ctx, label_out, label_vis, label_tools = "Contexto", "Salida máxima", "Visión", "Herramientas"
+    if lang == "gl":
+        label_ctx, label_out = "Contexto", "Saída máxima"
+        label_vis, label_tools = "Visión", "Ferramentas"
+        yes, no = "si", "non"
+        sep = " · "
+    elif lang == "es":
+        label_ctx, label_out = "Contexto", "Salida máxima"
+        label_vis, label_tools = "Visión", "Herramientas"
         yes, no = "sí", "no"
         sep = " · "
     else:
@@ -211,112 +223,10 @@ def usage(text, lang="en", *, compact=False):
     return f"{units:.2f} units" + (f"   ·   {cost:g}/h   ·   ≈ {units/cost:.1f} h left" if cost else "")
 
 
-_GGUF_NAME_RE = re.compile(r"[\w.+/-]+\.gguf$", re.I)
-_SAFE_MODEL_NAME_RE = re.compile(r"[\w.+/-]+\.(safetensors|json|txt|model|jinja)$", re.I)
-_REPO_GGUF_RE = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+-GGUF")
-_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-
-
-def _safe_model_filename(value):
-    return (isinstance(value, str) and 0 < len(value) <= 300
-            and not value.startswith(("/", "-", ".")) and ".." not in value
-            and "\\" not in value)
-
-
-def _safe_gguf_list(value):
-    if not isinstance(value, str) or len(value) > 1200:
-        return False
-    if value == "":
-        return True
-    parts = value.split(",")
-    return all(_safe_model_filename(part) and _GGUF_NAME_RE.fullmatch(part) for part in parts)
-
-
-def _number(value, low=0.0, high=1024.0):
-    return (type(value) in (int, float) and not isinstance(value, bool)
-            and low <= value < high)
-
-
-def _valid_gguf_rows(rows):
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
-        return False
-    for row in rows:
-        if not isinstance(row, list) or not 7 <= len(row) <= 14:
-            return False
-        name, repo, kind, q4, q6, kv, limit, *extra = row
-        if not (isinstance(name, str) and 0 < len(name) <= 90
-                and isinstance(kind, str) and 0 < len(kind) <= 40
-                and isinstance(repo, str) and ".." not in repo
-                and _REPO_GGUF_RE.fullmatch(repo)
-                and _number(q4, 0.0, 1024.0)
-                and (q6 is None or _number(q6, 0.0, 1024.0))
-                and (q6 is None or q6 > q4)
-                and type(kv) is int and 0 < kv <= 4096
-                and type(limit) is int and 4096 <= limit <= 1048576):
-            return False
-        projection = extra[0] if len(extra) > 0 else ""
-        if projection not in ("", None) and not (
-                _safe_model_filename(projection) and _GGUF_NAME_RE.fullmatch(projection)):
-            return False
-        files = extra[1] if len(extra) > 1 else ""
-        if files not in (None, "") and not _safe_gguf_list(files):
-            return False
-        label = extra[2] if len(extra) > 2 else ""
-        if label not in ("", None) and not (isinstance(label, str) and len(label) <= 160):
-            return False
-        projection_gib = extra[3] if len(extra) > 3 else None
-        if projection_gib is not None and not _number(projection_gib, 0.0, 1024.0):
-            return False
-        license_id = extra[4] if len(extra) > 4 else None
-        if license_id is not None and not (isinstance(license_id, str) and len(license_id) <= 120):
-            return False
-        gated = extra[5] if len(extra) > 5 else None
-        if gated is not None and not (isinstance(gated, bool) or gated in ("auto", "manual")):
-            return False
-        requires_offload = extra[6] if len(extra) > 6 else None
-        if requires_offload is not None and not isinstance(requires_offload, bool):
-            return False
-    return True
-
-
-def _valid_safetensors_rows(rows):
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
-        return False
-    for row in rows:
-        if not isinstance(row, dict):
-            return False
-        name, repo, files = row.get("name"), row.get("repo"), row.get("files")
-        if not (isinstance(name, str) and 0 < len(name) <= 120
-                and isinstance(repo, str) and ".." not in repo
-                and _REPO_RE.fullmatch(repo)
-                and isinstance(files, list) and 1 <= len(files) <= 200
-                and all(_safe_model_filename(f) and _SAFE_MODEL_NAME_RE.fullmatch(f) for f in files)
-                and any(f.lower().endswith(".safetensors") for f in files)
-                and _number(row.get("size_gib"), 0.0, 4096.0)
-                and _number(row.get("file_size_gib", 0.0), 0.0, 4096.0)):
-            return False
-        kv = row.get("kv_kib", 128)
-        context = row.get("context", 32768)
-        if not (type(kv) is int and 0 < kv <= 4096
-                and type(context) is int and 4096 <= context <= 2097152):
-            return False
-        for key in ("architecture", "backend", "category", "quant",
-                    "gpu_requirement", "note", "license"):
-            value = row.get(key, "")
-            if value is not None and not (isinstance(value, str) and len(value) <= 400):
-                return False
-        for key in ("params_total_b", "params_active_b", "download_gib"):
-            value = row.get(key, 0)
-            if not _number(value, 0.0, 10000.0):
-                return False
-        for key in ("vision", "requires_offload"):
-            if key in row and not isinstance(row[key], bool):
-                return False
-        gated = row.get("gated")
-        if gated is not None and not (isinstance(gated, bool) or gated in ("auto", "manual")):
-            return False
-    return True
+# Un solo validador compartido con models.py: valido al sincronizar == valido al cargar.
+_valid_gguf_rows = models.valid_gguf_rows
+_valid_safetensors_rows = models.valid_safetensors_rows
 
 
 def _read_limited(url, limit=CATALOG_MAX_BYTES):
@@ -327,28 +237,88 @@ def _read_limited(url, limit=CATALOG_MAX_BYTES):
     return raw
 
 
-def _write_atomic_bytes(path, raw):
+def _fsync_dir(path):
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _stage_bytes(path, raw):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file():
         try:
             if path.read_bytes() == raw:
-                return False
+                return None
         except OSError:
             pass
     # Startup and manual refresh can overlap. Never share a staging file.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        tmp = Path(handle.name)
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return tmp
+
+
+def _write_atomic_bytes(path, raw):
     tmp = None
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-            tmp = Path(handle.name)
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
+        tmp = _stage_bytes(path, raw)
+        if tmp is None:
+            return False
         os.replace(tmp, path)
         tmp = None
+        _fsync_dir(path.parent)
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
     return True
+
+
+def _write_catalog_pair(path, raw_gguf, st_path, raw_st):
+    """Escribe ambos catalogos; si el segundo replace falla, restaura el primero."""
+    staged = []
+    old = {}
+    replaced = []
+    try:
+        for target, raw in ((path, raw_gguf), (st_path, raw_st)):
+            tmp = _stage_bytes(target, raw)
+            if tmp is not None:
+                staged.append((target, tmp))
+                old[target] = target.read_bytes() if target.is_file() else None
+        for target, tmp in staged:
+            os.replace(tmp, target)
+            replaced.append(target)
+        for target, _tmp in staged:
+            _fsync_dir(target.parent)
+    except Exception:
+        staged_tmp = {target: tmp for target, tmp in staged}
+        for target in replaced:
+            previous = old.get(target)
+            try:
+                if previous is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    _write_atomic_bytes(target, previous)
+            except OSError:
+                pass
+        for _target, tmp in staged:
+            if _target not in replaced:
+                tmp.unlink(missing_ok=True)
+        raise
+    finally:
+        for _target, tmp in staged:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def sync_catalog(path):
@@ -365,8 +335,7 @@ def sync_catalog(path):
         raise ValueError("Perfil no válido")
     if not _valid_safetensors_rows(st_rows):
         raise ValueError("Perfil Safetensors no válido")
-    _write_atomic_bytes(path, raw_gguf)
-    _write_atomic_bytes(path.with_name("catalog_safetensors.json"), raw_st)
+    _write_catalog_pair(path, raw_gguf, path.with_name("catalog_safetensors.json"), raw_st)
     return len(rows)
 
 
@@ -390,7 +359,33 @@ def _free_bytes(path):
     try:
         return shutil.disk_usage(str(path)).free
     except OSError:
-        return 0
+        return None
+
+
+def _existing_parent(path):
+    path = Path(path)
+    while not path.exists() and path.parent != path:
+        path = path.parent
+    return path
+
+
+def _ensure_free(path, needed, message):
+    free = _free_bytes(_existing_parent(path))
+    if free is None:
+        raise ValueError("No se pudo comprobar el espacio libre en disco")
+    if free < needed:
+        raise ValueError(message)
+
+
+def _default_install_root():
+    local = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    return local / "Programs" / "ColabBridge"
+
+
+def _version_tuple(version):
+    if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return tuple(int(part) for part in version.split("."))
+    return None
 
 
 def _safe_relative_path(value):
@@ -401,8 +396,13 @@ def _safe_relative_path(value):
             and ".." not in parts and not re.match(r"[A-Za-z]:", value))
 
 
-def _verify_package(folder):
-    """Comprueba archivos imprescindibles y, si existe, el manifiesto SHA-256."""
+def _verify_package(folder, require_manifest=False):
+    """Comprueba archivos imprescindibles y el manifiesto SHA-256 si existe.
+
+    require_manifest=True se usa para paquetes nuevos (descarga/staging);
+    las instalaciones legacy anteriores a la primera version con manifiesto
+    pueden aceptarse sin el al comprobar versiones ya presentes.
+    """
     folder = Path(folder)
     if not folder.is_dir():
         return False
@@ -415,7 +415,7 @@ def _verify_package(folder):
             return False
     manifest = folder / MANIFEST_NAME
     if not manifest.exists():
-        return True
+        return not require_manifest
     try:
         data = json.loads(manifest.read_text("utf-8"))
     except (OSError, UnicodeError, ValueError):
@@ -469,7 +469,7 @@ def _verify_zip(archive):
     return total
 
 
-def download(release):
+def download(release, root=None):
     name = "Colab-Bridge-Windows-x64.zip"
     asset = next((a for a in release.get("assets", []) if a.get("name") == name), None)
     if asset is None:
@@ -486,10 +486,13 @@ def download(release):
         raise ValueError("Tamaño de paquete no válido")
     home = Path.home()
     temp_dir = Path(tempfile.gettempdir())
-    if _free_bytes(temp_dir) < size + 16 * 1024 ** 2:
-        raise ValueError("Poco espacio temporal para descargar la actualización")
-    if _free_bytes(home) < size * 3 + 64 * 1024 ** 2:
-        raise ValueError("Poco espacio en disco para extraer la actualización")
+    install_root = _default_install_root() if root is None else Path(root)
+    _ensure_free(temp_dir, size + 16 * 1024 ** 2,
+                 "Poco espacio temporal para descargar la actualización")
+    _ensure_free(home, size * 3 + 64 * 1024 ** 2,
+                 "Poco espacio en disco para extraer la actualización")
+    _ensure_free(install_root, size * 3 + 64 * 1024 ** 2,
+                 "Poco espacio en el destino de instalación para la actualización")
     digest = hashlib.sha256()
     deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
     total = 0
@@ -521,12 +524,14 @@ def download(release):
             with ZipFile(out) as z:
                 total_size = _verify_zip(z)
                 z.getinfo("Colab-Bridge/Colab-Bridge.exe")
-                if _free_bytes(home) < total_size + 32 * 1024 ** 2:
-                    raise ValueError("Poco espacio en disco para extraer la actualización")
+                _ensure_free(home, total_size + 32 * 1024 ** 2,
+                             "Poco espacio en disco para extraer la actualización")
+                _ensure_free(install_root, total_size + 32 * 1024 ** 2,
+                             "Poco espacio en el destino de instalación para la actualización")
                 folder = Path(tempfile.mkdtemp(prefix="ColabBridge-", dir=home))
                 try:
                     z.extractall(folder)
-                    if not _verify_package(folder / "Colab-Bridge"):
+                    if not _verify_package(folder / "Colab-Bridge", require_manifest=True):
                         raise ValueError("Paquete incompleto o dañado")
                 except Exception:
                     shutil.rmtree(folder, ignore_errors=True)
@@ -545,8 +550,14 @@ def _version_from_install(folder):
     return match.group(1) if match else ""
 
 
-def _valid_install(folder, version):
-    return _version_from_install(folder) == version and _verify_package(folder)
+def _valid_install(folder, version, require_manifest=None):
+    parsed = _version_tuple(version)
+    if parsed is None or _version_from_install(folder) != version:
+        return False
+    if require_manifest is None:
+        # Tolerancia legacy solo para versiones anteriores a la primera con manifiesto.
+        require_manifest = parsed >= MANIFEST_REQUIRED_FROM
+    return _verify_package(folder, require_manifest=require_manifest)
 
 
 def _ps_quote(value):
@@ -584,19 +595,42 @@ def _running_install_version(root):
     return None
 
 
+DOWNLOAD_STAGING_MAX_AGE = 24 * 3600
+
+
 def _cleanup_staging(root):
-    """Elimina staging huerfano de instalaciones interrumpidas."""
+    """Elimina staging huerfano propio (.<version>-*) de instalaciones interrumpidas."""
     if not root.is_dir():
         return
     for version_dir in _version_folders(root):
+        pattern = re.compile(r"\." + re.escape(version_dir.name) + r"-.+")
         try:
             entries = list(version_dir.iterdir())
         except OSError:
             continue
         for entry in entries:
-            if (entry.name.startswith(".") and entry.is_dir()
+            if (pattern.fullmatch(entry.name) and entry.is_dir()
                     and not entry.is_symlink()):
                 shutil.rmtree(entry, ignore_errors=True)
+
+
+def _cleanup_download_staging(max_age=DOWNLOAD_STAGING_MAX_AGE):
+    """Elimina extracciones ColabBridge-* antiguas (proceso muerto hace > 1 dia)."""
+    home = Path.home()
+    now = time.time()
+    try:
+        entries = list(home.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if (not entry.name.startswith("ColabBridge-") or not entry.is_dir()
+                or entry.is_symlink()):
+            continue
+        try:
+            if now - entry.stat().st_mtime > max_age:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _previous_version(root, current):
@@ -626,11 +660,11 @@ def install(release, root=None):
         raise ValueError("Release no válida")
     version = tag[1:]
     if root is None:
-        local = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-        root = local / "Programs" / "ColabBridge"
+        root = _default_install_root()
     else:
         root = Path(root)
     _cleanup_staging(root)
+    _cleanup_download_staging()
     destination = root / version / "Colab-Bridge"
     executable = destination / "Colab-Bridge.exe"
     previous = _previous_version(root, version)
@@ -638,15 +672,15 @@ def install(release, root=None):
         _cleanup_old_installs(root, version, previous)
         return executable
 
-    extracted = download(release)
+    extracted = download(release, root=root)
     staging = None
     try:
-        if not _valid_install(extracted, version):
+        if not _valid_install(extracted, version, require_manifest=True):
             raise ValueError("Package version does not match release")
         destination.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{version}-", dir=destination.parent))
         shutil.copytree(extracted, staging, dirs_exist_ok=True)
-        if not _valid_install(staging, version):
+        if not _valid_install(staging, version, require_manifest=True):
             raise ValueError("Installed package failed verification")
         if destination.exists():
             # A previous interrupted copy is not a valid installation. Replace
@@ -658,7 +692,7 @@ def install(release, root=None):
             else:
                 destination.unlink()
         staging.replace(destination)
-        if not _valid_install(destination, version):
+        if not _valid_install(destination, version, require_manifest=True):
             shutil.rmtree(destination, ignore_errors=True)
             raise ValueError("Installed package failed verification")
         _cleanup_old_installs(root, version, previous)
@@ -750,8 +784,16 @@ def _shortcut_candidates(desktop, start):
     return found
 
 
-def update_shortcuts(executable, links=None):
-    """Point Colab Bridge shortcuts (any name) at a newly installed executable."""
+def update_shortcuts(executable, links=None, root=None):
+    """Point managed Colab Bridge shortcuts (any name) at a newly installed executable.
+
+    Solo actualiza accesos cuyo destino sea un Colab-Bridge.exe dentro de la
+    raiz gestionada (no copias portables ajenas). La lista de accesos viaja
+    por archivo temporal para no superar el limite de linea de comandos.
+    Devuelve cuantos accesos se actualizaron realmente.
+    """
+    global LAST_SHORTCUT_ERROR
+    LAST_SHORTCUT_ERROR = ""
     executable = Path(executable)
     if links is None:
         appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
@@ -765,19 +807,48 @@ def update_shortcuts(executable, links=None):
             existing.append(link)
     if not existing:
         return 0
-    paths = ",".join(_ps_quote(link) for link in existing)
-    script = (
-        f"$links=@({paths}); "
-        "$shell=New-Object -ComObject WScript.Shell; "
-        "foreach ($p in $links) { if (Test-Path -LiteralPath $p) { "
-        "$s=$shell.CreateShortcut($p); "
-        "if ([System.IO.Path]::GetFileName($s.TargetPath) -ieq 'Colab-Bridge.exe') { "
-        f"$s.TargetPath={_ps_quote(executable)}; "
-        f"$s.WorkingDirectory={_ps_quote(executable.parent)}; $s.Save(); }} }} }}"
-    )
-    subprocess.run(["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden",
-                    "-Command", script], check=True, capture_output=True, timeout=30)
-    return len(existing)
+    if root is None:
+        if (executable.parent.name == "Colab-Bridge"
+                and re.fullmatch(r"\d+\.\d+\.\d+", executable.parent.parent.name)):
+            root = executable.parent.parent.parent
+        else:
+            root = executable.parent
+    root = Path(root)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json",
+                                         delete=False) as handle:
+            tmp_path = Path(handle.name)
+            json.dump([str(link) for link in existing], handle, ensure_ascii=False)
+        script = (
+            f"$links=@(Get-Content -LiteralPath {_ps_quote(tmp_path)} -Raw -Encoding UTF8 | ConvertFrom-Json); "
+            "$shell=New-Object -ComObject WScript.Shell; "
+            f"$root=([System.IO.Path]::GetFullPath({_ps_quote(root)})).TrimEnd('\\') + '\\'; "
+            "$updated=0; "
+            "foreach ($p in $links) { if (Test-Path -LiteralPath $p) { "
+            "$s=$shell.CreateShortcut($p); "
+            "if ($s.TargetPath -and ([System.IO.Path]::GetFileName($s.TargetPath) -ieq 'Colab-Bridge.exe')) { "
+            "$target=[System.IO.Path]::GetFullPath($s.TargetPath); "
+            "if ($target.StartsWith($root,[System.StringComparison]::OrdinalIgnoreCase)) { "
+            f"$s.TargetPath={_ps_quote(executable)}; "
+            f"$s.WorkingDirectory={_ps_quote(executable.parent)}; $s.Save(); $updated++ }} }} }} }}; "
+            "Write-Output $updated"
+        )
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden",
+                                 "-Command", script], check=True, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=30)
+        try:
+            return int(str(result.stdout).strip().splitlines()[-1])
+        except (ValueError, IndexError, AttributeError):
+            return 0
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        LAST_SHORTCUT_ERROR = str(exc)
+        print("[!] No se pudieron actualizar los accesos directos: " + str(exc),
+              file=sys.stderr)
+        return 0
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def install_and_activate(release):

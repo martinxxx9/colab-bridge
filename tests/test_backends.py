@@ -206,9 +206,9 @@ class SearchTests(unittest.TestCase):
     def test_safetensors_index_excludes_variants_and_rejects_missing_shards(self):
         siblings = [
             {"rfilename": "model-00001-of-00002.safetensors", "size": 4 * 2**30,
-             "lfs": {"oid": "a" * 64}},
+             "lfs": {"sha256": "a" * 64}},
             {"rfilename": "model-00002-of-00002.safetensors", "size": 4 * 2**30,
-             "lfs": {"oid": "b" * 64}},
+             "lfs": {"sha256": "b" * 64}},
             {"rfilename": "model-fp16.safetensors", "size": 16 * 2**30},
             {"rfilename": "lora/adapter.safetensors", "size": 2**30},
             {"rfilename": "model.safetensors.index.json", "size": 1000},
@@ -253,6 +253,57 @@ class SearchTests(unittest.TestCase):
                      "config": data["config"]}
         with patch.object(models, "hf_json", return_value=ambiguous):
             self.assertEqual(models.search("org/qwen3")[0].backend, "")
+
+    def test_safetensors_index_downloaded_from_hf_and_subfolders_rejected(self):
+        siblings = [
+            {"rfilename": "model-00001-of-00002.safetensors", "size": 4 * 2**30},
+            {"rfilename": "model-00002-of-00002.safetensors", "size": 4 * 2**30},
+            {"rfilename": "model.safetensors.index.json", "size": 1000},
+            {"rfilename": "config.json", "size": 1000},
+            {"rfilename": "tokenizer.json", "size": 2000},
+        ]
+        index = {"weight_map": {"a": "model-00001-of-00002.safetensors",
+                                "b": "model-00002-of-00002.safetensors"}}
+        config = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+                  "max_position_embeddings": 131072, "num_hidden_layers": 36,
+                  "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128}
+        # Camino real de produccion: el indice se descarga con hf_file_json.
+        with patch.object(models, "hf_json", return_value={
+                "siblings": siblings, "config": config}), \
+                patch.object(models, "hf_file_json", return_value=index) as fetch:
+            model = models.search("org/qwen3")[0]
+        fetch.assert_called_once_with("org/qwen3", "model.safetensors.index.json")
+        self.assertEqual(model.backend, "vllm")
+        self.assertEqual(model.kv, 144)
+        # Indice en subcarpeta o shards en subcarpeta: incompatible con nota clara.
+        nested_index = [dict(item, rfilename="variant/" + item["rfilename"])
+                        for item in siblings]
+        with patch.object(models, "hf_json", return_value={
+                "siblings": nested_index, "config": config}), \
+                patch.object(models, "hf_file_json") as fetch:
+            bad = models.search("org/qwen3")[0]
+            fetch.assert_not_called()
+        self.assertEqual(bad.backend, "")
+        self.assertIn("subcarpeta", bad.note.lower())
+        bad_index = {"weight_map": {"a": "variant/model-00001-of-00002.safetensors"}}
+        with patch.object(models, "hf_json", return_value={
+                "siblings": siblings, "config": config}), \
+                patch.object(models, "hf_file_json", return_value=bad_index):
+            bad2 = models.search("org/qwen3")[0]
+        self.assertEqual(bad2.backend, "")
+        self.assertIn("subcarpeta", bad2.note.lower())
+        # Config/tokenizer de otra variante en subcarpeta no cuentan como raiz.
+        mixed = [
+            {"rfilename": "model.safetensors", "size": 2 * 2**30},
+            {"rfilename": "variant/config.json", "size": 1000},
+            {"rfilename": "variant/tokenizer.json", "size": 2000},
+        ]
+        with patch.object(models, "hf_json", return_value={
+                "siblings": mixed, "config": {}}):
+            bad3 = models.search("org/mixed")[0]
+        self.assertEqual(bad3.backend, "")
+        self.assertIn("raíz", bad3.note.lower())
+        self.assertFalse(any("/" in f for f in bad3.files))
 
     def test_safetensors_requires_config_and_tokenizer(self):
         base = [{"rfilename": "model.safetensors", "size": 2 * 2**30}]
@@ -310,6 +361,10 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(opts["mmproj_file"], "")
         self.assertTrue(opts["vision"])
         self.assertEqual(len(opts["model_files"]), 7)
+        self.assertEqual(len(opts["model_sizes"]), 7)
+        self.assertEqual(opts["model_sizes"][0], 19998636842)
+        self.assertEqual(len(opts["model_hashes"]), 7)
+        self.assertEqual(len(opts["model_hashes"][0]), 64)
 
 
 class RemoteAgentTests(unittest.TestCase):
@@ -447,6 +502,31 @@ class RemoteAgentTests(unittest.TestCase):
         uncensored = {"model_file": "Qwen4-35B-A3B-Uncensored-i1-IQ3_M.gguf",
                       "context": 4096}
         self.assertEqual(self.agent.resolve_context(uncensored, {"vram_mib": 16384}), 4096)
+
+    def test_mmproj_is_not_treated_as_shard(self):
+        cfg = {"model_file": "main-Q4_K_M-00001-of-00002.gguf",
+               "model_files": ["main-Q4_K_M-00001-of-00002.gguf",
+                               "main-Q4_K_M-00002-of-00002.gguf"],
+               "mmproj_file": "mmproj-BF16.gguf"}
+        gguf_files = self.agent.gguf_files_for(cfg)
+        disk_files = self.agent.disk_files_for(cfg)
+        self.assertNotIn("mmproj-BF16.gguf", gguf_files)
+        self.assertIn("mmproj-BF16.gguf", disk_files)
+        model_paths = ["/models/" + name for name in gguf_files]
+        mmproj = "/models/mmproj-BF16.gguf"
+        cmd = self.agent.gguf_command("llama-server", model_paths, mmproj,
+                                      8192, 8090, "k", "m")
+        shard_values = [cmd[i + 1] for i, value in enumerate(cmd) if value == "--shard"]
+        self.assertEqual(shard_values, ["/models/main-Q4_K_M-00002-of-00002.gguf"])
+        self.assertNotIn(mmproj, shard_values)
+        self.assertEqual(cmd[cmd.index("--mmproj") + 1], mmproj)
+
+    def test_engine_env_strips_hf_token(self):
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_secreto12345", "OTRA": "1"}):
+            env = self.agent.engine_env()
+        self.assertNotIn("HF_TOKEN", env)
+        self.assertNotIn("HUGGING_FACE_HUB_TOKEN", env)
+        self.assertEqual(env.get("OTRA"), "1")
 
     def test_expected_config_gguf_unchanged_safetensors_extended(self):
         gguf = {"repo": "o/m", "alias": "m", "model_file": "f.gguf",

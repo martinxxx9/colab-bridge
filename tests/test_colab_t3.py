@@ -586,6 +586,8 @@ class StateSafety(unittest.TestCase):
             self.assertEqual(len(backups), 1)
             self.assertEqual(backups[0].read_text(encoding="utf-8"), "{corrupt json")
             self.assertFalse(path.exists())
+            self.assertIn("cuarentena", ct.last_state_notice())
+            self.assertIn(backups[0].name, ct.last_state_notice())
             ct.save_state({"session": "s", "api_key": "k"})
             self.assertEqual(len(list(Path(folder).glob("state.json.corrupt-*"))), 1)
             loaded = ct.load_state()
@@ -600,10 +602,147 @@ class StateSafety(unittest.TestCase):
                                    "api_key": "k"})
             path.write_text(original, encoding="utf-8")
             self.assertEqual(ct.load_state(), {})
-            backups = list(Path(folder).glob("state.json.unsupported-*"))
-            self.assertEqual(len(backups), 1)
-            self.assertEqual(backups[0].read_text(encoding="utf-8"), original)
-            self.assertFalse(path.exists())
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            self.assertEqual(list(Path(folder).glob("state.json.unsupported-*")), [])
+            self.assertIn("version mas nueva", ct.last_state_notice())
+            with self.assertRaises(ct.ToolError):
+                ct.save_state({"session": "nueva"})
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            self.assertEqual(list(Path(folder).iterdir()), [path])
+
+    def test_legacy_state_migration_once_and_keeps_legacy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            home = base / "home"
+            legacy = home / ".colab-t3"
+            legacy.mkdir(parents=True)
+            (legacy / "state.json").write_text(json.dumps({
+                "session": "legacy", "api_key": "clave-vieja",
+                "schema_version": 1}), encoding="utf-8")
+            (legacy / "studio.ini").write_text("[General]\nlang=es\n", encoding="utf-8")
+            (legacy / "catalog.json").write_text("[]\n", encoding="utf-8")
+            (legacy / "catalog_safetensors.json").write_text("[]\n", encoding="utf-8")
+            (legacy / "venv").mkdir()
+            (legacy / "venv" / "marker").write_text("x", encoding="utf-8")
+            (legacy / "colab-grab").mkdir()
+            local = base / "LocalAppData"
+            xdg = base / "xdg"
+            env = dict(os.environ)
+            env.pop("COLAB_T3_HOME", None)
+            env["LOCALAPPDATA"] = str(local)
+            env["XDG_STATE_HOME"] = str(xdg)
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(Path, "home", return_value=home):
+                loaded = ct.load_state()
+                self.assertEqual(loaded["session"], "legacy")
+                target = (local / "ColabBridge") if os.name == "nt" else (xdg / "colab-t3")
+                for name in ("state.json", "studio.ini", "catalog.json",
+                             "catalog_safetensors.json"):
+                    self.assertTrue((target / name).is_file(), name)
+                    self.assertTrue((legacy / name).is_file(), name)
+                self.assertFalse((target / "venv").exists())
+                self.assertFalse((target / "colab-grab").exists())
+                # Cambios en el nuevo no se pisan con una segunda llamada.
+                ct.save_state({"session": "nueva", "api_key": "k"})
+                self.assertEqual(ct.load_state()["session"], "nueva")
+                self.assertEqual(json.loads((legacy / "state.json").read_text(
+                    encoding="utf-8"))["session"], "legacy")
+                # Corrupto el nuevo, tampoco se vuelve a copiar el legacy.
+                (target / "state.json").write_text("{bad", encoding="utf-8")
+                self.assertEqual(ct.load_state(), {})
+                self.assertFalse((target / "state.json").exists())
+
+    def test_legacy_migration_respects_override(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            home = base / "home"
+            legacy = home / ".colab-t3"
+            legacy.mkdir(parents=True)
+            (legacy / "state.json").write_text('{"session": "legacy"}', encoding="utf-8")
+            override = base / "override"
+            env = dict(os.environ)
+            env["COLAB_T3_HOME"] = str(override)
+            env["LOCALAPPDATA"] = str(base / "LocalAppData")
+            env["XDG_STATE_HOME"] = str(base / "xdg")
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(Path, "home", return_value=home):
+                self.assertEqual(ct.load_state(), {})
+                self.assertFalse(override.exists())
+                self.assertEqual(json.loads((legacy / "state.json").read_text(
+                    encoding="utf-8"))["session"], "legacy")
+
+    def test_unreadable_state_warns_and_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"COLAB_T3_HOME": folder}):
+            path = ct.state_path()
+            path.write_text('{"session": "valido", "schema_version": 1}', encoding="utf-8")
+            original_read = Path.read_text
+            def fake_read(self, *args, **kwargs):
+                if self == path:
+                    raise PermissionError("bloqueado por OneDrive")
+                return original_read(self, *args, **kwargs)
+            with mock.patch.object(Path, "read_text", fake_read):
+                self.assertEqual(ct.load_state(), {})
+                self.assertIn("No se pudo leer state.json", ct.last_state_notice())
+                with self.assertRaises(ct.ToolError):
+                    ct.save_state({"session": "pisaria"})
+            self.assertIn("valido", path.read_text(encoding="utf-8"))
+
+    def test_state_floats_reject_infinity(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"COLAB_T3_HOME": folder}):
+            ct.state_path().write_text(
+                '{"schema_version": 1, "session": "colab-bridge", '
+                '"download_gib": Infinity, "model_size_gb": "inf"}', encoding="utf-8")
+            loaded = ct.load_state()
+            self.assertNotIn("download_gib", loaded)
+            self.assertNotIn("model_size_gb", loaded)
+            args = ct.build_parser().parse_args(["up", "--opencode-config", "x.json"])
+            self.assertEqual(ct.resolve_up_options(args, loaded)["download_gib"], 0.0)
+
+    def test_model_manifest_not_inherited_for_other_files_or_repo(self):
+        hashes = ["", "a" * 64]
+        prev = {"session": "colab-bridge", "repo": "org/x-GGUF",
+                "model_files": ["a.gguf", "b.gguf"],
+                "model_sizes": [10, 20], "model_hashes": hashes,
+                "model_file": "a.gguf"}
+        prev["schema_version"] = 1
+        args_same = ct.build_parser().parse_args([
+            "up", "--opencode-config", "x.json", "--repo", "org/x-GGUF"])
+        opts = ct.resolve_up_options(args_same, prev)
+        self.assertEqual(opts["model_sizes"], [10, 20])
+        self.assertEqual(opts["model_hashes"], hashes)
+        args_other_files = ct.build_parser().parse_args([
+            "up", "--opencode-config", "x.json", "--repo", "org/x-GGUF",
+            "--model-files", "c.gguf,d.gguf"])
+        opts = ct.resolve_up_options(args_other_files, prev)
+        self.assertEqual(opts["model_files"], ["c.gguf", "d.gguf"])
+        self.assertEqual(opts["model_sizes"], [])
+        self.assertEqual(opts["model_hashes"], [])
+        args_other_repo = ct.build_parser().parse_args([
+            "up", "--opencode-config", "x.json", "--repo", "org/y-GGUF"])
+        opts = ct.resolve_up_options(args_other_repo, prev)
+        self.assertEqual(opts["model_sizes"], [])
+        self.assertEqual(opts["model_hashes"], [])
+
+    def test_state_dir_caches_relative_override_across_cwd(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            first = base / "uno"
+            second = base / "dos"
+            first.mkdir()
+            second.mkdir()
+            old = os.getcwd()
+            try:
+                os.chdir(first)
+                with mock.patch.dict(os.environ, {"COLAB_T3_HOME": "cache/state"}):
+                    resolved = ct.state_dir()
+                os.chdir(second)
+                with mock.patch.dict(os.environ, {"COLAB_T3_HOME": "cache/state"}):
+                    self.assertEqual(ct.state_dir(), resolved)
+                self.assertEqual(resolved, (first / "cache" / "state").resolve())
+            finally:
+                os.chdir(old)
 
     def test_bad_state_types_are_coerced_with_defaults(self):
         with tempfile.TemporaryDirectory() as folder, \

@@ -1122,7 +1122,7 @@ def safetensors_cached(folder, files, sizes=None, hashes=None):
     return True
 
 
-def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None):
+def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, verified=False):
     """Descarga HF -> VM (nunca via PC local), con reanudacion y progreso.
 
     Solo los archivos necesarios (allow_patterns); si ya estan completos en
@@ -1132,6 +1132,9 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None):
     files = validate_model_files(files)
     sizes, hashes = _normalize_expected(files, sizes, hashes)
     folder = MODELS / str(repo)
+    if verified and safetensors_cached(folder, files, sizes):
+        log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
+        return folder
     if safetensors_cached(folder, files, sizes, hashes):
         log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
         return folder
@@ -1411,6 +1414,28 @@ def validate_bootstrap_params(params):
         validate_api_key(params.get("api_key"))
     return params
 
+def gguf_files_for(cfg):
+    """Archivos del modelo GGUF (principal + shards); nunca incluye mmproj."""
+    return [cfg["model_file"]] + [f for f in cfg.get("model_files") or []
+                                  if f != cfg["model_file"]]
+
+
+def disk_files_for(cfg):
+    """Archivos a tener en cuenta para cache/espacio (incluye mmproj aparte)."""
+    files = gguf_files_for(cfg)
+    mmproj = cfg.get("mmproj_file")
+    if mmproj and mmproj not in files:
+        files.append(mmproj)
+    return files
+
+
+def engine_env():
+    """Entorno del motor sin credenciales HF (solo hacen falta para descargar)."""
+    env = dict(os.environ)
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        env.pop(key, None)
+    return env
+
 
 def bootstrap_result(state, served, context, output, reused):
     cfg = state.get("config", {})
@@ -1595,22 +1620,20 @@ def action_bootstrap(params):
 
     # 3) Espacio en disco antes de descargar nada.
     free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
-    gguf_files = [cfg["model_file"]] + [f for f in cfg.get("model_files") or []
-                                       if f != cfg["model_file"]]
-    if cfg.get("mmproj_file") and cfg["mmproj_file"] not in gguf_files:
-        gguf_files.append(cfg["mmproj_file"])
+    gguf_files = gguf_files_for(cfg)
+    disk_files = disk_files_for(cfg)
     model_sizes = params.get("model_sizes") or []
     model_hashes = params.get("model_hashes") or []
     if safetensors:
         model_cached = safetensors_cached(
-            MODELS / cfg["repo"], cfg.get("model_files") or [], model_sizes)
+            MODELS / cfg["repo"], cfg.get("model_files") or [], model_sizes, model_hashes)
         download = float(params.get("download_gib") or params.get("size_gib") or 0)
         # Motor vLLM/fork: instalacion pesada (CUDA 13) solo la primera vez.
         motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
         needed = motor_space + (2.0 if model_cached else download + 2.0)
     else:
         model_cached = all((MODELS / cfg["repo"] / f).is_file()
-                           and (MODELS / cfg["repo"] / f).stat().st_size > 0 for f in gguf_files)
+                           and (MODELS / cfg["repo"] / f).stat().st_size > 0 for f in disk_files)
         download = float(params.get("download_gib") or params.get("size_gib") or 34)
         needed = 8.0 if model_cached else download + 8.0
     if free / 1024**3 < needed:
@@ -1627,13 +1650,18 @@ def action_bootstrap(params):
         ensure_vllm(backend)
         model_path = ensure_safetensors(params["repo"], cfg.get("model_files") or [],
                                         params.get("download_gib"),
-                                        model_sizes, model_hashes)
-        tag_dir, env = WORK, dict(os.environ)
+                                        model_sizes, model_hashes,
+                                        verified=model_cached)
+        tag_dir, env = WORK, engine_env()
         env["VLLM_API_KEY"] = api_key
         cmd = serve_command(backend, model_path, alias, port, api_key, context)
         start_label = "Iniciando vLLM..."
     else:
         server, tag_dir, env = ensure_llama(cfg["llama_tag"])
+        env = dict(env)
+        for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+            env.pop(key, None)
+        # El mmproj se descarga/carga aparte (--mmproj), nunca como --shard.
         model_paths = [ensure_model(params["repo"], filename) for filename in gguf_files]
         model_path = model_paths[0]
         mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None

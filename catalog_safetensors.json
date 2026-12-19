@@ -14,6 +14,24 @@
    "params.json",
    "tekken.json"
   ],
+  "file_sizes": [
+   19998636842,
+   19978548978,
+   19998712196,
+   3314684526,
+   5169469,
+   3908,
+   33528416
+  ],
+  "file_hashes": [
+   "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
+   "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
+   "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
+   "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54",
+   "",
+   "",
+   "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+  ],
   "format": "safetensors",
   "gated": false,
   "gpu_requirement": "H100/H200 (SM90) o Blackwell SM100/103",

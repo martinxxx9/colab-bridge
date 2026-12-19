@@ -76,6 +76,10 @@ class ModelTests(unittest.TestCase):
                              "General", 4, 48, 8192, "mmproj.gguf")
         self.assertEqual(model.context(16, vision=True), 8192)
         self.assertEqual(model.context(16, vision=True, requested=32768), 0)
+        # Sin tamano de mmproj en catalogos antiguos, margen conservador explicito.
+        self.assertAlmostEqual(model.memory(8192, True) - model.memory(8192, False),
+                               models.UNKNOWN_PROJECTION_GIB)
+        self.assertGreater(models.UNKNOWN_PROJECTION_GIB, 1.2)
 
     def test_muse_glimmer_catalog_entry(self):
         q4 = [m for m in models.catalog("Q4_K_M")
@@ -101,6 +105,11 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(q6), 1)
         self.assertEqual(q6[0].file, "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
         self.assertIn("INT4-Q4_K", q6[0].name)
+        self.assertEqual(q6[0].quant, "INT4-Q4_K")
+        # Quant nativa bajo Q4_K_M tambien usa su quant real.
+        q4 = next(m for m in models.catalog("Q4_K_M")
+                  if m.repo == "meta-models/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(q4.quant, "INT4-Q4_K")
 
     def test_catalog_sizes_kv_license_and_offload_are_consistent(self):
         rows = {m.repo: m for m in models.catalog("Q4_K_M")
@@ -130,9 +139,15 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(flash.context(95), 0)
         self.assertEqual(rows["bartowski/Llama-3.3-70B-Instruct-GGUF"].license, "llama3.3")
         self.assertEqual(rows["unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"].kv, 96)
-        # El tamano del mmproj entra en memoria y descarga.
+        # El tamano del mmproj entra en memoria y descarga solo con vision activa.
         self.assertGreater(cyber.memory(8192, True) - cyber.memory(8192, False), 0.8)
-        self.assertAlmostEqual(cyber.download_gib, 30.63 + 0.84, places=2)
+        self.assertIsInstance(cyber._projection_memory(), float)
+        with_vision = cli.build_parser().parse_args(cyber.args(8192, True))
+        without_vision = cli.build_parser().parse_args(cyber.args(8192, False))
+        self.assertAlmostEqual(cli.resolve_up_options(with_vision, {})["download_gib"],
+                               30.63 + 0.84, places=2)
+        self.assertLess(cli.resolve_up_options(without_vision, {})["download_gib"],
+                        30.63 + 0.84)
 
     def test_corrupt_catalog_falls_back_to_bundled(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -192,12 +207,14 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.projection, "mmproj-model-BF16.gguf")
         self.assertTrue(model.vision)
         self.assertAlmostEqual(model.projection_gib, 1.0)
-        self.assertAlmostEqual(model.download_gib, 6.0)
+        self.assertAlmostEqual(model.download_gib, 5.0)
         self.assertAlmostEqual(model.memory(8192, True) - model.memory(8192, False), 1.0)
         args = cli.build_parser().parse_args(model.args(8192, True))
         opts = cli.resolve_up_options(args, {})
         self.assertEqual(opts["mmproj_file"], "mmproj-model-BF16.gguf")
-        self.assertEqual(opts["download_gib"], model.download_gib)
+        self.assertEqual(opts["download_gib"], 6.0)
+        args_off = cli.build_parser().parse_args(model.args(8192, False))
+        self.assertEqual(cli.resolve_up_options(args_off, {})["download_gib"], 5.0)
 
     def test_dflash_drafter_filtered_from_gguf_search(self):
         siblings = [
@@ -209,3 +226,103 @@ class ModelTests(unittest.TestCase):
         with patch.object(models, "hf_json", return_value={"siblings": siblings}):
             found = models.search("meta-models/Muse-Glimmer-1.5-30B-GGUF")
         self.assertEqual([m.file for m in found], ["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"])
+
+    def test_catalog_safetensors_bad_types_falls_back_and_has_manifest(self):
+        bundled = list(models.safetensors_catalog())
+        self.assertEqual(len(bundled), 1)
+        model = bundled[0]
+        self.assertEqual(len(model.file_sizes), len(model.files))
+        self.assertEqual(len(model.file_hashes), len(model.files))
+        self.assertEqual(model.file_sizes[0], 19998636842)
+        self.assertEqual(len(model.file_hashes[0]), 64)
+        with tempfile.TemporaryDirectory() as folder:
+            bad = Path(folder) / "catalog_safetensors.json"
+            rows = json.loads(Path("catalog_safetensors.json").read_text(encoding="utf-8"))
+            rows[0]["kv_kib"] = "x"
+            bad.write_text(json.dumps(rows), encoding="utf-8")
+            fallback = list(models.safetensors_catalog(bad))
+            self.assertEqual([m.repo for m in fallback], [model.repo])
+            rows = json.loads(Path("catalog_safetensors.json").read_text(encoding="utf-8"))
+            rows[0]["size_gib"] = float("inf")
+            bad.write_text(json.dumps(rows), encoding="utf-8")
+            self.assertEqual([m.repo for m in models.safetensors_catalog(bad)], [model.repo])
+        args = cli.build_parser().parse_args(model.args(524288, True))
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["model_sizes"], list(model.file_sizes))
+        self.assertEqual(opts["model_hashes"], list(model.file_hashes))
+
+    def test_gguf_profile_per_file_and_array_kv_heads(self):
+        import struct
+        def gguf_string(text):
+            raw = text.encode("utf-8")
+            return struct.pack("<Q", len(raw)) + raw
+        meta = b"GGUF" + struct.pack("<IQQ", 3, 0, 7)
+        meta += gguf_string("general.architecture") + struct.pack("<I", 8) + gguf_string("qwen3")
+        for key, value in (("block_count", 4), ("context_length", 32768)):
+            meta += gguf_string("qwen3." + key) + struct.pack("<II", 4, value)
+        meta += gguf_string("qwen3.attention.head_count") + struct.pack("<II", 4, 8)
+        meta += gguf_string("qwen3.attention.head_count_kv") + struct.pack("<II", 4, 4)
+        meta += gguf_string("qwen3.attention.head_count_kv") + struct.pack(
+            "<IIQ", 9, 4, 4) + struct.pack("<4I", 0, 2, 2, 0)
+        meta += gguf_string("qwen3.attention.key_length") + struct.pack("<II", 4, 128)
+        parsed = models._parse_gguf_metadata(meta)
+        # El parser guarda el ultimo valor de la clave repetida: la lista por capa.
+        self.assertEqual(parsed["qwen3.attention.head_count_kv"], [0, 2, 2, 0])
+        kv, limit, known = models._gguf_profile(parsed)
+        self.assertTrue(known)
+        self.assertEqual(limit, 32768)
+        self.assertEqual(kv, 2)  # sum(0,2,2,0)=4 unidades x 128 x 2(K+V) x 2 B / 1024
+        siblings = [
+            {"rfilename": "small-Q4_K_M.gguf", "size": 2 * 2**30},
+            {"rfilename": "big-Q4_K_M.gguf", "size": 8 * 2**30},
+        ]
+        profiles = {
+            "small-Q4_K_M.gguf": {"general.architecture": "a", "a.block_count": 4,
+                                  "a.context_length": 8192, "a.attention.head_count": 4,
+                                  "a.attention.head_count_kv": 1, "a.attention.key_length": 128},
+            "big-Q4_K_M.gguf": {"general.architecture": "b", "b.block_count": 40,
+                                "b.context_length": 131072, "b.attention.head_count": 8,
+                                "b.attention.head_count_kv": 4, "b.attention.key_length": 128},
+        }
+        with patch.object(models, "_gguf_metadata",
+                          side_effect=lambda repo, fn: profiles[fn]):
+            with patch.object(models, "hf_json", return_value={"siblings": siblings}):
+                found = {m.file: m for m in models.search("org/mixed-GGUF")}
+        self.assertEqual(found["small-Q4_K_M.gguf"].kv, 2)
+        self.assertEqual(found["small-Q4_K_M.gguf"].limit, 8192)
+        self.assertEqual(found["big-Q4_K_M.gguf"].kv, 80)
+        self.assertEqual(found["big-Q4_K_M.gguf"].limit, 131072)
+
+    def test_hf_headers_include_token_without_logging(self):
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_secreto12345"}):
+            headers = models._hf_headers({"Range": "bytes=0-1"})
+        self.assertEqual(headers["Authorization"], "Bearer hf_secreto12345")
+        self.assertEqual(headers["Range"], "bytes=0-1")
+
+    def test_kv_config_nested_fp8_and_vision_safetensors(self):
+        nested = {"text_config": {"num_hidden_layers": 28, "num_attention_heads": 16,
+                                   "num_key_value_heads": 8, "head_dim": 128,
+                                   "torch_dtype": "fp8"},
+                  "vision_config": {"hidden_size": 1152}}
+        self.assertEqual(models.kv_kib_from_config(nested), 112)  # 2 bytes (KV bf16), no 1
+        data = {
+            "siblings": [
+                {"rfilename": "model.safetensors", "size": 8 * 2**30,
+                 "lfs": {"sha256": "c" * 64}},
+                {"rfilename": "config.json", "size": 1000},
+                {"rfilename": "tokenizer.json", "size": 2000},
+            ],
+            "config": {"architectures": ["Qwen2VLForConditionalGeneration"],
+                       "model_type": "qwen2_vl", "max_position_embeddings": 32768,
+                       "text_config": nested["text_config"],
+                       "vision_config": {"hidden_size": 1152}},
+        }
+        with patch.object(models, "hf_json", return_value=data):
+            model = models.search("org/qwen2vl")[0]
+        self.assertTrue(model.vision)
+        self.assertEqual(model.kv, 112)
+        self.assertEqual(model.file_hashes[model.files.index("model.safetensors")], "c" * 64)
+        self.assertGreater(model.memory(8192, True), model.memory(8192, False))
+        args = cli.build_parser().parse_args(model.args(8192, True))
+        self.assertIn("--vision", model.args(8192, True))
+        self.assertTrue(args.vision)
