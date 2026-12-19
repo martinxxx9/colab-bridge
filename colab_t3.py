@@ -98,13 +98,50 @@ class ToolError(RuntimeError):
 # Salida y utilidades
 # ---------------------------------------------------------------------------
 
-# El registro de actividad del CLI es deliberadamente en espanol: la UI
-# traduce sus propios textos y etapas, pero no reescribe la salida del CLI.
-CLI_LANG = "es"
+# El registro del CLI se mantiene en espanol para la UI en es/gl. La UI en
+# ingles envia COLAB_T3_LANG=en y conserva el diccionario EN parcial historico.
+CLI_LANG = str(os.environ.get("COLAB_T3_LANG", "es") or "es").lower()
 
+_EN_TEXT = {
+    "Solicitando": "Requesting", "no disponible para esta cuenta": "not available for this account",
+    "sin capacidad": "no capacity", "Esperando disponibilidad en Colab": "Waiting for Colab capacity",
+    "Preparando la VM de Colab": "Preparing the Colab VM", "Esto puede tardar varios minutos la primera vez.": "This may take several minutes the first time.",
+    "GPU conseguida": "GPU acquired", "sesion": "session", "Sesion": "Session",
+    "Iniciando sesion en Colab (si ya tienes token, se reutiliza)...": "Starting the Colab session (an existing token is reused)...",
+    "Sesion de Colab lista.": "Colab session ready.", "Montando Google Drive. Autoriza el acceso solo si confías en esta VM.": "Mounting Google Drive. Authorize access only if you trust this VM.",
+    "Configuracion de OpenCode actualizada": "OpenCode configuration updated", "OpenCode reconoce el modelo": "OpenCode recognizes the model",
+    "Endpoint operativo": "Endpoint is ready", "Probando una peticion de chat minima (smoke test)...": "Testing a minimal chat request (smoke test)...",
+    "Smoke test correcto": "Smoke test passed", "Validando herramientas...": "Validating tools...",
+    "Abriendo tunel SSH local": "Opening local SSH tunnel", "Tunel SSH local activo": "Local SSH tunnel active",
+    "Cerrando tunel SSH local": "Closing local SSH tunnel", "Liberando GPU": "Releasing GPU",
+    "Sesión de Colab detenida.": "Colab session stopped.", "Sesion de Colab detenida.": "Colab session stopped.",
+    "Listo. La GPU ya no deberia estar consumiendo unidades.": "Done. The GPU should no longer consume units.",
+    "No hay ningun servidor remoto en marcha.": "No remote server is running.", "El servidor remoto ya estaba levantado": "The remote server was already running",
+    "El servidor ya esta configurado con estos parametros; comprobando salud...": "The server is already configured with these parameters; checking health...",
+    "Servidor reutilizado; no hace falta descargar ni reiniciar nada.": "Reusing the server; no download or restart is needed.",
+    "Disco:": "Disk:", "Poco espacio en disco": "Not enough disk space", "GPU:": "GPU:", "VRAM:": "VRAM:",
+    "Iniciando vLLM...": "Starting vLLM...", "Iniciando llama-server...": "Starting llama-server...",
+    "Servidor listo en": "Server ready at", "El servidor no estuvo listo tras": "The server was not ready after",
+    "Tiempo de espera agotado; comando terminado.": "Timed out; command stopped.",
+    "Interrumpido por el usuario.": "Interrupted by the user.", "Consejo: si Colab no tiene cupo, esto puede tardar; puedes dejar la ventana abierta.": "Tip: if Colab has no capacity, this may take a while; you can leave the window open.",
+    "No se ha descargado el modelo.": "The model was not downloaded.", "El tunel SSH no esta disponible": "The SSH tunnel is unavailable",
+    "Abriendo tunel Cloudflare hacia el servidor del modelo...": "Opening a Cloudflare tunnel to the model server...",
+    "Esperando a que el tunel publico responda...": "Waiting for the public tunnel to respond...",
+    "Tunel Cloudflare activo": "Cloudflare tunnel active", "Leyendo logs remotos": "Reading remote logs",
+    "Túnel SSH comprobado.": "SSH tunnel checked.", "OpenCode configurado en": "OpenCode configured at",
+    "OpenCode no tiene el proveedor": "OpenCode does not have provider",
+    "Consultando el servicio": "Contacting the service", "Preparando la máquina": "Preparing the machine",
+    "Conectando con Google": "Connecting to Google", "Clave copiada durante 45 s. Puede permanecer en el historial del portapapeles.": "Key copied for 45 s. It may remain in the clipboard history.",
+    "Actividad copiada al portapapeles.": "Activity copied to the clipboard.", "Copiado al portapapeles.": "Copied to the clipboard.",
+}
 
 def _localize(text):
-    return str(text)
+    if CLI_LANG != "en":
+        return str(text)
+    out = str(text)
+    for source, target in sorted(_EN_TEXT.items(), key=lambda item: len(item[0]), reverse=True):
+        out = out.replace(source, target)
+    return out
 
 def _clean(text):
     enc = getattr(sys.stdout, "encoding", None) or "utf-8"
@@ -309,12 +346,12 @@ def state_path():
     return state_dir() / "state.json"
 
 
-def load_state():
+def load_state(resolve_credentials=True):
     try:
         data = json.loads(state_path().read_text(encoding="utf-8"))
         if not isinstance(data,dict):
             return {}
-        if data.get("credential"):
+        if data.get("credential") and resolve_credentials:
             try:
                 import keyring
                 data["api_key"] = keyring.get_password("Colab Bridge",data["credential"])
@@ -543,7 +580,8 @@ def build_provider_entry(*, base_url, api_key, model_key, served_model_id, displ
         "output": ["text"],
     }
     if has_reasoning:
-        capabilities["reasoning"] = True
+        # Esquema vigente de OpenCode: capabilities.reasoning es un objeto.
+        capabilities["reasoning"] = {"supported": True}
     model = {
         "modelID": served_model_id,
         "name": display_name,
@@ -553,15 +591,20 @@ def build_provider_entry(*, base_url, api_key, model_key, served_model_id, displ
             "output": int(output),
         },
     }
-    if has_reasoning:
-        model["reasoning"] = True
-    options = {}
+    body = {}
     for key in ("temperature", "top_p", "top_k", "min_p"):
         value = (sampling or {}).get(key)
-        if isinstance(value, (int, float)) and value > 0:
-            options[key] = int(value) if key == "top_k" else float(value)
-    if options:
-        model["options"] = options
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if key == "temperature" and value < 0:
+                continue
+            if key in ("top_p", "min_p") and not 0 <= value <= 1:
+                continue
+            if key == "top_k" and value < 0:
+                continue
+            body[key] = int(value) if key == "top_k" else float(value)
+    if body:
+        # Campos del cuerpo de la peticion (esquema Config.ModelEncoded.body).
+        model["body"] = body
     entry = {
         "name": "Google Colab (Colab Bridge)",
         "package": "@opencode/ai/providers/openai-compatible",
@@ -1441,17 +1484,20 @@ def resolve_up_options(args, previous):
     reasoning_parser = str(reasoning_parser or "") if reasoning else ""
 
     sampling = {}
-    for key, kind, high in (("temperature", float, 5.0), ("top_p", float, 1.0),
-                            ("min_p", float, 1.0), ("top_k", int, 1_000_000)):
+    for key, kind, low, high in (("temperature", float, 0.0, 5.0),
+                                 ("top_p", float, 0.0, 1.0),
+                                 ("min_p", float, 0.0, 1.0),
+                                 ("top_k", int, 0, 1_000_000)):
         value = getattr(args, key, None)
         if value is None:
-            value = base.get(key, 0.0) if repo == base.get("repo") else 0.0
-        try:
-            value = kind(value or 0)
-        except (TypeError, ValueError) as exc:
-            raise ToolError(f"--{key.replace('_', '-')} no valido.") from exc
-        if value < 0 or (key in ("top_p", "min_p") and value > 1.0):
-            raise ToolError(f"--{key.replace('_', '-')} fuera de rango.")
+            value = base.get(key) if repo == base.get("repo") else None
+        if value is not None:
+            try:
+                value = kind(value)
+            except (TypeError, ValueError) as exc:
+                raise ToolError(f"--{key.replace('_', '-')} no valido.") from exc
+            if value < low or value > high:
+                raise ToolError(f"--{key.replace('_', '-')} fuera de rango.")
         sampling[key] = value
     context_limit = int(getattr(args, "context_limit", None) or
                         (base.get("context_limit") if repo == base.get("repo") else 0) or 0)
@@ -1531,19 +1577,41 @@ def _provisional_state(opts, previous):
         "vision": opts.get("vision", False),
         "reasoning": opts.get("reasoning", False),
         "reasoning_parser": opts.get("reasoning_parser", ""),
-        "temperature": opts.get("temperature", 0.0),
-        "top_p": opts.get("top_p", 0.0),
-        "top_k": opts.get("top_k", 0),
-        "min_p": opts.get("min_p", 0.0),
+        "temperature": opts.get("temperature"),
+        "top_p": opts.get("top_p"),
+        "top_k": opts.get("top_k"),
+        "min_p": opts.get("min_p"),
         "updated_at": _utc_now(),
     })
     return st
 
 
+def _merge_existing_body(entry, cfg_path, provider_id, model_key):
+    """Conserva los campos de body que el usuario haya ajustado a mano."""
+    try:
+        if not Path(cfg_path).is_file():
+            return entry
+        doc = load_opencode_doc(cfg_path)
+        old_model = ((doc.get("providers") or {}).get(provider_id) or {}).get("models", {}).get(model_key)
+        if not isinstance(old_model, dict):
+            return entry
+        old_body = old_model.get("body")
+        if not isinstance(old_body, dict):
+            return entry
+        model = entry["models"][model_key]
+        body = dict(model.get("body") or {})
+        body.update(old_body)
+        if body:
+            model["body"] = body
+    except Exception:
+        pass
+    return entry
+
+
 def _save_opencode(state, *, base_url, context, output, served_model_id):
     cfg_path = Path(state["opencode_config"]).expanduser()
     sampling = {key: state[key] for key in ("temperature", "top_p", "top_k", "min_p")
-                if isinstance(state.get(key), (int, float)) and state.get(key) > 0}
+                if isinstance(state.get(key), (int, float)) and not isinstance(state.get(key), bool)}
     entry = build_provider_entry(
         base_url=base_url,
         api_key=state["api_key"],
@@ -1556,6 +1624,7 @@ def _save_opencode(state, *, base_url, context, output, served_model_id):
         has_reasoning=bool(state.get("reasoning")),
         sampling=sampling,
     )
+    entry = _merge_existing_body(entry, cfg_path, state["provider"], state["alias"])
     changed, backup = update_opencode_provider(cfg_path, state["provider"], entry)
     if changed:
         ok(f"Configuracion de OpenCode actualizada: {cfg_path}")
@@ -1822,10 +1891,10 @@ def cmd_up(args):
         "size_gib": getattr(args, "size_gib", None),
         "reasoning": opts.get("reasoning", False),
         "reasoning_parser": opts.get("reasoning_parser", ""),
-        "temperature": opts.get("temperature", 0.0),
-        "top_p": opts.get("top_p", 0.0),
-        "top_k": opts.get("top_k", 0),
-        "min_p": opts.get("min_p", 0.0),
+        "temperature": opts.get("temperature"),
+        "top_p": opts.get("top_p"),
+        "top_k": opts.get("top_k"),
+        "min_p": opts.get("min_p"),
     }
     emit("")
     motor = {"llamacpp": "llama.cpp + modelo GGUF",
@@ -2148,14 +2217,17 @@ def _catalog_context_limit(repo, model_file, quant):
     """Limite de contexto declarado en el catalogo local para un GGUF conocido."""
     try:
         import models
+        fallback = 0
         for model in models.catalog(quant or DEFAULT_QUANT):
             if model.format != "gguf" or model.repo != repo:
                 continue
-            if model_file in (model.file, *model.files) or model.repo == repo:
+            if model_file in (model.file, *model.files):
                 return int(model.limit or 0)
+            if not fallback:
+                fallback = int(model.limit or 0)
+        return fallback
     except Exception:
-        pass
-    return 0
+        return 0
 
 
 def add_up_arguments(parser):

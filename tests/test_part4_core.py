@@ -41,13 +41,19 @@ class ModelContractTests(unittest.TestCase):
             model = models.search("org/qwen3-vl")[0]
         self.assertEqual(model.backend, "vllm")
         self.assertTrue(model.vision)
-        self.assertTrue(model.reasoning)
-        self.assertEqual(model.reasoning_parser, "qwen3")
+        # Qwen3-VL-Instruct no razona por defecto; no debe declararse reasoning.
+        self.assertFalse(model.reasoning)
 
         data["config"] = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}
         with mock.patch.object(models, "hf_json", return_value=data):
             text_only = models.search("org/qwen3")[0]
         self.assertFalse(text_only.vision)
+        self.assertFalse(text_only.reasoning)
+
+        with mock.patch.object(models, "hf_json", return_value=data):
+            thinking = models.search("org/Qwen3-8B-Thinking")[0]
+        self.assertTrue(thinking.reasoning)
+        self.assertEqual(thinking.reasoning_parser, "qwen3")
 
         # config.json descargado aparte (la API no trae config): manda vision_config.
         data["config"] = {}
@@ -72,6 +78,35 @@ class ModelContractTests(unittest.TestCase):
         self.assertTrue(models.config_vision({"text_config": {"vision_config": {}}}, "Mistral3ForCausalLM"))
         self.assertTrue(models.config_vision({"vision_config": {"hidden_size": 1024}}, "Custom"))
         self.assertFalse(models.config_vision({"model_type": "qwen3"}, "Qwen3ForCausalLM"))
+
+    def test_reasoning_profile_by_variant_not_bare_architecture(self):
+        profile = models._reasoning_profile
+        self.assertEqual(profile("org/Qwen3-8B-Instruct-2507", "Qwen3-8B-Instruct-2507",
+                                 "General", "Qwen3ForCausalLM", "qwen3", "vllm"), (False, ""))
+        self.assertEqual(profile("org/Qwen3-VL-8B-Instruct", "Qwen3-VL-8B-Instruct",
+                                 "Vision", "Qwen3VLForConditionalGeneration", "qwen3_vl", "vllm"), (False, ""))
+        self.assertEqual(profile("org/Qwen3-Coder-30B", "Qwen3-Coder-30B",
+                                 "Coding", "Qwen3MoeForCausalLM", "qwen3_moe", "vllm"), (False, ""))
+        self.assertEqual(profile("org/DeepSeek-V3", "DeepSeek-V3", "General",
+                                 "DeepseekV3ForCausalLM", "deepseek_v3", "vllm"), (False, ""))
+        self.assertEqual(profile("org/DeepSeek-R1-Distill-Qwen-32B", "DeepSeek-R1-Distill-Qwen-32B",
+                                 "Reasoning", "DeepseekV3ForCausalLM", "deepseek_v3", "vllm"),
+                         (True, "deepseek_r1"))
+        self.assertEqual(profile("org/GLM-4-9B-Instruct", "GLM-4-9B-Instruct", "General",
+                                 "Glm4ForCausalLM", "glm4", "vllm"), (False, ""))
+        self.assertEqual(profile("org/GLM-4.5-Air", "GLM-4.5-Air", "General",
+                                 "Glm4ForCausalLM", "glm4", "vllm"), (True, "glm45"))
+        self.assertEqual(profile("org/Qwen3-8B-Thinking", "Qwen3-8B-Thinking", "Reasoning",
+                                 "Qwen3ForCausalLM", "qwen3", "vllm"), (True, "qwen3"))
+        self.assertEqual(profile("org/gpt-oss-20b", "gpt-oss-20b", "General",
+                                 "GptOssForCausalLM", "gpt_oss", "vllm"), (True, "openai_gptoss"))
+        self.assertEqual(profile("mistralai/NemoChonk-Nano-95B-A7B-Preview", "NemoChonk", "General",
+                                 "MistralNative", "", "vllm-mistral-fork"), (True, "mistral"))
+        catalog = list(models.catalog("Q4_K_M"))
+        coder = next(m for m in catalog if m.repo == "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF")
+        reasoning = next(m for m in catalog if m.repo == "unsloth/Qwen3-8B-GGUF")
+        self.assertFalse(coder.reasoning)
+        self.assertTrue(reasoning.reasoning)
 
     def test_sampling_and_reasoning_metadata_per_model(self):
         catalog = list(models.catalog("Q4_K_M"))
@@ -171,6 +206,15 @@ class AgentContractTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--top-k") + 1], "20")
         self.assertEqual(cmd[cmd.index("--reasoning-format") + 1], "deepseek")
         self.assertNotIn("--parallel", cmd)
+        self.assertIn("--kv-unified", cmd)
+        # temperature=0 es un valor valido y no debe sustituirse por el default.
+        zero = self.agent.gguf_command(
+            "llama-server", ["/m.gguf"], None, 8192, 8090, "k", "m",
+            sampling={"temperature": 0, "top_p": 0, "top_k": 0, "min_p": 0})
+        self.assertEqual(zero[zero.index("--temp") + 1], "0")
+        self.assertEqual(zero[zero.index("--top-p") + 1], "0")
+        self.assertEqual(zero[zero.index("--top-k") + 1], "0")
+        self.assertEqual(zero[zero.index("--min-p") + 1], "0")
 
     def test_vllm_generic_has_tool_and_reasoning_parser_and_output_cap(self):
         cmd = self.agent.serve_command(
@@ -184,17 +228,72 @@ class AgentContractTests(unittest.TestCase):
         self.assertNotIn("temperature", override)
         self.assertNotIn("--trust-remote-code", cmd)
 
-    def test_vllm_fork_carries_sampling_and_output_cap(self):
+    def test_vllm_fork_does_not_risk_unverified_override_config(self):
         cmd = self.agent.serve_command(
             "vllm-mistral-fork", "/models/m", "alias", 8090, "k", 524288,
             output=16384, sampling={"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
-        override = json.loads(cmd[cmd.index("--override-generation-config") + 1])
-        self.assertEqual(override["max_new_tokens"], 16384)
-        self.assertEqual(override["temperature"], 1.0)
-        self.assertEqual(override["top_p"], 1.0)
-        self.assertEqual(override["min_p"], 0.005)
+        self.assertNotIn("--override-generation-config", cmd)
         self.assertEqual(cmd[cmd.index("--reasoning-parser") + 1], "mistral")
         self.assertEqual(cmd[cmd.index("--tool-call-parser") + 1], "mistral")
+
+    def test_cloudflared_url_parsing_and_readiness_check_are_real(self):
+        agent = self.agent
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.TUNNEL_LOG = Path(tmp) / "cloudflared.log"
+            agent.TUNNEL_LOG.write_text(
+                "INF |  https://demo-123.trycloudflare.com  |\n", encoding="utf-8")
+            self.assertEqual(agent._cloudflared_url(), "https://demo-123.trycloudflare.com")
+            agent.TUNNEL_LOG.write_text("sin url todavia\n", encoding="utf-8")
+            self.assertIsNone(agent._cloudflared_url())
+        # Health-check real contra un servidor HTTP local (sin mocks de _url_works).
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                ok = self.path == "/v1/models" and self.headers.get("Authorization") == "Bearer fixture"
+                body = b'{"object":"list","data":[]}' if ok else b'{"error":"no"}'
+                self.send_response(200 if ok else 401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            root = f"http://127.0.0.1:{server.server_address[1]}"
+            self.assertTrue(agent._url_works(root, "fixture"))
+            self.assertFalse(agent._url_works(root, "wrong"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_tool_parser_uses_hermes_for_qwen2_5_coder_and_qwen3_coder_for_qwen3(self):
+        self.assertEqual(self.agent.tool_call_parser_for(
+            "Qwen2ForCausalLM", "qwen2", "org/Qwen2.5-Coder-32B-Instruct"), "hermes")
+        self.assertEqual(self.agent.tool_call_parser_for(
+            "Qwen3MoeForCausalLM", "qwen3_moe", "org/Qwen3-Coder-30B-A3B"), "qwen3_coder")
+        self.assertEqual(self.agent.tool_call_parser_for(
+            "Qwen3ForCausalLM", "qwen3", "org/Qwen3-8B"), "hermes")
+
+    def test_generic_vllm_does_not_infer_reasoning_from_bare_qwen3_or_deepseek_v3(self):
+        for architecture, repo in (("Qwen3ForCausalLM", "org/Qwen3-8B-Instruct-2507"),
+                                   ("Qwen3MoeForCausalLM", "org/Qwen3-Coder-30B"),
+                                   ("DeepseekV3ForCausalLM", "org/DeepSeek-V3"),
+                                   ("Glm4ForCausalLM", "org/GLM-4-9B-Instruct")):
+            cmd = self.agent.serve_command("vllm", "/m", "a", 8090, "k", 8192,
+                                           architecture=architecture, repo=repo)
+            self.assertNotIn("--reasoning-parser", cmd, architecture)
+        thinking = self.agent.serve_command(
+            "vllm", "/m", "a", 8090, "k", 8192,
+            architecture="Qwen3ForCausalLM", repo="org/Qwen3-8B-Thinking")
+        self.assertEqual(thinking[thinking.index("--reasoning-parser") + 1], "qwen3")
+        r1 = self.agent.serve_command(
+            "vllm", "/m", "a", 8090, "k", 8192,
+            architecture="DeepseekV3ForCausalLM", repo="org/DeepSeek-R1")
+        self.assertEqual(r1[r1.index("--reasoning-parser") + 1], "deepseek_r1")
 
     def test_expected_config_tracks_new_engine_knobs(self):
         params = {"repo": "o/m", "alias": "m", "model_file": "f.gguf", "mmproj_file": "",
@@ -209,6 +308,10 @@ class AgentContractTests(unittest.TestCase):
         self.assertEqual(cfg["top_k"], 20)
         self.assertTrue(cfg["reasoning"])
         self.assertEqual(cfg["reasoning_parser"], "qwen3")
+        zero = self.agent.expected_config(dict(params, temperature=0.0, top_p=0.0,
+                                                top_k=0, min_p=0.0), 32768)
+        self.assertEqual((zero["temperature"], zero["top_p"], zero["top_k"], zero["min_p"]),
+                         (0.0, 0.0, 0, 0.0))
 
     def test_cloudflared_full_action_offline(self):
         agent = self.agent
@@ -224,10 +327,16 @@ class AgentContractTests(unittest.TestCase):
                 "config": {"port": 8090, "api_key": "k"}, "pid": 111,
                 "cloudflared_pid": None, "tunnel_url": None})
             proc = mock.Mock(pid=222)
-            with mock.patch.object(agent.subprocess, "Popen", return_value=proc) as popen, \
+
+            def fake_popen(*args, **kwargs):
+                # El parser real de _cloudflared_url lee el log del proceso.
+                agent.TUNNEL_LOG.write_text(
+                    "INF |  https://demo.trycloudflare.com  |\n", encoding="utf-8")
+                return proc
+
+            with mock.patch.object(agent.subprocess, "Popen", side_effect=fake_popen) as popen, \
                     mock.patch.object(agent, "pid_alive", return_value=True), \
-                    mock.patch.object(agent, "_cloudflared_url", return_value="https://demo.trycloudflare.com"), \
-                    mock.patch.object(agent, "_url_works", return_value=True):
+                    mock.patch.object(agent.time, "sleep"):
                 result = agent.action_cloudflared({})
             self.assertEqual(result["tunnel_url"], "https://demo.trycloudflare.com")
             self.assertFalse(result["reused"])
@@ -302,6 +411,62 @@ class AgentContractTests(unittest.TestCase):
             self.assertEqual(saved["config"]["context_limit"], 32768)
             self.assertEqual(saved["config"]["reasoning"], True)
 
+    def test_gguf_context_length_parser_and_unknown_external_cap(self):
+        agent = self.agent
+        import struct
+
+        def text(value):
+            raw = value.encode("utf-8")
+            return struct.pack("<Q", len(raw)) + raw
+
+        def gguf_bytes(limit=32768, key="qwen2.context_length"):
+            parts = [b"GGUF", struct.pack("<I", 3), struct.pack("<QQ", 0, 2),
+                     text("general.architecture"), struct.pack("<I", 8), text("qwen2"),
+                     text(key), struct.pack("<I", 4), struct.pack("<I", limit)]
+            return b"".join(parts)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            model = base / "m.gguf"
+            model.write_bytes(gguf_bytes())
+            self.assertEqual(agent.gguf_context_length(model), 32768)
+            model.write_bytes(gguf_bytes(65536, "general.context_length"))
+            self.assertEqual(agent.gguf_context_length(model), 65536)
+            model.write_bytes(b"not a gguf")
+            self.assertEqual(agent.gguf_context_length(model), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            agent.WORK = base / "work"
+            agent.MODELS = base / "models"
+            agent.DOWNLOADS = agent.WORK / "downloads"
+            agent.STATE_PATH = agent.WORK / "server.json"
+            agent.SERVER_LOG = agent.WORK / "llama-server.log"
+            model = base / "unknown.gguf"
+            model.write_bytes(gguf_bytes(32768))
+            gpu = {"name": "NVIDIA A100", "vram_mib": 81920, "driver": "580", "compute_capability": "8.0"}
+            params = {"action": "bootstrap", "format": "gguf", "repo": "org/unknown-GGUF",
+                      "model_file": "unknown.gguf", "mmproj_file": "", "alias": "alias",
+                      "context": 0, "output": 16384, "port": 8090, "api_key": "k",
+                      "llama_tag": "test"}  # sin context_limit: externo desconocido
+            proc = mock.Mock(pid=4444)
+            with mock.patch.object(agent, "detect_gpu", return_value=gpu), \
+                    mock.patch.object(agent, "ensure_llama", return_value=(base / "llama-server", base, {})), \
+                    mock.patch.object(agent, "ensure_model", return_value=model), \
+                    mock.patch.object(agent, "port_in_use", return_value=False), \
+                    mock.patch.object(agent.subprocess, "Popen", return_value=proc) as popen, \
+                    mock.patch.object(agent, "wait_ready", return_value="alias"), \
+                    mock.patch.object(agent, "served_context", return_value=32768), \
+                    mock.patch.object(agent.shutil, "disk_usage", return_value=mock.Mock(free=200 * 1024**3)), \
+                    mock.patch.object(agent, "pid_alive", return_value=True), \
+                    mock.patch.object(agent, "read_json", return_value=None):
+                result = agent.action_bootstrap(params)
+            self.assertEqual(result["context"], 32768)
+            cmd = popen.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("-c") + 1], "32768")
+            saved = json.loads(agent.STATE_PATH.read_text(encoding="utf-8"))
+            self.assertEqual(saved["config"]["context"], 32768)
+
 
 class CliContractTests(unittest.TestCase):
     def test_smoke_chat_accepts_content_list(self):
@@ -320,10 +485,14 @@ class CliContractTests(unittest.TestCase):
         with mock.patch.object(cli, "http_json", return_value=(200, bad, "")):
             self.assertFalse(cli.test_tools("http://localhost", "k", "m"))
 
-    def test_cli_log_is_spanish_only(self):
+    def test_cli_log_is_spanish_default_and_keeps_english_dictionary(self):
         self.assertEqual(cli.CLI_LANG, "es")
         for text in ("Solicitando A100...", "Sesion de Colab lista.", "ERROR: fallo"):
             self.assertEqual(cli._localize(text), text)
+        with mock.patch.object(cli, "CLI_LANG", "en"):
+            self.assertIn("Requesting", cli._localize("Solicitando A100..."))
+            self.assertEqual(cli._localize("Consultando el servicio"), "Contacting the service")
+            self.assertEqual(cli._localize("Sesion de Colab lista."), "Colab session ready.")
 
     def test_provider_entry_declares_reasoning_and_options(self):
         entry = cli.build_provider_entry(
@@ -332,18 +501,46 @@ class CliContractTests(unittest.TestCase):
             has_vision=True, has_reasoning=True,
             sampling={"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "top_k": 20})
         model = entry["models"]["m"]
-        self.assertTrue(model["reasoning"])
-        self.assertTrue(model["capabilities"]["reasoning"])
-        self.assertEqual(model["options"], {"temperature": 1.0, "top_p": 1.0, "top_k": 20, "min_p": 0.005})
+        # Claves validas del esquema vigente Config.ModelEncoded.
+        self.assertNotIn("options", model)
+        self.assertNotIn("reasoning", model)
+        self.assertEqual(model["capabilities"]["reasoning"], {"supported": True})
+        self.assertEqual(model["body"], {"temperature": 1.0, "top_p": 1.0, "top_k": 20, "min_p": 0.005})
         plain = cli.build_provider_entry(
             base_url="http://x", api_key="k", model_key="m", served_model_id="m",
             display_name="M", context=4096, output=1024, has_vision=False)
-        self.assertNotIn("reasoning", plain["models"]["m"])
-        self.assertNotIn("options", plain["models"]["m"])
+        self.assertNotIn("reasoning", plain["models"]["m"]["capabilities"])
+        self.assertNotIn("body", plain["models"]["m"])
+        # temperature=0 debe conservarse.
+        zero = cli.build_provider_entry(
+            base_url="http://x", api_key="k", model_key="m", served_model_id="m",
+            display_name="M", context=4096, output=1024, has_vision=False,
+            sampling={"temperature": 0.0, "top_p": 0.0, "top_k": 0, "min_p": 0.0})
+        self.assertEqual(zero["models"]["m"]["body"],
+                         {"temperature": 0.0, "top_p": 0.0, "top_k": 0, "min_p": 0.0})
 
-    def test_save_opencode_passes_state_sampling_and_reasoning(self):
+    def test_sampling_ranges_validated_and_zero_preserved(self):
+        for argv in (["--temperature", "100"], ["--temperature", "-1"],
+                     ["--top-p", "1.5"], ["--min-p", "2"], ["--top-k", "-1"]):
+            with self.assertRaises(cli.ToolError, msg=argv):
+                cli.resolve_up_options(cli.build_parser().parse_args(["up", *argv]), {})
+        opts = cli.resolve_up_options(cli.build_parser().parse_args(
+            ["up", "--temperature", "0", "--top-p", "0", "--top-k", "0", "--min-p", "0"]), {})
+        self.assertEqual((opts["temperature"], opts["top_p"], opts["top_k"], opts["min_p"]),
+                         (0.0, 0.0, 0, 0.0))
+        model = models.Model("Zero", "o/m", "m.gguf", "General", 1, 16, 8192,
+                             temperature=0.0, top_p=0.0, top_k=0, min_p=0.0)
+        args = cli.build_parser().parse_args(model.args(8192, False))
+        self.assertEqual(args.temperature, 0.0)
+        self.assertEqual(args.top_p, 0.0)
+        self.assertEqual(args.top_k, 0)
+        self.assertEqual(args.min_p, 0.0)
+
+    def test_save_opencode_passes_state_sampling_and_reasoning_and_preserves_user_body(self):
         with tempfile.TemporaryDirectory() as folder:
             cfg = Path(folder) / "opencode.json"
+            cfg.write_text(json.dumps({"providers": {"colab": {"models": {"m": {
+                "body": {"temperature": 0.2, "custom_flag": True}}}}}}), encoding="utf-8")
             state = {"opencode_config": str(cfg), "provider": "colab", "alias": "m",
                      "display_name": "M", "api_key": "k", "reasoning": True,
                      "temperature": 0.7, "top_p": 0.8, "top_k": 20, "vision": True}
@@ -352,8 +549,11 @@ class CliContractTests(unittest.TestCase):
                 cli._save_opencode(state, base_url="http://127.0.0.1:18080/v1",
                                    context=8192, output=4096, served_model_id="m")
             model = json.loads(cfg.read_text(encoding="utf-8"))["providers"]["colab"]["models"]["m"]
-            self.assertTrue(model["reasoning"])
-            self.assertEqual(model["options"], {"temperature": 0.7, "top_p": 0.8, "top_k": 20})
+            self.assertEqual(model["capabilities"]["reasoning"], {"supported": True})
+            self.assertNotIn("options", model)
+            self.assertNotIn("reasoning", model)
+            self.assertEqual(model["body"], {"temperature": 0.2, "top_p": 0.8,
+                                             "top_k": 20, "custom_flag": True})
 
 
 class PersistenceTests(unittest.TestCase):
@@ -372,6 +572,22 @@ class PersistenceTests(unittest.TestCase):
             with self.assertRaises(cli.ToolError) as error:
                 cli.save_state({"secure": True, "session": "mysession", "api_key": "secret"})
             self.assertIn("llavero", str(error.exception))
+
+    def test_load_state_can_skip_keyring_for_ui_thread(self):
+        vault = mock.Mock()
+        vault.get_password.return_value = "secret"
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, COLAB_T3_HOME=folder), \
+                mock.patch.dict(sys.modules, keyring=vault):
+            cli.save_state({"secure": True, "session": "mysession", "api_key": "secret"})
+            vault.reset_mock()
+            raw = cli.load_state(resolve_credentials=False)
+            vault.get_password.assert_not_called()
+            self.assertEqual(raw["credential"], "mysession")
+            self.assertNotIn("api_key", raw)
+            full = cli.load_state()
+            vault.get_password.assert_called_once_with("Colab Bridge", "mysession")
+            self.assertEqual(full["api_key"], "secret")
 
     def test_corrupt_and_future_state_is_handled(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, COLAB_T3_HOME=folder):
@@ -462,7 +678,24 @@ class CriticalPathTests(unittest.TestCase):
                     cli.open_ssh_tunnel(state, Path(__file__), "s", Path("key"), 18080, 8090, "k", "m")
             self.assertIn("termino antes de abrirse", str(error.exception))
 
+    def test_models_catalog_objects_are_cached_between_refreshes(self):
+        models._gguf_models.cache_clear()
+        models._safetensors_models.cache_clear()
+        first = list(models.catalog("Q4_K_M"))
+        second = list(models.catalog("Q4_K_M"))
+        self.assertEqual(len(first), len(second))
+        self.assertTrue(all(a is b for a, b in zip(first, second)))
+
+    def test_catalog_context_limit_exact_and_fallback(self):
+        self.assertEqual(cli._catalog_context_limit(
+            "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF",
+            "Qwen2.5-Coder-32B-Instruct-Q4_K_M.gguf", "Q4_K_M"), 32768)
+        self.assertEqual(cli._catalog_context_limit(
+            "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF", "otro.gguf", "Q4_K_M"), 32768)
+        self.assertEqual(cli._catalog_context_limit("org/externo", "x.gguf", "Q4_K_M"), 0)
+
     def test_setup_login_doctor_commands_offline(self):
+        emitted = []
         with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.dict(os.environ, COLAB_T3_HOME=folder), \
                 mock.patch.object(cli, "PORTABLE", True), \
@@ -470,14 +703,28 @@ class CriticalPathTests(unittest.TestCase):
                 mock.patch.object(cli, "ensure_ssh_identity", return_value=Path("key")), \
                 mock.patch.object(cli, "_ssh_exe", return_value="ssh"), \
                 mock.patch.object(cli, "_ssh_keygen", return_value="ssh-keygen"), \
-                mock.patch.object(cli, "find_bash", return_value=None), \
-                mock.patch.object(cli, "run_stream", return_value=(0, "")), \
-                mock.patch.object(cli, "emit"), \
-                mock.patch.object(cli.shutil, "which", return_value=None), \
+                mock.patch.object(cli, "find_bash", return_value="/bin/bash"), \
+                mock.patch.object(cli, "run_stream", return_value=(0, "")) as run_stream, \
+                mock.patch.object(cli, "emit", side_effect=lambda text="", end="\n": emitted.append(str(text))), \
+                mock.patch.object(cli.shutil, "which", return_value="opencode.exe"), \
                 mock.patch.object(cli, "run_capture") as run_capture:
             run_capture.return_value = SimpleNamespace(stdout="colab 0.8.1\n", returncode=0)
             self.assertEqual(cli.main(["setup"]), 0)
+            text = "\n".join(emitted)
+            self.assertIn("== colab-t3 setup ==", text)
+            self.assertIn("OpenCode:     opencode.exe", text)
+            self.assertIn("Git Bash:     disponible", text)
+            self.assertIn("Siguiente paso:  colab-t3 login", text)
+            emitted.clear()
             self.assertEqual(cli.main(["login"]), 0)
+            run_stream.assert_called_once()
+            cmd = run_stream.call_args.args[0]
+            self.assertEqual(cmd[-1], "sessions")
+            self.assertIn("Sesion de Colab lista.", "\n".join(emitted))
+            run_stream.return_value = (1, "fallo")
+            with self.assertRaises(cli.ToolError):
+                cli.cmd_login(SimpleNamespace())
+            run_stream.return_value = (0, "")
         with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.dict(os.environ, COLAB_T3_HOME=folder), \
                 mock.patch.object(cli, "colab_exe", return_value=Path(__file__)), \
@@ -486,10 +733,28 @@ class CriticalPathTests(unittest.TestCase):
                 mock.patch.object(cli, "default_opencode_config", return_value=Path(folder) / "none.json"), \
                 mock.patch.object(cli.Path, "home", return_value=Path(folder)), \
                 mock.patch.object(cli, "run_capture") as run_capture, \
-                mock.patch.object(cli, "emit"), \
+                mock.patch.object(cli, "emit") as emit, \
                 mock.patch.object(cli.shutil, "which", return_value=None):
             run_capture.return_value = SimpleNamespace(stdout="colab 0.8.1\n", returncode=0)
             self.assertEqual(cli.main(["doctor"]), 0)
+            emitted_text = "\n".join(str(call.args[0]) for call in emit.call_args_list if call.args)
+            self.assertIn("== colab-t3 doctor ==", emitted_text)
+            self.assertIn("Python:", emitted_text)
+            self.assertIn("Cliente ssh no encontrado.", emitted_text)
+            self.assertIn("aviso(s)", emitted_text)
+            self.assertIn("version", run_capture.call_args.args[0])
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, COLAB_T3_HOME=folder), \
+                mock.patch.object(cli, "colab_exe", return_value=Path(folder) / "missing-colab"), \
+                mock.patch.object(cli, "_ssh_exe", return_value=None), \
+                mock.patch.object(cli, "find_bash", return_value=None), \
+                mock.patch.object(cli, "default_opencode_config", return_value=Path(folder) / "none.json"), \
+                mock.patch.object(cli.Path, "home", return_value=Path(folder)), \
+                mock.patch.object(cli, "emit") as emit, \
+                mock.patch.object(cli.shutil, "which", return_value=None):
+            self.assertEqual(cli.main(["doctor"]), 0)
+            emitted_text = "\n".join(str(call.args[0]) for call in emit.call_args_list if call.args)
+            self.assertIn("Colab CLI no instalado", emitted_text)
 
     def test_reconnect_success_persists_tunnel(self):
         state = {"active": True, "api_key": "k", "session": "s", "tunnel_mode": "ssh",
@@ -563,6 +828,10 @@ class I18nAndLauncherTests(unittest.TestCase):
             self.assertNotIn(" no portapapeis", value, key)
             self.assertNotIn("no portapapeis", value, key)
         self.assertEqual(galician.TEXT["Más modelos"], "Máis modelos")
+        self.assertEqual(galician.TEXT["Copiar clave"], "Copiar chave")
+        for key in ("Copiar clave", "Pega URL, modelo y clave en tu cliente. OpenCode no cambia."):
+            self.assertIn("chave", galician.TEXT[key], key)
+        self.assertNotIn("clave", galician.TEXT["Clave copiada durante 45 s. Puede permanecer en el historial del portapapeles."].lower())
 
     def test_guide_has_three_languages(self):
         for code in ("en", "es", "gl"):
@@ -576,6 +845,9 @@ class I18nAndLauncherTests(unittest.TestCase):
         self.assertIn("/v1/embeddings", doc)
         self.assertIn("No se sirve", doc)
         self.assertIn("StrictHostKeyChecking=no", doc)
+        decisions = (ROOT / "docs" / "decisions.md").read_text(encoding="utf-8")
+        self.assertIn("no como tope duro", decisions)
+        self.assertNotIn("se impone en el motor", decisions)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("/v1/embeddings", readme)
         self.assertIn("español", readme)
@@ -584,8 +856,11 @@ class I18nAndLauncherTests(unittest.TestCase):
         source = (ROOT / "Launcher.cs").read_text(encoding="utf-8")
         for needle in ("launcher.log", "MaxLogBytes", "RedirectStandardError",
                        "BeginErrorReadLine", "StartupGraceMs", "ShowError", "logPath",
-                       "return earlyCode", "static int Main"):
+                       "return earlyCode", "static int Main", "HasInteractiveDesktop",
+                       "SessionId != 0", "el lanzador termina"):
             self.assertIn(needle, source)
+        self.assertNotIn("child.WaitForExit();\n            int code = child.ExitCode", source)
+        self.assertNotIn("using System.Threading;", source)
         compiler = Path(os.environ.get("SystemRoot", r"C:\Windows")) / \
             "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
         if os.name == "nt" and compiler.is_file():

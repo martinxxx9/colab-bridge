@@ -7,6 +7,7 @@ import time
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 if find_spec("PySide6"):
@@ -86,16 +87,60 @@ class Part4DesktopTests(unittest.TestCase):
             w = self.make()
             load.assert_not_called()
             w.startup()
-            self.assertEqual(background.call_args.args[0], "state")
+            kinds = [call.args[0] for call in background.call_args_list]
+            self.assertEqual(kinds, ["state", "orphan", "catalog-warm"])
             self.assertTrue(w._startup_done)
             w.startup()
-            self.assertEqual(background.call_count, 1)
+            self.assertEqual(background.call_count, 3)
+            # Mientras carga el estado no se puede lanzar trabajo (carrera).
+            self.assertFalse(w._state_loaded)
+            self.assertFalse(w.action.isEnabled())
+            self.assertFalse(w.login.isEnabled())
+            w.run(["login"])
+            self.assertIsNone(w.job)
             previous = {"active": True, "tunnel_mode": "ssh", "session": "s",
                         "api_key": "k", "display_name": "M", "repo": "a/b",
                         "model_file": "m.gguf", "context": 8192}
             w.result("state", previous)
             self.assertEqual(background.call_args.args[0], "recover")
             self.assertEqual(w.session, "s")
+            self.assertTrue(w._state_loaded)
+
+    def test_deferred_build_shows_placeholder_before_ui_construction(self):
+        with patch.object(studio.Studio, "show_first_run_guide") as guide, \
+                patch.object(studio.Studio, "background") as background:
+            w = studio.Studio(defer=True)
+            w.setAttribute(Qt.WA_DontShowOnScreen)
+            w.show()
+            self.app.processEvents()
+            self.addCleanup(self.cleanup_window, w)
+            self.assertFalse(w._ui_built)
+            self.assertFalse(hasattr(w, "action"))
+            w.build_ui()
+            self.assertTrue(w._ui_built)
+            self.assertTrue(hasattr(w, "action"))
+            for _ in range(5):
+                self.app.processEvents()
+            self.assertEqual([call.args[0] for call in background.call_args_list],
+                             ["state", "orphan", "catalog-warm"])
+            guide.assert_called_once()
+
+    def test_tick_countdown_is_announced_only_when_base_stage_changes(self):
+        w = self.make()
+        w.job = "reserve"
+        w.stage = "Waiting for availability"
+        w.since = time.monotonic()
+        w.retry_deadline = time.monotonic() + 30
+        with patch.object(studio, "announce") as announce:
+            w.tick()
+            w.tick()
+            w.tick()
+            self.assertEqual(announce.call_count, 1)
+            w.stage = "Downloading model"
+            w.tick()
+            self.assertEqual(announce.call_count, 2)
+        w.job = None
+
 
     def test_theme_is_applied_once_and_not_rewritten_on_startup(self):
         with patch.object(studio.Studio, "apply_theme", autospec=True) as apply:
@@ -145,8 +190,75 @@ class Part4DesktopTests(unittest.TestCase):
         self.assertEqual(w.alert.accessibleDescription(), long_error)
         self.assertIn(long_error, w.alert.accessibleName())
         self.assertFalse(w.alert_copy.isHidden())
+        self.assertTrue(w.alert_retry.isHidden())
         w.alert_copy.click()
         self.assertEqual(QApplication.clipboard().text(), long_error)
+        # Error con reintento: boton visible, copia/retry y foco no robado si hay campo enfocado.
+        w.hide()
+        w2 = self.make(dont_show=False)
+        w2.activateWindow()
+        w2.raise_()
+        w2.info = {"gpu_name": "Tesla T4", "vram_gib": 15, "free_gib": 14.56}
+        w2.show_page(1)
+        for _ in range(3):
+            self.app.processEvents()
+        w2.query.setFocus()
+        for _ in range(3):
+            self.app.processEvents()
+        w2.error("fallo con reintento", retry=["login"])
+        self.assertFalse(w2.alert_retry.isHidden())
+        self.assertIs(QApplication.focusWidget(), w2.query)
+        with patch.object(w2, "run") as run:
+            w2.alert_retry.click()
+        run.assert_called_once_with(["login"])
+        self.assertTrue(w2.alert.isHidden())
+        self.assertIsNone(w2._retry_args)
+
+    def test_chat_reuses_single_dialog_and_resets_history(self):
+        w = self.make()
+        w.connection = {"resolved_model_id": "m"}
+        w.chat()
+        dialog = w.chat_dialog
+        w.history.appendPlainText("mensaje antiguo")
+        dialog.close()
+        with patch.object(studio.QDialog, "exec", side_effect=AssertionError("modal exec")):
+            w.chat()
+        self.assertIs(w.chat_dialog, dialog)
+        self.assertEqual(len([child for child in w.findChildren(studio.QDialog)
+                              if child is dialog]), 1)
+        self.assertTrue(w.chat_question_label.buddy() is w.chat_question)
+        w.transcript = [{"role": "user", "content": "x"}]
+        w._reset_chat_history()
+        self.assertEqual(w.history.toPlainText(), "")
+        self.assertEqual(w.chat_question.text(), "")
+
+    def test_connected_does_not_call_keyring_on_ui_thread(self):
+        w = self.make()
+        w.selected = (studio.models.Model("M", "a/b", "m.gguf", "General", 1, 16, 8192), 8192)
+        raw = {"tunnel_url": "http://127.0.0.1:18080/v1", "resolved_model_id": "m",
+               "alias": "m", "context": 8192, "display_name": "M", "credential": "s",
+               "api_key": None}
+        with patch.object(studio.cli, "load_state", return_value=raw) as load, \
+                patch.object(studio.Studio, "background") as background:
+            w.show_page(2)
+        load.assert_called_once_with(resolve_credentials=False)
+        self.assertEqual(background.call_args.args[0], "connection-key")
+        w.result("connection-key", dict(raw, api_key="resolved"))
+        self.assertEqual(w.connection["api_key"], "resolved")
+
+    def test_check_icon_is_regenerated_when_empty_or_corrupt(self):
+        folder = studio.cli.state_dir() / "ui"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "check.png"
+        path.write_bytes(b"")
+        generated = studio.check_icon_path()
+        self.assertEqual(generated, path)
+        self.assertGreater(path.stat().st_size, 0)
+        self.assertFalse(studio.QImage(str(path)).isNull())
+        path.write_bytes(b"not a png")
+        studio.check_icon_path()
+        self.assertGreater(path.stat().st_size, 0)
+        self.assertFalse(studio.QImage(str(path)).isNull())
 
     def test_huggingface_network_failure_differs_from_empty_results(self):
         w = self.make()
@@ -221,15 +333,37 @@ class Part4DesktopTests(unittest.TestCase):
     def test_contrast_focus_and_font_units(self):
         for name, palette in studio.PALETTES.items():
             for fg, bg in (("pill_hi_text", "pill_hi_bg"), ("on_accent", "primary"),
-                           ("disabled_text", "disabled_bg"), ("tile_disabled", "disabled_bg")):
+                           ("disabled_text", "disabled_bg"), ("tile_disabled", "disabled_bg"),
+                           ("console_title", "panel2"), ("on_accent", "primary")):
                 ratio = contrast(palette[fg], palette[bg])
                 self.assertGreaterEqual(ratio, 4.5, f"{name} {fg}/{bg} = {ratio:.2f}")
         style = studio.build_style()
         self.assertIn(":focus", style)
         self.assertNotIn("* { outline: 0", style)
+        self.assertNotIn("outline: 0", style)
         self.assertIsNone(re.search(r"font[^;]*\d+px", style))
         self.assertIn("QPushButton:focus", style)
-        self.assertIn("QCheckBox:focus", style)
+        self.assertIn("QCheckBox:focus {", style)
+        self.assertNotIn("QCheckBox::indicator:focus", style)
+        self.assertIn("selection-background-color: $primary", studio._QSS.template)
+
+    def test_checkbox_focus_is_visibly_rendered(self):
+        w = self.make(dont_show=False)
+        w.activateWindow()
+        w.raise_()
+        w.info = {"gpu_name": "Tesla T4", "vram_gib": 15, "free_gib": 14.56}
+        w.show_page(1)
+        for _ in range(3):
+            self.app.processEvents()
+        w.vision.clearFocus()
+        self.app.processEvents()
+        unfocused = w.vision.grab().toImage()
+        w.vision.setFocus()
+        for _ in range(2):
+            self.app.processEvents()
+        self.assertTrue(w.vision.hasFocus())
+        focused = w.vision.grab().toImage()
+        self.assertNotEqual(unfocused, focused)
 
     def test_window_clamps_to_available_screen(self):
         fake_screen = Mock()
@@ -275,6 +409,9 @@ class Part4DesktopTests(unittest.TestCase):
 
     def test_accessible_names_and_tile_badge(self):
         w = self.make()
+        self.assertIs(w.auth_label.buddy(), w.auth)
+        self.assertIs(w.wait_label.buddy(), w.wait)
+        self.assertIs(w.conn_label.buddy(), w.destination)
         w.auth.setText("code")
         self.assertTrue(w.auth.accessibleName())
         self.assertTrue(w.progress.accessibleName())
@@ -283,6 +420,11 @@ class Part4DesktopTests(unittest.TestCase):
         w.info = {"gpu_name": "Tesla T4", "vram_gib": 15, "free_gib": 14, "compute_capability": "7.5"}
         w.show_page(1)
         self.assertTrue(w.query.accessibleName())
+        self.assertIs(w.search_label.buddy(), w.query)
+        self.assertTrue(w.filter_labels)
+        for caption, field in w.filter_labels:
+            self.assertIs(caption.buddy(), field)
+            self.assertTrue(caption.text())
         disabled = [tile for tile in w.tiles if not tile.isEnabled()]
         self.assertTrue(disabled)
         self.assertIn(disabled[0].badge, disabled[0].accessibleName())
@@ -297,6 +439,36 @@ class Part4DesktopTests(unittest.TestCase):
         for _caption, bar in w.vm_rows.values():
             self.assertTrue(bar.accessibleName())
             self.assertTrue(bar.accessibleDescription())
+
+    def test_reduce_motion_registry_is_cached_between_frames(self):
+        import sys
+        import types
+        studio._reduce_motion_registry.cache_clear()
+        fake = types.ModuleType("winreg")
+        fake.HKEY_CURRENT_USER = object()
+        calls = []
+        class Key:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        def open_key(*args):
+            calls.append(args)
+            return Key()
+        fake.OpenKey = open_key
+        fake.QueryValueEx = lambda key, name: ("0", 1)
+        with patch.dict(sys.modules, {"winreg": fake}), \
+                patch.object(studio.os, "name", "nt"), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BRIDGE_REDUCE_MOTION", None)
+            self.assertTrue(studio.reduce_motion_enabled())
+            self.assertTrue(studio.reduce_motion_enabled())
+            self.assertEqual(len(calls), 1)
+            with patch.dict(os.environ, BRIDGE_REDUCE_MOTION="0"):
+                self.assertFalse(studio.reduce_motion_enabled())
+            with patch.dict(os.environ, BRIDGE_REDUCE_MOTION="1"):
+                self.assertTrue(studio.reduce_motion_enabled())
+        studio._reduce_motion_registry.cache_clear()
 
     def test_preferences_validation_bool_and_persistence(self):
         w = self.make(prefs={"wait": "banana", "dark": "off", "ram": "no",
@@ -391,11 +563,18 @@ class Part4DesktopTests(unittest.TestCase):
         self.assertNotEqual(w._grid_sig, signature)
 
     def test_orphan_pid_reaping_and_cancel_starting_state(self):
-        studio.write_job_pid(999, "reserve")
-        with patch.object(studio, "is_colab_job_pid", return_value=True), \
+        studio.write_job_pid(999, "reserve", exe="C:/app/runtime/python.exe",
+                             script="C:/app/colab_t3.py", created_at=1000.0)
+        data = studio.json.loads(studio.job_pid_path().read_text(encoding="utf-8"))
+        self.assertEqual(data["job"], "reserve")
+        self.assertEqual(data["exe"], "C:/app/runtime/python.exe")
+        self.assertEqual(data["script"], "C:/app/colab_t3.py")
+        self.assertEqual(data["created_at"], 1000.0)
+        with patch.object(studio, "is_colab_job_pid", return_value=True) as check, \
                 patch.object(studio.cli, "kill_process_tree") as kill:
             self.assertTrue(studio.reap_orphan_job())
             kill.assert_called_once_with(999)
+            self.assertEqual(check.call_args.args[1]["job"], "reserve")
         self.assertFalse(studio.job_pid_path().exists())
         studio.write_job_pid(999, "reserve")
         with patch.object(studio, "is_colab_job_pid", return_value=False), \
@@ -403,6 +582,13 @@ class Part4DesktopTests(unittest.TestCase):
             self.assertFalse(studio.reap_orphan_job())
             kill.assert_not_called()
         self.assertFalse(studio.job_pid_path().exists())
+        # Un job invalido/vacio no se mata.
+        studio.job_pid_path().write_text(studio.json.dumps({"pid": 999, "job": ""}), encoding="utf-8")
+        with patch.object(studio, "is_colab_job_pid", return_value=True) as check, \
+                patch.object(studio.cli, "kill_process_tree") as kill:
+            self.assertFalse(studio.reap_orphan_job())
+            check.assert_not_called()
+            kill.assert_not_called()
 
         w = self.make()
         with patch.object(studio.QMessageBox, "question", return_value=studio.QMessageBox.Yes):
@@ -469,6 +655,57 @@ class Part4DesktopTests(unittest.TestCase):
         self.assertTrue(w._closing)
         self.assertTrue(w.cancelled)
         self.assertTrue(w._cancel_requested)
+
+    def test_orphan_pid_requires_exact_exe_script_and_start_time(self):
+        exe = "C:/app/runtime/python.exe"
+        script = "C:/app/colab_t3.py"
+        self.assertTrue(studio._cmdline_contains(
+            '"C:\\app\\runtime\\python.exe" -u "C:\\app\\colab_t3.py" --session s', exe))
+        self.assertTrue(studio._cmdline_contains(
+            '"C:\\app\\runtime\\python.exe" -u "C:\\app\\colab_t3.py"', script))
+        self.assertFalse(studio._cmdline_contains(
+            '"C:\\app\\runtime\\python.exe" -u "C:\\other\\colab_t3.py"', script))
+        self.assertFalse(studio._cmdline_contains(
+            '"C:\\app\\runtime\\python.exe" -u "C:\\app\\colab_t3.py.bak"', script))
+        self.assertFalse(studio._cmdline_contains(
+            '"C:\\other\\python.exe" -u "C:\\app\\colab_t3.py"', exe))
+
+        info = {"cmdline": f'"{exe}" -u "{script}"', "args": None, "created": 1000.0}
+        data = {"pid": 10, "job": "reserve", "exe": exe, "script": script, "created_at": 1005.0}
+        with patch.object(studio, "_process_info", return_value=info):
+            self.assertTrue(studio.is_colab_job_pid(10, data))
+            self.assertFalse(studio.is_colab_job_pid(10, dict(data, created_at=1200.0)))
+            self.assertFalse(studio.is_colab_job_pid(10, dict(data, script="C:/app/otro.py")))
+            self.assertFalse(studio.is_colab_job_pid(10, dict(data, exe="C:/app/otro.exe")))
+            self.assertFalse(studio.is_colab_job_pid(10, {"pid": 10, "job": "reserve"}))
+
+    def test_posix_ps_fallback_finds_orphan_on_macos(self):
+        # Sin /proc (macOS) se usa ps -o lstart= -o command=.
+        ps_line = "Sat Dec 19 10:00:00 2026 /usr/bin/python3 -u /x/colab_t3.py --session s\n"
+        with patch.object(studio.os, "name", "posix"), \
+                patch.object(studio.Path, "exists", return_value=False), \
+                patch.object(studio.cli, "run_capture", return_value=SimpleNamespace(stdout=ps_line)) as run:
+            info = studio._process_info(4242)
+        self.assertIsNotNone(info)
+        self.assertIn("/x/colab_t3.py", info["cmdline"])
+        self.assertIsNotNone(info["created"])
+        self.assertIn("-o", run.call_args.args[0])
+        data = {"pid": 4242, "job": "reserve", "exe": "/usr/bin/python3",
+                "script": "/x/colab_t3.py", "created_at": info["created"] + 2}
+        with patch.object(studio.os, "name", "posix"), \
+                patch.object(studio, "_process_info", return_value=info):
+            self.assertTrue(studio.is_colab_job_pid(4242, data))
+        with patch.object(studio.os, "name", "posix"), \
+                patch.object(studio, "_process_info", return_value=dict(info, created=info["created"] + 30)):
+            self.assertFalse(studio.is_colab_job_pid(4242, data))
+
+    def test_orphan_pid_posix_args_exact(self):
+        info = {"cmdline": "/usr/bin/python3 -u /x/colab_t3.py", "args": ["/usr/bin/python3", "-u", "/x/colab_t3.py"],
+                "created": 50.0}
+        data = {"pid": 7, "job": "up", "exe": "/usr/bin/python3", "script": "/x/colab_t3.py", "created_at": 50.0}
+        with patch.object(studio, "_process_info", return_value=info):
+            self.assertTrue(studio.is_colab_job_pid(7, data))
+            self.assertFalse(studio.is_colab_job_pid(7, dict(data, script="/x/otro.py")))
 
     def test_dynamic_categories_and_translated_notes_and_reasons(self):
         w = self.make()

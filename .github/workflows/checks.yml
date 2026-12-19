@@ -41,7 +41,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-win.txt
-          python -m pip install ruff mypy pip-audit
+          python -m pip install ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1 coverage==7.18.0
       - name: Compile all Python files
         run: python -m compileall -q studio.py colab_t3.py bridge.py models.py backends.py galician.py remote examples tests
       - name: Lint (ruff)
@@ -50,5 +50,7 @@ jobs:
         run: python -m mypy --ignore-missing-imports --explicit-package-bases bridge.py models.py backends.py colab_t3.py remote/agent.py
       - name: Audit pinned dependencies
         run: python -m pip_audit -r requirements-win.txt
-      - name: Run offline test suite
-        run: python -m unittest discover -s tests -v
+      - name: Run offline test suite with coverage
+        run: |
+          python -m coverage run --include="studio.py,bridge.py,models.py,backends.py,colab_t3.py,galician.py,remote/agent.py" -m unittest discover -s tests -v
+          python -m coverage report --show-missing --fail-under=60

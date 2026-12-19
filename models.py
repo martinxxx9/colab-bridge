@@ -83,17 +83,36 @@ def config_vision(config, architecture="", model_type=""):
 def _reasoning_profile(repo, name, category, architecture="", model_type="", backend="llamacpp"):
     if backend == "vllm-mistral-fork" or repo == backends.NEMOCHONK_REPO:
         return True, "mistral"
-    text = f"{architecture} {model_type} {repo} {name}".lower()
-    if "gptoss" in text or "gpt-oss" in text:
+    text = f"{repo} {name} {architecture} {model_type}".lower()
+    base = f"{repo} {name}".lower()
+    # GPT-OSS razona por diseno.
+    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
         return True, "openai_gptoss"
-    if "deepseekv3" in text or "deepseek_v3" in text or "deepseek-r1" in text or "deepseek r1" in text:
+    # Variantes de razonamiento explicitas; la arquitectura sola no basta
+    # (DeepSeek-V3, GLM-4, Qwen3-Instruct/VL/Coder no razonan).
+    if "deepseek" in base and any(tag in base for tag in ("deepseek-r1", "deepseek_r1", "-r1", "_r1", " r1", "reasoner")):
         return True, "deepseek_r1"
-    if "glm4" in text and (backend != "llamacpp" or category == "Reasoning"):
+    if "qwq" in base:
+        return True, "deepseek_r1"
+    if "magistral" in base:
+        return True, "mistral"
+    if "thinking" in base:
+        if "qwen" in base:
+            return True, "qwen3"
+        if "glm" in base:
+            return True, "glm45"
+        if "deepseek" in base:
+            return True, "deepseek_r1"
+        return True, ""
+    if "glm" in base and any(tag in base for tag in (
+            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
         return True, "glm45"
-    if "qwen3" in text and (backend != "llamacpp" or category == "Reasoning"):
-        return True, "qwen3"
     if category == "Reasoning":
-        return True, "qwen3" if "qwen" in text else ""
+        # En GGUF el catalogo ya marca el perfil; llama-server solo necesita el
+        # booleano. En Safetensors exigimos una variante explicita arriba.
+        if backend == "llamacpp":
+            return True, "qwen3" if "qwen" in base else ""
+        return False, ""
     return False, ""
 
 
@@ -135,10 +154,10 @@ class Model:
     gpu_requirement: str = ""
     vision: bool = False
     note: str = ""
-    temperature: float = 0.0
-    top_p: float = 0.0
-    top_k: int = 0
-    min_p: float = 0.0
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
     reasoning: bool = False
     reasoning_parser: str = ""
 
@@ -182,13 +201,13 @@ class Model:
                 "--display-name", self.name + " · Colab", "--context", str(context),
                 "--output", str(min(16384, context // 2)), "--size-gib", str(self.size)]
         sampling = []
-        if self.temperature > 0:
+        if self.temperature is not None:
             sampling += ["--temperature", f"{self.temperature:g}"]
-        if self.top_p > 0:
+        if self.top_p is not None:
             sampling += ["--top-p", f"{self.top_p:g}"]
-        if self.top_k > 0:
+        if self.top_k is not None:
             sampling += ["--top-k", str(self.top_k)]
-        if self.min_p > 0:
+        if self.min_p is not None:
             sampling += ["--min-p", f"{self.min_p:g}"]
         reasoning = (["--reasoning"] if self.reasoning else ["--no-reasoning"])
         if self.reasoning_parser:
@@ -226,15 +245,10 @@ def _safetensors_rows(source, mtime_ns, size, inode):
     return json.loads(source.read_text("utf-8-sig"))
 
 
-def safetensors_catalog(path=None):
-    """Catalogo Safetensors separado: catalog.json sigue siendo solo GGUF
-    posicional para no romper sync_catalog ni clientes viejos."""
-    source = path if path and path.is_file() else Path(__file__).with_name("catalog_safetensors.json")
-    try:
-        stat = source.stat()
-        rows = _safetensors_rows(source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
-    except (OSError, ValueError):
-        return
+@lru_cache(maxsize=8)
+def _safetensors_models(source, mtime_ns, size, inode):
+    rows = _safetensors_rows(source, mtime_ns, size, inode)
+    models_list = []
     for row in rows if isinstance(rows, list) else []:
         try:
             files = tuple(row["files"])
@@ -245,29 +259,43 @@ def safetensors_catalog(path=None):
             name = row["name"]
             reasoning, parser = _reasoning_profile(repo, name, category, architecture, "", backend)
             sampling = _sampling_profile(repo, name, category, architecture, "", backend)
-            yield Model(name, repo, files[0], category,
-                        float(row["size_gib"]), int(row.get("kv_kib", 128)),
-                        int(row.get("context", 32768)),
-                        format="safetensors", backend=backend,
-                        architecture=architecture,
-                        params_total_b=float(row.get("params_total_b", 0)),
-                        params_active_b=float(row.get("params_active_b", 0)),
-                        quant_label=row.get("quant", ""),
-                        download_gib=float(row.get("download_gib", row["size_gib"])),
-                        files=files, gpu_requirement=row.get("gpu_requirement", ""),
-                        vision=bool(row.get("vision")), note=row.get("note", ""),
-                        reasoning=reasoning, reasoning_parser=parser, **sampling)
+            models_list.append(Model(
+                name, repo, files[0], category,
+                float(row["size_gib"]), int(row.get("kv_kib", 128)),
+                int(row.get("context", 32768)),
+                format="safetensors", backend=backend,
+                architecture=architecture,
+                params_total_b=float(row.get("params_total_b", 0)),
+                params_active_b=float(row.get("params_active_b", 0)),
+                quant_label=row.get("quant", ""),
+                download_gib=float(row.get("download_gib", row["size_gib"])),
+                files=files, gpu_requirement=row.get("gpu_requirement", ""),
+                vision=bool(row.get("vision")), note=row.get("note", ""),
+                reasoning=reasoning, reasoning_parser=parser, **sampling))
         except (KeyError, TypeError, ValueError, IndexError):
             continue
+    return tuple(models_list)
 
 
-def catalog(quant, path=None):
-    source = path if path and path.is_file() else Path(__file__).with_name("catalog.json")
-    stat = source.stat()
-    rows = _catalog_rows(source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+def safetensors_catalog(path=None):
+    """Catalogo Safetensors separado: catalog.json sigue siendo solo GGUF
+    posicional para no romper sync_catalog ni clientes viejos."""
+    source = path if path and path.is_file() else Path(__file__).with_name("catalog_safetensors.json")
+    try:
+        stat = source.stat()
+        models_list = _safetensors_models(source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    except (OSError, ValueError):
+        return
+    yield from models_list
+
+
+@lru_cache(maxsize=8)
+def _gguf_models(quant, source, mtime_ns, size, inode):
+    rows = _catalog_rows(source, mtime_ns, size, inode)
+    models_list = []
     for name, repo, category, q4, q6, kv, limit, *extras in rows:
-        size = q4 if quant == "Q4_K_M" else q6
-        if size:
+        size_gib = q4 if quant == "Q4_K_M" else q6
+        if size_gib:
             projection = extras[0] if extras else ""
             file = extras[1] if len(extras) > 1 and extras[1] else (
                 repo.split("/")[1].removesuffix("-GGUF") + "-" + quant + ".gguf")
@@ -276,9 +304,17 @@ def catalog(quant, path=None):
             category = normalize_category(category)
             reasoning, parser = _reasoning_profile(repo, name, category, "", "", "llamacpp")
             sampling = _sampling_profile(repo, name, category, "", "", "llamacpp")
-            yield Model(name + " · " + display_quant, repo, file, category, size, kv, limit,
-                        projection, quant=quant, quant_label=quant_label,
-                        reasoning=reasoning, reasoning_parser=parser, **sampling)
+            models_list.append(Model(
+                name + " · " + display_quant, repo, file, category, size_gib, kv, limit,
+                projection, quant=quant, quant_label=quant_label,
+                reasoning=reasoning, reasoning_parser=parser, **sampling))
+    return tuple(models_list)
+
+
+def catalog(quant, path=None):
+    source = path if path and path.is_file() else Path(__file__).with_name("catalog.json")
+    stat = source.stat()
+    yield from _gguf_models(quant, source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
     # La cuantizacion Q4/Q6 solo aplica a GGUF; los Safetensors se listan
     # siempre con su cuantizacion nativa.
     yield from safetensors_catalog()

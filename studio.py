@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from math import cos, tau
 from string import Template
@@ -78,10 +79,6 @@ CATEGORY_LABELS = {
     "Vision": ("Vision", "Visión", "Visión"),
     "External": ("External", "Externo", "Externo"),
 }
-CATEGORY_EN = {"Programación": "Coding", "Razonamiento": "Reasoning", "General": "General",
-               "Visión": "Vision", "Externo": "External", "Todos": "All",
-               "Coding": "Coding", "Reasoning": "Reasoning", "Vision": "Vision",
-               "External": "External", "All": "All"}
 REASON_TEXT = {
     "unknown-architecture": ("Unknown architecture for vLLM", "Arquitectura desconocida para vLLM", "Arquitectura descoñecida para vLLM"),
     "remote-code": ("Requires remote code (rejected)", "Exige código remoto (rechazado)", "Exixe código remoto (rexeitado)"),
@@ -141,12 +138,8 @@ def pref_bool(prefs, key, default=False):
     return bool(default)
 
 
-def reduce_motion_enabled():
-    env = str(os.environ.get("BRIDGE_REDUCE_MOTION", "") or "").strip().casefold()
-    if env in ("1", "true", "yes", "on"):
-        return True
-    if env in ("0", "false", "no", "off"):
-        return False
+@lru_cache(maxsize=1)
+def _reduce_motion_registry():
     if os.name == "nt":
         try:
             import winreg
@@ -155,6 +148,15 @@ def reduce_motion_enabled():
         except OSError:
             pass
     return False
+
+
+def reduce_motion_enabled():
+    env = str(os.environ.get("BRIDGE_REDUCE_MOTION", "") or "").strip().casefold()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return _reduce_motion_registry()
 
 
 def announce(widget, text, kind=None):
@@ -175,12 +177,27 @@ def job_pid_path():
     return cli.state_dir() / "studio-job.json"
 
 
-def write_job_pid(pid, job):
+def job_script_path():
+    return str((ROOT / "colab_t3.py").resolve())
+
+
+def job_exe_path():
+    return str(PY)
+
+
+def write_job_pid(pid, job, exe=None, script=None, created_at=None):
     try:
         path = job_pid_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps({"pid": int(pid), "job": str(job)}), encoding="utf-8")
+        data = {
+            "pid": int(pid),
+            "job": str(job),
+            "exe": str(exe or job_exe_path()),
+            "script": str(script or job_script_path()),
+            "created_at": float(created_at if created_at is not None else time.time()),
+        }
+        tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
         pass
@@ -193,26 +210,138 @@ def clear_job_pid():
         pass
 
 
-def is_colab_job_pid(pid):
-    """Comprueba que el PID sea realmente un colab_t3.py antes de matarlo."""
+def _normalize_proc_path(value):
+    if not value:
+        return ""
+    text = str(value)
+    if os.name == "nt":
+        try:
+            text = os.path.abspath(text)
+        except (OSError, ValueError):
+            pass
+        return os.path.normcase(text).replace("\\", "/")
+    return text.replace("\\", "/")
+
+
+def _cmdline_contains(cmdline, path):
+    if not cmdline or not path:
+        return False
+    text = str(cmdline).replace("\\", "/")
+    target = _normalize_proc_path(path)
+    if not target:
+        return False
+    if os.name == "nt":
+        text = text.lower()
+    pattern = r"(?<![\w./:-])" + re.escape(target) + r"(?![\w./-])"
+    return re.search(pattern, text) is not None
+
+
+def _process_info(pid):
+    """Cmdline/argv y hora de arranque del proceso (None si no se puede leer)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if os.name == "nt":
+        script = (
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; "
+            "if ($p) { Write-Output ([DateTimeOffset]$p.CreationDate).ToUnixTimeSeconds(); "
+            "Write-Output $p.CommandLine }"
+        )
+        try:
+            res = cli.run_capture(["powershell.exe", "-NoProfile", "-Command", script], timeout=10)
+            lines = [line for line in (res.stdout or "").splitlines() if line.strip()]
+            if not lines:
+                return None
+            try:
+                created = float(lines[0].strip())
+            except ValueError:
+                created = None
+            cmdline = "\n".join(lines[1:]).strip()
+            if not cmdline:
+                return None
+            return {"cmdline": cmdline, "args": None, "created": created}
+        except Exception:
+            return None
+    try:
+        cmdline_file = Path(f"/proc/{pid}/cmdline")
+        if cmdline_file.exists():
+            args = [part.decode("utf-8", "replace")
+                    for part in cmdline_file.read_bytes().split(b"\0") if part]
+            created = None
+            try:
+                stat_fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+                start_ticks = int(stat_fields[19])  # campo 22 de /proc/pid/stat
+                btime = 0
+                for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("btime "):
+                        btime = int(line.split()[1])
+                        break
+                ticks = os.sysconf("SC_CLK_TCK")
+                if btime and ticks:
+                    created = btime + start_ticks / float(ticks)
+            except (OSError, ValueError, IndexError):
+                created = None
+            return {"cmdline": " ".join(args), "args": args, "created": created}
+    except OSError:
+        pass
+    # macOS y POSIX sin /proc: misma rama ps que _is_ssh_pid.
+    try:
+        import datetime
+        env = dict(os.environ, LC_ALL="C")
+        res = cli.run_capture(["ps", "-p", str(pid), "-o", "lstart=", "-o", "command="],
+                              timeout=5, env=env)
+        lines = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+        if not lines:
+            return None
+        parts = lines[0].split(None, 5)
+        if len(parts) < 6:
+            return None
+        created = None
+        try:
+            stamp = datetime.datetime.strptime(" ".join(parts[:5]), "%a %b %d %H:%M:%S %Y")
+            created = time.mktime(stamp.timetuple())
+        except ValueError:
+            created = None
+        return {"cmdline": parts[5], "args": None, "created": created}
+    except Exception:
+        return None
+
+
+def is_colab_job_pid(pid, job_data=None):
+    """PID + ejecutable + ruta exacta del script + hora de arranque."""
     try:
         pid = int(pid)
     except (TypeError, ValueError):
         return False
-    if pid <= 1 or not cli.pid_alive(pid):
+    if pid <= 1:
         return False
-    if os.name == "nt":
-        try:
-            script = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
-            res = cli.run_capture(["powershell.exe", "-NoProfile", "-Command", script], timeout=10)
-            return "colab_t3.py" in (res.stdout or "")
-        except Exception:
+    info = _process_info(pid)
+    if not info:
+        return False
+    data = job_data if isinstance(job_data, dict) else {}
+    exe = data.get("exe") or job_exe_path()
+    script = data.get("script") or job_script_path()
+    args = info.get("args")
+    if args is not None:
+        normalized = {_normalize_proc_path(arg) for arg in args}
+        if _normalize_proc_path(exe) not in normalized or _normalize_proc_path(script) not in normalized:
             return False
-    try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
-    except OSError:
-        return False
-    return "colab_t3.py" in cmdline
+    else:
+        cmdline = info.get("cmdline", "")
+        if not (_cmdline_contains(cmdline, exe) and _cmdline_contains(cmdline, script)):
+            return False
+    if job_data is not None:
+        stored_created = data.get("created_at")
+        actual_created = info.get("created")
+        if stored_created is None or actual_created is None:
+            return False
+        try:
+            if abs(float(actual_created) - float(stored_created)) > 20.0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 def reap_orphan_job():
@@ -223,11 +352,12 @@ def reap_orphan_job():
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         pid = int(data.get("pid"))
+        job = str(data.get("job") or "")
     except (OSError, ValueError, TypeError, AttributeError):
         clear_job_pid()
         return False
     killed = False
-    if is_colab_job_pid(pid):
+    if job and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", job) and is_colab_job_pid(pid, data):
         cli.kill_process_tree(pid)
         killed = True
     clear_job_pid()
@@ -332,7 +462,7 @@ PALETTES = {
         tile_disabled="#5d6b80", tile_bar_on="#2f5fe6", tile_bar_off="#9db8ef", tile_bar_empty="#dfe6f2",
         ring="#8a9bb5", ring_checked="#2f5fe6",
         chip=("#b1c7ff", "#7198ff", "#2f5fe6"), chip_pen="#ffffff", chip_lines="#dce8ff",
-        console_bg="#0b1322", console_border="#24395a", console_text="#d5e4ff", console_title="#8fb4ff",
+        console_bg="#0b1322", console_border="#24395a", console_text="#d5e4ff", console_title="#1e3a8a",
         bar_bg="#d7e1f2", thumb="#b3c2da", arrow="#516585",
         guide_bg="#ffffff", guide_card="#f7f9fe", guide_accent_card="#e9f0ff", guide_border="#cfdaea",
         guide_text="#14233c", guide_muted="#42567a", guide_hi="#2f5fe6", log_error="#ff9b9b",
@@ -391,7 +521,7 @@ QPushButton#tile:hover { background: $tile_hover; border-color: $accent; }
 QPushButton#tile:checked { background: $tile_checked; border: 2px solid $tile_checked_border; }
 QPushButton#tile:checked:focus { border: 2px solid $focus; }
 QPushButton#tile:disabled { background: $disabled_bg; border-color: $disabled_border; }
-QComboBox, QLineEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px 14px; min-height: 20px; selection-background-color: $accent; selection-color: $on_accent; }
+QComboBox, QLineEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px 14px; min-height: 20px; selection-background-color: $primary; selection-color: $on_accent; }
 QComboBox { padding-right: 36px; }
 QComboBox:hover, QComboBox:focus, QComboBox:on, QLineEdit:focus { border-color: $accent; background: $input_hover; }
 QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus { border: 2px solid $focus; }
@@ -400,7 +530,7 @@ QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top righ
 QComboBox::down-arrow { image: none; width: 0px; height: 0px; }
 QComboBox QAbstractItemView { background: $panel; color: $text; border: 1px solid $border; border-radius: 10px; padding: 4px; selection-background-color: $pill_bg; selection-color: $text; }
 QComboBox QAbstractItemView::item { min-height: 30px; padding: 4px 10px; }
-QPlainTextEdit, QTextEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px; }
+QPlainTextEdit, QTextEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px; selection-background-color: $primary; selection-color: $on_accent; }
 QTextEdit#log { background: $console_bg; color: $console_text; border: 1px solid $console_border; border-radius: 10px; font: 9.75pt 'Cascadia Mono', 'Consolas', monospace; padding: 10px; }
 QTextBrowser#guideBody { background: $guide_bg; border: 1px solid $border; border-radius: 12px; padding: 8px; color: $guide_text; }
 QMenu { background: $panel; color: $text; border: 1px solid $border; border-radius: 12px; padding: 6px; }
@@ -411,11 +541,10 @@ QMenu::separator { height: 1px; background: $border; margin: 6px 8px; }
 QMenu::indicator { width: 16px; height: 16px; }
 QProgressBar { background: $bar_bg; border: 0; border-radius: 5px; height: 10px; max-height: 10px; }
 QProgressBar::chunk { background: $accent; border-radius: 5px; }
-QCheckBox { spacing: 8px; color: $text; background: transparent; }
-QCheckBox:focus { color: $strong; }
+QCheckBox { spacing: 8px; color: $text; background: transparent; padding: 2px 4px; border: 1px solid transparent; border-radius: 6px; }
+QCheckBox:focus { color: $strong; border: 2px solid $focus; }
 QCheckBox::indicator { width: 18px; height: 18px; border-radius: 5px; border: 1px solid $input_border; background: $input_bg; }
 QCheckBox::indicator:hover { border-color: $accent; }
-QCheckBox::indicator:focus { border: 2px solid $focus; }
 QCheckBox::indicator:checked { background: $accent; border-color: $accent; image: url("$check_icon"); }
 QScrollArea { border: 0; background: $window; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
@@ -432,7 +561,17 @@ def check_icon_path():
     folder = cli.state_dir() / "ui"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "check.png"
-    if not path.exists():
+
+    def valid(target):
+        try:
+            if not target.is_file() or target.stat().st_size <= 0:
+                return False
+            image = QImage(str(target))
+            return not image.isNull() and image.width() > 0 and image.height() > 0
+        except OSError:
+            return False
+
+    if not valid(path):
         image = QImage(28, 28, QImage.Format_ARGB32)
         image.fill(Qt.transparent)
         painter = QPainter(image)
@@ -440,7 +579,19 @@ def check_icon_path():
         painter.setPen(QPen(QColor("#ffffff"), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.drawPolyline(QPolygonF([QPointF(6, 14.5), QPointF(11.5, 20), QPointF(22, 8.5)]))
         painter.end()
-        image.save(str(path), "PNG")
+        temp = folder / "check.png.tmp"
+        try:
+            if image.save(str(temp), "PNG"):
+                os.replace(temp, path)
+            else:
+                image.save(str(path), "PNG")
+        except OSError:
+            image.save(str(path), "PNG")
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
     return path
 
 
@@ -746,7 +897,7 @@ class Studio(QWidget):
     stats = Signal(dict)
     completed = Signal(str, object)
 
-    def __init__(self):
+    def __init__(self, defer=False):
         super().__init__()
         self.prefs = QSettings(str(cli.state_dir() / "studio.ini"), QSettings.IniFormat)
         self._prefs_error = self.prefs.status() != QSettings.NoError
@@ -827,8 +978,41 @@ class Studio(QWidget):
         self._geometry_timer.timeout.connect(self._save_geometry)
         self.apply_theme(self.dark)
         self._restore_geometry()
+        self._ui_built = False
+        self._defer_startup = bool(defer)
+        self._state_loaded = not self._defer_startup
+        self._last_job_args = None
+        self._last_announced_stage = None
+        if self._defer_startup:
+            self._build_placeholder()
+            return
+        self.build_ui()
 
+    def _build_placeholder(self):
+        """Primer pintado inmediato; build_ui() construye la interfaz despues."""
         self.layout_ = QVBoxLayout(self)
+        self.layout_.setContentsMargins(24, 24, 24, 24)
+        self.layout_.addStretch()
+        title = label("Colab Bridge", "title")
+        title.setAlignment(Qt.AlignCenter)
+        self.layout_.addWidget(title)
+        loading = label(self.t("Loading…", "Cargando…", "Cargando…"), "small")
+        loading.setAlignment(Qt.AlignCenter)
+        self.layout_.addWidget(loading)
+        self.layout_.addStretch()
+
+    def build_ui(self):
+        if self._ui_built:
+            return
+        if hasattr(self, "layout_"):
+            while self.layout_.count():
+                item = self.layout_.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.setParent(None)
+                    widget.deleteLater()
+        else:
+            self.layout_ = QVBoxLayout(self)
         self.layout_.setContentsMargins(0, 0, 0, 0)
         self.layout_.setSpacing(0)
         head, h = panel(True, "header")
@@ -927,9 +1111,12 @@ class Studio(QWidget):
         self.alert.hide()
         self.alert_copy = button(self.t("Copy detail", "Copiar detalle"), self.copy_error, "flat")
         self.alert_copy.hide()
+        self.alert_retry = button(self.t("Retry", "Reintentar"), self.retry_error, "flat")
+        self.alert_retry.hide()
         alert_row = QHBoxLayout()
         alert_row.setSpacing(8)
         alert_row.addWidget(self.alert, 1)
+        alert_row.addWidget(self.alert_retry, 0, Qt.AlignTop)
         alert_row.addWidget(self.alert_copy, 0, Qt.AlignTop)
         f.addLayout(alert_row)
         self.progress = ActivityBar()
@@ -962,7 +1149,10 @@ class Studio(QWidget):
         a.setContentsMargins(0, 0, 0, 0)
         self.google_link = button(self.t("Open Google", "Abrir Google"), lambda: QDesktopServices.openUrl(QUrl(self.url)))
         self.send_btn = button(self.t("Send", "Enviar"), self.send)
+        self.auth_label = label(self.t("Google code", "Código de Google"), "section")
+        self.auth_label.setBuddy(self.auth)
         a.addWidget(self.google_link)
+        a.addWidget(self.auth_label)
         a.addWidget(self.auth, 1)
         a.addWidget(self.send_btn)
         self.authbar.hide()
@@ -997,19 +1187,35 @@ class Studio(QWidget):
             QTimer.singleShot(200, lambda: self.sync(True))
         if self._prefs_error:
             self._warn_prefs_failure()
+        self._ui_built = True
+        if self._defer_startup:
+            QTimer.singleShot(0, self.startup)
+            QTimer.singleShot(0, self.show_first_run_guide)
 
     def startup(self):
         """Arranque diferido tras el primer pintado: estado/llavero en segundo plano."""
         if self._startup_done:
             return
         self._startup_done = True
+        self._state_loaded = False
         if pref_bool(self.prefs, "reserved", False):
             self._probe_reason = "startup"
-            self.hint.setText(self.t("Checking whether a Colab VM is active…", "Comprobando si hay una VM activa en Colab…"))
+        self.hint.setText(self.t("Loading saved state…", "Cargando estado guardado…", "Cargando estado gardado…"))
+        self.controls()
         self.background("state", cli.load_state)
+        # El reaping de huerfanos puede tardar decenas de segundos en Windows:
+        # nunca se hace en el hilo UI ni antes del primer pintado.
+        self.background("orphan", reap_orphan_job)
+        self.background("catalog-warm",
+                        lambda: (tuple(models.catalog("Q4_K_M", self.catalog_path)),
+                                 tuple(models.catalog("Q6_K", self.catalog_path))))
 
     def _handle_startup_state(self, data):
         previous = data if isinstance(data, dict) else {}
+        self._state_loaded = True
+        if self.job:
+            self.controls()
+            return
         self.session = previous.get("session") or cli.DEFAULT_SESSION
         self.pending = bool(previous.get("active"))
         if previous.get("active") and previous.get("tunnel_mode") == "ssh" and previous.get("api_key"):
@@ -1019,7 +1225,11 @@ class Studio(QWidget):
         elif self.pending or pref_bool(self.prefs, "reserved", False):
             self._probe_reason = "startup"
             self.hint.setText(self.t("Checking whether a Colab VM is active…", "Comprobando si hay una VM activa en Colab…"))
+            self.controls()
             self.probe()
+        else:
+            self.hint.setText(self.intro_hint())
+            self.controls()
 
     # ------------------------------------------------------------------ i18n y tema
     def t(self, en, es, gl=None):
@@ -1058,10 +1268,9 @@ class Studio(QWidget):
             "Settings could not be saved. Check that studio.ini is writable.",
             "No se pudo guardar la configuración. Comprueba que studio.ini se pueda escribir.",
             "Non se puido gardar a configuración. Comproba que studio.ini se poida escribir.")
-        if hasattr(self, "alert"):
-            self.error(message)
-        else:
-            self._pending_prefs_warning = message
+        if not hasattr(self, "alert"):
+            return
+        self.error(message)
 
     def _capture_page_state(self):
         snapshot = {}
@@ -1237,6 +1446,7 @@ class Studio(QWidget):
                            else self.t("Connect Google", "Conectar Google"))
         self.cancel.setText(self.t("Cancel search", "Cancelar búsqueda"))
         self.auth.setAccessibleName(self.t("Google authorization code", "Código de autorización de Google"))
+        self.auth_label.setText(self.t("Google code", "Código de Google"))
         self.auth.setPlaceholderText(self.t("Paste the Google code", "Pega el código de Google"))
         self.google_link.setText(self.t("Open Google", "Abrir Google"))
         self.send_btn.setText(self.t("Send", "Enviar"))
@@ -1247,6 +1457,7 @@ class Studio(QWidget):
         self.copy_log_btn.setText(self.t("Copy", "Copiar"))
         self.clear_log_btn.setText(self.t("Clear", "Limpiar"))
         self.alert_copy.setText(self.t("Copy detail", "Copiar detalle"))
+        self.alert_retry.setText(self.t("Retry", "Reintentar"))
         self.alert.setAccessibleName(self.t("Error", "Error"))
         self.progress.setAccessibleName(self.t("Task progress", "Progreso de la tarea"))
         self.hint.setAccessibleName(self.t("Status", "Estado"))
@@ -1343,12 +1554,13 @@ class Studio(QWidget):
 
     def sync_menu_state(self):
         busy = bool(getattr(self, "job", None))
+        loading = not getattr(self, "_state_loaded", True)
         for action in getattr(self, "job_actions", []):
-            action.setEnabled(not busy)
+            action.setEnabled(not busy and not loading)
         if hasattr(self, "config_action"):
-            self.config_action.setEnabled(not busy and not getattr(self, "api_only", False))
+            self.config_action.setEnabled(not busy and not loading and not getattr(self, "api_only", False))
         if hasattr(self, "language_menu"):
-            allow_language = (not busy) or (getattr(self, "page", None) == 0 and self.job == "reserve")
+            allow_language = not loading and ((not busy) or (getattr(self, "page", None) == 0 and self.job == "reserve"))
             self.language_menu.setEnabled(allow_language)
 
     def open_menu(self):
@@ -1580,9 +1792,6 @@ class Studio(QWidget):
         self.log.setTextCursor(cursor)
         self._schedule_log_scroll()
 
-    def _insert_log_line(self, line):
-        self._insert_log_lines([line])
-
     def _schedule_log_scroll(self):
         now = time.monotonic()
         if now - self._last_log_scroll >= 0.066:
@@ -1640,8 +1849,14 @@ class Studio(QWidget):
     # ------------------------------------------------------------------ resultado de tareas
     def result(self, kind, data):
         self.tasks.discard(kind)
+        if kind in ("orphan", "catalog-warm"):
+            return
         if kind == "state":
             self._handle_startup_state(data)
+            return
+        if kind == "connection-key":
+            if isinstance(data, dict) and self.page == 2:
+                self.connection = data
             return
         if self._closing and kind in ("download", "version", "version-manual", "chat"):
             return
@@ -1681,6 +1896,8 @@ class Studio(QWidget):
             if self.client not in bridge.CLIENTS:
                 self.client = "T3 Code"
             self.api_only = self.client not in ("OpenCode", "T3 Code")
+            self.transcript = []
+            self._reset_chat_history()
             self.started = time.monotonic()
             self.selected = (models.Model(st["display_name"], st["repo"], st["model_file"], "Recuperado", 0, 0, st["context"]), st["context"])
             self.buffer = "TOOLS=ok" if st.get("tools_ok") else ""
@@ -1743,12 +1960,20 @@ class Studio(QWidget):
                 else:
                     self.hint.setText(self.intro_hint())
 
+    def _reset_chat_history(self):
+        if hasattr(self, "history"):
+            self.history.clear()
+        if hasattr(self, "chat_question"):
+            self.chat_question.clear()
+            self.chat_question.setEnabled(True)
+
     # ------------------------------------------------------------------ chat
     def chat(self):
-        if "chat" in self.tasks and getattr(self, "chat_dialog", None) is not None:
-            self.chat_dialog.show()
-            self.chat_dialog.raise_()
-            self.chat_dialog.activateWindow()
+        existing = getattr(self, "chat_dialog", None)
+        if existing is not None:
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
             return
         dialog = self.chat_dialog = QDialog(self)
         dialog.setModal(False)
@@ -1764,9 +1989,13 @@ class Studio(QWidget):
             role = self.t("You", "Tú") if msg["role"] == "user" else self.t("Model", "Modelo")
             self.history.appendPlainText(role + " · " + msg["content"])
         layout.addWidget(self.history)
-        question = QLineEdit()
+        question = self.chat_question = QLineEdit()
         question.setAccessibleName(self.t("Message for the Colab VM", "Mensaje para la VM de Colab"))
         question.setPlaceholderText(self.t("Message for the Colab VM", "Mensaje para la VM de Colab"))
+        question_label = label(self.t("Message for the Colab VM", "Mensaje para la VM de Colab"), "section")
+        self.chat_question_label = question_label
+        question_label.setBuddy(question)
+        layout.addWidget(question_label)
         def submit():
             if not question.text().strip() or "chat" in self.tasks:
                 return
@@ -1816,7 +2045,10 @@ class Studio(QWidget):
         self.alert.hide()
         if hasattr(self, "alert_copy"):
             self.alert_copy.hide()
+        if hasattr(self, "alert_retry"):
+            self.alert_retry.hide()
         self.last_error = ""
+        self._retry_args = None
 
     def _persist_bool(self, attr, key, checked):
         checked = bool(checked)
@@ -1910,8 +2142,11 @@ class Studio(QWidget):
         cells.setSpacing(24)
         wait_cell = QVBoxLayout()
         wait_cell.setSpacing(8)
-        wait_cell.addWidget(label(self.t("Maximum wait", "Espera máxima"), "section"))
+        wait_label = label(self.t("Maximum wait", "Espera máxima"), "section")
+        self.wait_label = wait_label
+        wait_cell.addWidget(wait_label)
         self.wait = WaitCombo()
+        wait_label.setBuddy(self.wait)
         self.wait.setAccessibleName(self.t("Maximum wait", "Espera máxima"))
         wait_value = getattr(self, "last_wait", "3h")
         self.wait.setCurrentText(wait_value if wait_value in WAIT_OPTIONS else "3h")
@@ -1930,8 +2165,11 @@ class Studio(QWidget):
         wait_cell.addLayout(wr)
         conn_cell = QVBoxLayout()
         conn_cell.setSpacing(8)
-        conn_cell.addWidget(label(self.t("Connection", "Conexión"), "section"))
+        conn_label = label(self.t("Connection", "Conexión"), "section")
+        self.conn_label = conn_label
+        conn_cell.addWidget(conn_label)
         self.destination = Select(list(bridge.CLIENTS), self.t("Connection", "Conexión"))
+        conn_label.setBuddy(self.destination)
         self.destination.setCurrentText(self.client)
         self.destination.setMinimumContentsLength(8)
         self.destination.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -2040,19 +2278,37 @@ class Studio(QWidget):
         self.fits_only.setChecked(pref_bool(self.prefs, "fits_only", False))
         filters = QGridLayout()
         filters.setHorizontalSpacing(10)
-        filters.setVerticalSpacing(10)
-        filters.addWidget(self.category, 0, 0)
-        filters.addWidget(self.quant, 0, 1)
+        filters.setVerticalSpacing(6)
+        captions = [
+            (self.t("Category", "Categoría"), self.category),
+            (self.t("Quantization", "Cuantización"), self.quant),
+            (self.t("Context", "Contexto"), self.context),
+            (self.t("Engine", "Motor"), self.backend),
+        ]
+        self.filter_labels = []
+        for column, (text, field) in enumerate(captions[:2]):
+            caption = label(text, "section")
+            caption.setBuddy(field)
+            self.filter_labels.append((caption, field))
+            filters.addWidget(caption, 0, column)
+            filters.addWidget(field, 1, column)
         filters.addWidget(self.vision, 0, 2)
-        filters.addWidget(label(self.t("Context", "Contexto"), "section"), 1, 0, Qt.AlignLeft)
-        filters.addWidget(self.context, 1, 1, Qt.AlignLeft)
-        filters.addWidget(self.backend, 1, 2)
-        filters.addWidget(self.fits_only, 2, 2)
+        for column, (text, field) in enumerate(captions[2:]):
+            caption = label(text, "section")
+            caption.setBuddy(field)
+            self.filter_labels.append((caption, field))
+            filters.addWidget(caption, 2, column)
+            filters.addWidget(field, 3, column, Qt.AlignLeft)
+        filters.addWidget(self.fits_only, 3, 2)
         filters.setColumnStretch(0, 1)
         filters.setColumnStretch(1, 1)
         filters.setColumnStretch(2, 0)
         self.box.addLayout(filters)
+        self.search_label = label(self.t("Search Hugging Face or repository URL",
+                                         "Buscar en Hugging Face o URL de repositorio"), "section")
+        self.box.addWidget(self.search_label)
         self.query = QLineEdit()
+        self.search_label.setBuddy(self.query)
         self.query.setAccessibleName(self.t("Search Hugging Face or repository URL",
                                             "Buscar en Hugging Face o URL de repositorio"))
         self.query.setPlaceholderText(self.t("Hugging Face search or GGUF/Safetensors repo URL",
@@ -2349,7 +2605,10 @@ class Studio(QWidget):
             self._geometry_timer.start(400)
 
     def connected(self):
-        st = cli.load_state()
+        try:
+            st = cli.load_state(resolve_credentials=False)
+        except TypeError:
+            st = cli.load_state()
         self.subtitle.setText(st.get("display_name", self.selected[0].name if self.selected else "Colab Bridge"))
         card, l = panel()
         top = QHBoxLayout()
@@ -2379,6 +2638,9 @@ class Studio(QWidget):
                                    "Guardado; OpenCode aún no lo confirma."))
             l.addWidget(label(ok_text, "small", True))
         self.connection = st
+        if st.get("credential") and not st.get("api_key"):
+            # El llavero se resuelve en segundo plano, nunca en el hilo UI.
+            self.background("connection-key", cli.load_state)
         l.addWidget(label(self.t("Model  ", "Modelo  ") + st.get("resolved_model_id", st.get("alias", "")), "small", True))
         l.addLayout(row(button(self.t("Copy URL", "Copiar URL"), lambda: self.copy_field("tunnel_url")),
                         button(self.t("Copy model", "Copiar modelo"), lambda: self.copy_field("resolved_model_id")),
@@ -2499,7 +2761,8 @@ class Studio(QWidget):
 
     def tick(self):
         if self.job:
-            stage = getattr(self, "stage", "") or self.t("Working", "Trabajando")
+            base_stage = getattr(self, "stage", "") or self.t("Working", "Trabajando")
+            stage = base_stage
             since = getattr(self, "since", time.monotonic())
             now = time.monotonic()
             remaining = getattr(self, "retry_deadline", 0) - now
@@ -2507,11 +2770,13 @@ class Studio(QWidget):
                 stage += f"  {int(remaining + .999)} s"
             elif getattr(self, "retry_deadline", 0):
                 stage = self.t("Checking availability", "Comprobando disponibilidad")
+                base_stage = stage
             elapsed = max(0, int(now - since))
             self.hint.setText(stage)
-            if stage != getattr(self, "_last_announced_stage", None):
-                self._last_announced_stage = stage
-                announce(self.hint, stage, QAccessible.Event.Announcement)
+            # La cuenta atras no se anuncia cada segundo; solo cambia la etapa base.
+            if base_stage != getattr(self, "_last_announced_stage", None):
+                self._last_announced_stage = base_stage
+                announce(self.hint, base_stage, QAccessible.Event.Announcement)
             self.job_time.setText(f"{elapsed // 60:02}:{elapsed % 60:02}")
         elif self.page == 2 and hasattr(self, "elapsed"):
             secs = int(time.monotonic() - (self.started or time.monotonic()))
@@ -2632,33 +2897,34 @@ class Studio(QWidget):
 
     def controls(self):
         busy = bool(self.job)
+        loading = not getattr(self, "_state_loaded", True)
         searching = busy and self.page == 0
         self.back.setVisible(self.page != 0)
-        self.back.setEnabled(not busy)
+        self.back.setEnabled(not busy and not loading)
         # Mientras se busca GPU la pagina sigue activa: la tarjeta elegida conserva su resaltado.
-        self.body.setEnabled(not busy or self.page == 0)
+        self.body.setEnabled(not loading and (not busy or self.page == 0))
         if getattr(self, "opt_panel", None) is not None:
-            self.opt_panel.setEnabled(not busy)
+            self.opt_panel.setEnabled(not busy and not loading)
         if self.page == 0:
             for tile in self.tiles:
-                tile.setAttribute(Qt.WA_TransparentForMouseEvents, searching)
+                tile.setAttribute(Qt.WA_TransparentForMouseEvents, searching or loading)
         if hasattr(self, "mark_searching_tiles"):
             self.mark_searching_tiles()
-        self.login.setEnabled(not busy)
+        self.login.setEnabled(not busy and not loading)
         self.vm.setVisible(self.has_gpu())
-        self.vm_refresh.setEnabled(not busy and self.page in (1, 2))
-        self.release.setEnabled(not busy and self.has_gpu())
+        self.vm_refresh.setEnabled(not busy and not loading and self.page in (1, 2))
+        self.release.setEnabled(not busy and not loading and self.has_gpu())
         self.release.setToolTip(self.t("Stop the Colab VM and release the GPU", "Detener la VM de Colab y liberar la GPU")
                                 if self.has_gpu() else self.t("No GPU in use", "No hay ninguna GPU en uso"))
         can_restart = (getattr(self, "pending_restart", None) is not None
                        and not self._restart_blocked())
         self.restart_update.setVisible(can_restart)
-        self.restart_update.setEnabled(can_restart)
+        self.restart_update.setEnabled(can_restart and not loading)
         # Opciones sigue disponible durante la busqueda; las acciones incompatibles se desactivan dentro.
         self.options.setEnabled(True)
         self.sync_menu_state()
         self.action.setVisible(not busy)
-        self.action.setEnabled(self.page != 1 or bool(self.selected))
+        self.action.setEnabled(not loading and (self.page != 1 or bool(self.selected)))
         self.cancel.setVisible(busy)
         self.cancel.setEnabled(busy)
         self.progress.setVisible(busy)
@@ -2669,8 +2935,10 @@ class Studio(QWidget):
         self.hint.set_busy(busy)
 
     def run(self, args):
-        if self.job:
+        if self.job or not getattr(self, "_state_loaded", True):
             return
+        self._last_job_args = list(args)
+        self._last_announced_stage = None
         self.poll_generation += 1
         self.job = args[0]
         job_name = self.job
@@ -2704,8 +2972,8 @@ class Studio(QWidget):
             code = 1
             try:
                 process_env = cli.colab_env()
-                # El registro del CLI es siempre en espanol (la UI traduce sus textos).
-                process_env["COLAB_T3_LANG"] = "es"
+                # EN conserva el diccionario EN parcial; ES/GL usan el log en espanol.
+                process_env["COLAB_T3_LANG"] = self.lang if self.lang in ("en", "es") else "es"
                 cancelled_before_start = False
                 with self._proc_lock:
                     if self._cancel_requested:
@@ -2716,14 +2984,14 @@ class Studio(QWidget):
                     return
                 # Popen fuera del lock: si Cancelar llega mientras arranca, stop()
                 # marca _cancel_requested sin bloquear el hilo UI y aqui se mata.
-                proc = subprocess.Popen([str(PY), "-u", str(ROOT / "colab_t3.py"), *args],
+                proc = subprocess.Popen([job_exe_path(), "-u", job_script_path(), *args],
                     cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     env=process_env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     start_new_session=os.name != "nt")
                 with self._proc_lock:
                     self.proc = proc
                     self.starting = False
-                    write_job_pid(proc.pid, job_name)
+                    write_job_pid(proc.pid, job_name, created_at=time.time())
                     cancel_now = self._cancel_requested
                 if cancel_now:
                     terminate_process_gracefully(proc.pid, proc.poll)
@@ -2844,21 +3112,32 @@ class Studio(QWidget):
             self.auth.setPlaceholderText(self.t("Paste the Google code", "Pega el código de Google"))
             self.authbar.hide()
 
-    def error(self, text):
+    def error(self, text, retry=None):
         full = str(text)
         self.last_error = full
+        self._retry_args = list(retry) if retry else None
         shown = full if len(full) <= 360 else full[:357] + "…"
         self.alert.setText(shown)
         self.alert.setToolTip(full)
-        self.alert.setAccessibleDescription(full)
         self.alert.show()
         if hasattr(self, "alert_copy"):
             self.alert_copy.show()
             self.alert_copy.setEnabled(bool(full))
+        if hasattr(self, "alert_retry"):
+            self.alert_retry.setVisible(bool(retry))
         announce(self.alert, self.t("Error: ", "Error: ") + full)
         self.alert.setAccessibleDescription(full)
-        if self.isVisible():
+        if self.isVisible() and QApplication.focusWidget() is None:
             self.alert.setFocus(Qt.OtherFocusReason)
+
+    def retry_error(self):
+        args = getattr(self, "_retry_args", None)
+        if not args or self.job or not getattr(self, "_state_loaded", True):
+            return
+        self.clear_alert()
+        if args and args[0] == "reserve":
+            self.set_reserved(True)
+        self.run(args)
 
     def copy_error(self):
         if not self.last_error:
@@ -2896,21 +3175,23 @@ class Studio(QWidget):
             detail = self.mask_log(self.buffer.split("ERROR: ")[-1]).strip().splitlines()
             msg = (self.t("Operation cancelled.", "Operación cancelada.") if self.cancelled
                    else (detail[0][:190] if detail else self.t("Operation failed.", "Operación fallida.")))
+            retry = getattr(self, "_last_job_args", None)
             if job in ("reserve", "up"):
                 self.set_reserved(False)
                 if not self.cancelled or job == "up":
                     msg += " " + self.t("The GPU might still be active.", "La GPU podría seguir activa.")
-                self.error(msg)
+                self.error(msg, retry=retry)
                 self._probe_reason, self._probe_job = "after_failure", job
                 self.probe()
             elif job == "down":
                 msg += " " + self.t("The GPU might still be active. Check Status or click Release GPU.",
                                     "La GPU podría seguir activa. Comprueba Estado o pulsa Liberar GPU.")
-                self.error(msg)
+                self.error(msg, retry=retry)
             else:
-                self.error(msg)
+                self.error(msg, retry=retry)
             self.controls()
             return
+        self._last_job_args = None
         self.controls()
         self.hint.setText(self.t("Check the activity to see the details.", "Consulta la actividad para ver los detalles."))
         if job == "reserve":
@@ -2931,6 +3212,7 @@ class Studio(QWidget):
                 self.poll()
         elif job == "up":
             self.transcript = []
+            self._reset_chat_history()
             speed = re.findall(r"SPEED=([\d.]+)", self.buffer)
             self.set_speed(speed[-1] if speed else "", "test")
             self.show_page(2)
@@ -2939,6 +3221,7 @@ class Studio(QWidget):
             self.set_reserved(False)
             self.connection = {}
             self.transcript = []
+            self._reset_chat_history()
             if self.exit_after_down:
                 self.close()
                 return
@@ -3049,11 +3332,10 @@ def main():
         QMessageBox.information(None, "Colab Bridge", "Ya hay un asistente abierto. / The assistant is already open.")
         return 0
     try:
-        reap_orphan_job()
-        window = Studio()
+        window = Studio(defer=True)
         window.show()
-        QTimer.singleShot(0, window.startup)
-        QTimer.singleShot(0, window.show_first_run_guide)
+        app.processEvents()  # primer pintado del marcador ligero
+        QTimer.singleShot(0, window.build_ui)
         return app.exec()
     finally:
         lock.unlock()

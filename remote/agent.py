@@ -765,26 +765,39 @@ def ensure_vllm(backend):
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
-def reasoning_parser_for(backend, architecture="", model_type="", requested=""):
+def reasoning_parser_for(backend, architecture="", model_type="", requested="", repo=""):
     if backend == "vllm-mistral-fork":
         return "mistral"
     if requested:
         return str(requested)
-    text = f"{architecture} {model_type}".lower()
-    if "qwen3" in text:
-        return "qwen3"
+    # La arquitectura sola no decide: DeepSeek-V3, GLM-4 o Qwen3-Instruct no
+    # razonan. Solo se infiere de marcadores explicitos de variante.
+    text = f"{architecture} {model_type} {repo}".lower()
+    if "qwq" in text:
+        return "deepseek_r1"
+    if "magistral" in text:
+        return "mistral"
+    if "deepseek" in text and any(tag in text for tag in ("-r1", "_r1", " r1", "reasoner")):
+        return "deepseek_r1"
+    if "thinking" in text:
+        if "qwen" in text:
+            return "qwen3"
+        if "glm" in text:
+            return "glm45"
+        if "deepseek" in text:
+            return "deepseek_r1"
     if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
         return "openai_gptoss"
-    if "deepseekv3" in text or "deepseek_v3" in text or "deepseekv32" in text:
-        return "deepseek_r1"
-    if "glm4" in text:
+    if "glm" in text and any(tag in text for tag in (
+            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
         return "glm45"
     return ""
 
 
 def tool_call_parser_for(architecture="", model_type="", repo=""):
     text = f"{architecture} {model_type} {repo}".lower()
-    if "qwen" in text and "coder" in text:
+    # qwen3_coder es solo para Qwen3-Coder; Qwen2.5-Coder usa formato hermes.
+    if "qwen3" in text and "coder" in text:
         return "qwen3_coder"
     if "qwen" in text:
         return "hermes"
@@ -803,6 +816,15 @@ def tool_call_parser_for(architecture="", model_type="", repo=""):
     return "hermes"
 
 
+def _sampling_values(values):
+    result = {}
+    for key in ("temperature", "top_p", "top_k", "min_p"):
+        value = (values or {}).get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            result[key] = value
+    return result
+
+
 def serve_command(backend, model, alias, port, api_key, context, *,
                   output=None, architecture="", model_type="", repo="",
                   reasoning_parser="", sampling=None):
@@ -812,21 +834,11 @@ def serve_command(backend, model, alias, port, api_key, context, *,
             "--served-model-name", alias,
             "--gpu-memory-utilization", "0.92",
             "--max-model-len", str(int(context))]
-    override = {}
-    if output and int(output) > 0:
-        override["max_new_tokens"] = int(output)
-    values = sampling or {}
     if backend == "vllm-mistral-fork":
-        override.setdefault("temperature", float(values.get("temperature") or 1.0))
-        override.setdefault("top_p", float(values.get("top_p") or 1.0))
-        override.setdefault("min_p", float(values.get("min_p") or 0.005))
-    else:
-        for key in ("temperature", "top_p", "top_k", "min_p"):
-            if isinstance(values.get(key), (int, float)) and values[key] > 0:
-                override[key] = values[key]
-    if override:
-        base += ["--override-generation-config", json.dumps(override, separators=(",", ":"))]
-    if backend == "vllm-mistral-fork":
+        # El fork fijado no se ha probado en VM con --override-generation-config:
+        # no se arriesga el arranque de NemoChonk. El sampling va en options de
+        # OpenCode y en el smoke; el tope de salida queda como limite por defecto
+        # documentado hasta validarlo en una VM real.
         return base + ["--tokenizer-mode", "mistral", "--config-format", "mistral",
                        "--load-format", "mistral",
                        "--speculative-config",
@@ -835,7 +847,14 @@ def serve_command(backend, model, alias, port, api_key, context, *,
                        "--tool-call-parser", "mistral",
                        "--enable-auto-tool-choice"]
     if backend == "vllm":
-        parser = reasoning_parser_for(backend, architecture, model_type, reasoning_parser)
+        override = {}
+        if output and int(output) > 0:
+            override["max_new_tokens"] = int(output)
+        for key, value in _sampling_values(sampling).items():
+            override[key] = value
+        if override:
+            base += ["--override-generation-config", json.dumps(override, separators=(",", ":"))]
+        parser = reasoning_parser_for(backend, architecture, model_type, reasoning_parser, repo)
         extra = ["--enable-auto-tool-choice",
                  "--tool-call-parser", tool_call_parser_for(architecture, model_type, repo)]
         if parser:
@@ -855,20 +874,26 @@ def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias
         cmd += ["--shard", str(shard)]
     if mmproj_path is not None:
         cmd += ["--mmproj", str(mmproj_path)]
-    values = sampling or {}
-    temperature = values.get("temperature") if isinstance(values.get("temperature"), (int, float)) else 0.0
-    top_p = values.get("top_p") if isinstance(values.get("top_p"), (int, float)) else 0.0
-    top_k = values.get("top_k") if isinstance(values.get("top_k"), (int, float)) else 0
-    min_p = values.get("min_p") if isinstance(values.get("min_p"), (int, float)) else 0.0
+    values = _sampling_values(sampling)
+
+    def number(key, default):
+        value = values.get(key)
+        return default if value is None else value
+
+    temperature = number("temperature", 1.0)
+    top_p = number("top_p", 0.95)
+    top_k = number("top_k", 20)
+    min_p = number("min_p", 0.0)
     extra = [
-        # Sin --parallel 1: llama-server usa sus slots automaticos con KV unificada
-        # en vez de serializar toda la inferencia en un unico slot.
+        # Verificado en el README del tag fijado b13335: --parallel auto (-1)
+        # comparte un unico KV buffer con --kv-unified, sin recortar -c por slot.
         "-ngl", "99", "-c", str(context), "--jinja",
+        "--kv-unified",
         "--no-webui", "--host", "127.0.0.1", "--port", str(port),
         "--alias", alias, "--api-key", api_key,
-        "--temp", f"{temperature if temperature > 0 else 1.0:g}",
-        "--top-p", f"{top_p if top_p > 0 else 0.95:g}",
-        "--top-k", str(int(top_k) if top_k > 0 else 20),
+        "--temp", f"{temperature:g}",
+        "--top-p", f"{top_p:g}",
+        "--top-k", str(int(top_k)),
         "--min-p", f"{min_p:g}",
     ]
     if output and int(output) > 0:
@@ -907,9 +932,103 @@ def expected_config(params, context):
         if params.get("reasoning_parser"):
             cfg["reasoning_parser"] = str(params["reasoning_parser"])
     for key, kind in (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float)):
-        if isinstance(params.get(key), (int, float)) and params[key] > 0:
-            cfg[key] = kind(params[key])
+        value = params.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            cfg[key] = kind(value)
     return cfg
+
+
+def gguf_context_length(path):
+    """Lee *.context_length de la cabecera GGUF sin cargar los tensores."""
+    import struct
+    fixed = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+    def read_string(stream):
+        raw = stream.read(8)
+        if len(raw) < 8:
+            raise ValueError("truncated")
+        length = struct.unpack("<Q", raw)[0]
+        if length > 16 * 1024 * 1024:
+            raise ValueError("string too large")
+        value = stream.read(length)
+        if len(value) < length:
+            raise ValueError("truncated")
+        return value.decode("utf-8", "replace")
+
+    def skip_value(stream, value_type):
+        if value_type in fixed:
+            stream.seek(fixed[value_type], 1)
+            return
+        if value_type == 8:
+            length = struct.unpack("<Q", stream.read(8))[0]
+            stream.seek(length, 1)
+            return
+        if value_type == 9:
+            element_type, count = struct.unpack("<IQ", stream.read(12))
+            if element_type in fixed:
+                stream.seek(fixed[element_type] * count, 1)
+            else:
+                for _ in range(count):
+                    skip_value(stream, element_type)
+            return
+        raise ValueError("unknown gguf type")
+
+    try:
+        with open(path, "rb") as stream:
+            if stream.read(4) != b"GGUF":
+                return 0
+            version = struct.unpack("<I", stream.read(4))[0]
+            if version not in (1, 2, 3):
+                return 0
+            raw_counts = stream.read(8 if version == 1 else 16)
+            if len(raw_counts) < (8 if version == 1 else 16):
+                return 0
+            if version == 1:
+                _tensor_count, kv_count = struct.unpack("<II", raw_counts)
+            else:
+                _tensor_count, kv_count = struct.unpack("<QQ", raw_counts)
+            fallback = 0
+            for _ in range(min(kv_count, 10000)):
+                key = read_string(stream)
+                value_type = struct.unpack("<I", stream.read(4))[0]
+                if value_type in (0, 1, 2, 3, 4, 5, 10, 11):
+                    size = fixed[value_type]
+                    raw = stream.read(size)
+                    if len(raw) < size:
+                        break
+                    signed = value_type in (1, 3, 5, 11)
+                    value = int.from_bytes(raw, "little", signed=signed)
+                    if key.endswith(".context_length"):
+                        if key == "general.context_length":
+                            return value if 0 < value <= 10485760 else 0
+                        if fallback == 0 and 0 < value <= 10485760:
+                            fallback = value
+                else:
+                    skip_value(stream, value_type)
+            return fallback
+    except (OSError, ValueError, struct.error):
+        return 0
+
+
+def apply_gguf_limit(params, context, output, cfg, model_path=None):
+    """Capa el contexto GGUF al *.context_length real del archivo, aunque sea externo."""
+    if str(params.get("format") or "gguf") == "safetensors":
+        return context, output, cfg
+    candidate = Path(model_path) if model_path is not None else (
+        MODELS / str(cfg.get("repo") or "") / str(cfg.get("model_file") or ""))
+    detected = gguf_context_length(candidate) if candidate.is_file() else 0
+    if not detected:
+        return context, output, cfg
+    limit = detected
+    configured = params.get("context_limit")
+    if isinstance(configured, (int, float)) and not isinstance(configured, bool) and configured > 0:
+        limit = min(limit, int(configured))
+    if context > limit:
+        log(f"Contexto {context} supera el limite GGUF {limit}; se ajusta a {limit}.")
+        context = limit
+        output = resolve_output(params.get("output"), context)
+        cfg = expected_config(params, context)
+    return context, output, cfg
 
 
 def bootstrap_result(state, served, context, output, reused):
@@ -999,6 +1118,7 @@ def action_bootstrap(params):
         check_backend_env(backend)
     output = resolve_output(params.get("output"), context)
     cfg = expected_config(params, context)
+    context, output, cfg = apply_gguf_limit(params, context, output, cfg)
     port = cfg["port"]
     api_key = cfg["api_key"]
     alias = cfg["alias"]
@@ -1046,8 +1166,7 @@ def action_bootstrap(params):
     # 4) Motor, modelo y arranque. Las dependencias Safetensors se instalan
     # solo en esta VM y solo cuando el backend se usa.
     mmproj_path = None
-    sampling = {key: params.get(key) for key in ("temperature", "top_p", "top_k", "min_p")
-                if isinstance(params.get(key), (int, float)) and params.get(key) > 0}
+    sampling = _sampling_values(params)
     if safetensors:
         ensure_vllm(backend)
         model_path = ensure_safetensors(params["repo"], cfg.get("model_files") or [],
@@ -1065,6 +1184,7 @@ def action_bootstrap(params):
         model_paths = [ensure_model(params["repo"], filename) for filename in gguf_files]
         model_path = model_paths[0]
         mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None
+        context, output, cfg = apply_gguf_limit(params, context, output, cfg, model_path=model_path)
         cmd = gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias,
                            output=output, sampling=sampling,
                            reasoning=bool(params.get("reasoning")))

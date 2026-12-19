@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Diagnostics;
 using System.Text;
-using System.Threading;
 using System.Windows.Forms;
 
 class Launcher {
@@ -80,6 +79,14 @@ class Launcher {
         }
     }
 
+    static bool HasInteractiveDesktop() {
+        try {
+            return Environment.UserInteractive && Process.GetCurrentProcess().SessionId != 0;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
     static void ShowError(string message, bool includeLog) {
         string full = message;
         if (includeLog && !string.IsNullOrEmpty(logPath)) {
@@ -87,7 +94,15 @@ class Launcher {
             string tail = TailLog(logPath);
             if (!string.IsNullOrEmpty(tail)) full += "\n\n" + tail;
         }
-        MessageBox.Show(full, "Colab Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        if (!HasInteractiveDesktop()) {
+            WriteLog("ERROR: " + full.Replace("\r", " ").Replace("\n", " | "));
+            return;
+        }
+        try {
+            MessageBox.Show(full, "Colab Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        } catch (Exception) {
+            WriteLog("ERROR (MessageBox fallo): " + full.Replace("\r", " ").Replace("\n", " | "));
+        }
     }
 
     [STAThread]
@@ -133,13 +148,13 @@ class Launcher {
                 }
                 return 0;
             }
-            child.WaitForExit();
-            int code = child.ExitCode;
-            WriteLog("Colab Bridge termino con codigo " + code);
-            if (code != 0) {
-                ShowError("Colab Bridge termino de forma inesperada (codigo " + code + ").", true);
-            }
-            return code;
+            // El hijo sigue vivo tras la gracia: el lanzador no queda residente
+            // toda la sesion (evita proceso duplicado y bloqueo de limpieza de
+            // versiones antiguas). Los fallos de arranque ya quedaron registrados.
+            WriteLog("Colab Bridge sigue en ejecucion (PID " + child.Id + "); el lanzador termina.");
+            try { child.CancelOutputRead(); } catch (Exception) { }
+            try { child.CancelErrorRead(); } catch (Exception) { }
+            return 0;
         } catch (Exception error) {
             WriteLog("Error del lanzador: " + error.ToString());
             ShowError(error.Message, true);

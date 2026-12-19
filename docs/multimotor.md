@@ -72,8 +72,8 @@ privada viaja solo por `-i`/`IdentitiesOnly=yes` y el túnel escucha
 | `/v1/models`, chat, streaming | Sí | Sí | Sí |
 | Herramientas (`tools`) | Sí (prueba `test_tools`) | Sí (`--enable-auto-tool-choice --tool-call-parser`) | Sí (`mistral`) |
 | Razonamiento (`reasoning_content`) | `--reasoning-format deepseek` si el perfil lo declara | `--reasoning-parser` por arquitectura | `--reasoning-parser mistral` |
-| Límite de salida | `-n` en `llama-server` | `max_new_tokens` en `--override-generation-config` | `max_new_tokens` en `--override-generation-config` |
-| Sampling | flags por perfil del catálogo | `generation_config` del repo | recomendado (temp 1.0, top_p 1.0, min_p 0.005) |
+| Límite de salida (por defecto, no duro) | `-n` en `llama-server` | `max_new_tokens` en `--override-generation-config` | Pendiente de validar en VM; sin `--override-generation-config` |
+| Sampling | flags por perfil del catálogo | `generation_config` del repo | `options`/`body` de OpenCode y smoke (temp 1.0, top_p 1.0, min_p 0.005) |
 | Embeddings | No | No | No |
 
 Los parámetros opcionales de OpenAI (`seed`, `logprobs`, `response_format`
