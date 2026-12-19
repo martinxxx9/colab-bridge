@@ -189,15 +189,95 @@ def _thread_locks():
     return depths
 
 
-def _lock_is_stale(path):
+LOCK_MAX_AGE = 24 * 3600
+
+
+def _lock_snapshot(path):
     try:
         raw = Path(path).read_text(encoding="ascii", errors="ignore").strip()
-        pid = int(raw.split(":", 1)[0])
-    except Exception:
+        mtime = Path(path).stat().st_mtime
+    except OSError:
+        return None
+    parts = raw.split(":")
+    pid = None
+    created = None
+    if parts and parts[0].isdigit():
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            pid = None
+    if len(parts) >= 4:
+        try:
+            created = float(parts[3])
+        except ValueError:
+            created = None
+    if created is None:
+        created = mtime
+    else:
+        created = min(created, mtime)
+    return raw, pid, created
+
+
+def _lock_is_stale(path):
+    snapshot = _lock_snapshot(path)
+    if snapshot is None:
         return False
+    raw, pid, created = snapshot
+    if created is not None and time.time() - created > LOCK_MAX_AGE:
+        return True
+    if pid is None:
+        return bool(raw) or (created is not None and time.time() - created > 5)
     if pid == os.getpid():
         return False
     return not pid_alive(pid)
+
+
+def _try_break_stale_lock(path):
+    snapshot = _lock_snapshot(path)
+    if snapshot is None:
+        return False
+    raw, _pid, _created = snapshot
+    if not _lock_is_stale(path):
+        return False
+    claim = path.with_name(
+        f"{path.name}.stale.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}")
+    try:
+        os.rename(str(path), str(claim))
+    except OSError:
+        return False
+    try:
+        try:
+            moved = claim.read_text(encoding="ascii", errors="ignore").strip()
+        except OSError:
+            return False
+        if moved != raw:
+            # Se renombro un lock nuevo por una carrera; restaurarlo sin pisar otro.
+            try:
+                if not path.exists():
+                    os.rename(str(claim), str(path))
+                    claim = None
+            except OSError:
+                pass
+            return False
+        try:
+            claim.unlink(missing_ok=True)
+            claim = None
+        except OSError:
+            pass
+        return True
+    finally:
+        if claim is not None:
+            if not path.exists():
+                try:
+                    os.rename(str(claim), str(path))
+                    claim = None
+                except OSError:
+                    pass
+            if claim is not None:
+                try:
+                    claim.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 @contextlib.contextmanager
@@ -214,7 +294,7 @@ def file_lock(path, timeout=5.0):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    token = f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}"
+    token = f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:{time.time():.6f}"
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -225,15 +305,12 @@ def file_lock(path, timeout=5.0):
                 os.close(fd)
             break
         except FileExistsError:
-            if _lock_is_stale(path):
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+            if _try_break_stale_lock(path):
                 continue
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    "Otra operacion remota en curso; reintenta cuando termine.")
+                    "Otra operacion remota en curso; reintenta cuando termine. "
+                    f"Bloqueo: {path}")
             time.sleep(0.05)
     depths[key] = 1
     try:
@@ -352,6 +429,16 @@ def _http_url(url):
     return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
+def _is_trycloudflare_url(url):
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return (parts.scheme == "https" and not parts.username and not parts.password
+            and bool(re.fullmatch(r"[a-z0-9-]+\.trycloudflare\.com", host)))
+
+
 def _trusted_url(url):
     try:
         parts = urllib.parse.urlsplit(str(url))
@@ -419,6 +506,8 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
     deadline = time.monotonic() + max(0.05, float(timeout))
     try:
         with opener.open(req, timeout=max(0.05, float(timeout))) as resp:
+            if time.monotonic() > deadline:
+                raise TimeoutError("tiempo total agotado")
             raw = _read_bounded(resp, deadline)
             try:
                 body = json.loads(raw) if raw.strip() else None
@@ -426,6 +515,8 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
                 body = None
             return resp.status, body, raw
     except urllib.error.HTTPError as exc:
+        if time.monotonic() > deadline:
+            return None, None, "tiempo total agotado"
         try:
             raw = _read_bounded(exc, deadline)
         except Exception:
@@ -521,18 +612,25 @@ def pid_matches(pid, identity=None, markers=()):
     info = process_identity(pid)
     if info is None:
         return False
+    cmdline = info.get("cmdline", "")
     if identity:
         expected_start = identity.get("starttime")
-        if expected_start and info.get("starttime") == expected_start:
-            if markers and not any(m in info.get("cmdline", "") for m in markers):
+        actual_start = info.get("starttime")
+        if expected_start and actual_start:
+            if expected_start != actual_start:
+                return False
+            if markers and not any(m in cmdline for m in markers):
                 return False
             return True
+        # El fallback por cmdline solo vale si falta starttime en un lado.
         expected_cmd = identity.get("cmdline") or ""
-        if expected_cmd and info.get("cmdline", "") == expected_cmd:
+        if expected_cmd and cmdline == expected_cmd:
+            if markers and not any(m in cmdline for m in markers):
+                return False
             return True
         return False
     if markers:
-        return any(m in info.get("cmdline", "") for m in markers)
+        return any(m in cmdline for m in markers)
     return False
 
 
@@ -820,7 +918,12 @@ def ensure_llama(tag):
             raise RuntimeError(f"Sin SHA-256 fijado para {filename}.")
         complete = tag_dir / f".{filename}.complete"
         if complete.is_file() and server is not None:
-            continue
+            try:
+                marker_ok = complete.read_text(encoding="ascii").strip() == expected_hash.lower()
+            except OSError:
+                marker_ok = False
+            if marker_ok:
+                continue
         complete.unlink(missing_ok=True)
         DOWNLOADS.mkdir(parents=True, exist_ok=True)
         tag_dir.mkdir(parents=True, exist_ok=True)
@@ -851,7 +954,7 @@ def ensure_llama(tag):
             archive.unlink()
         except OSError:
             pass
-        complete.touch()
+        complete.write_text(expected_hash.lower(), encoding="ascii")
     server = find_llama_server(tag_dir)
     if server is None:
         raise RuntimeError(f"No se encontro llama-server tras extraer el release {tag}.")
@@ -1057,8 +1160,16 @@ def ensure_vllm(backend):
     """Instala el motor solo en la VM y solo cuando hace falta."""
     marker = WORK / f".backend-{backend}.json"
     marker_data = read_json(marker)
-    if (shutil.which("vllm") and isinstance(marker_data, dict)
+    bin_path = shutil.which("vllm")
+    bin_hash = ""
+    if bin_path and Path(bin_path).is_file():
+        try:
+            bin_hash = sha256_file(bin_path)
+        except OSError:
+            bin_hash = ""
+    if (bin_path and isinstance(marker_data, dict)
             and marker_data.get("backend") == backend
+            and marker_data.get("vllm_bin_sha256") == bin_hash
             and (backend != "vllm-mistral-fork"
                  or marker_data.get("wheel_commit") == MISTRAL_FORK_WHEEL_COMMIT)
             and (backend != "vllm"
@@ -1087,10 +1198,17 @@ def ensure_vllm(backend):
         raise RuntimeError(f"Motor Safetensors desconocido: {backend!r}")
     if not shutil.which("vllm"):
         raise RuntimeError(f"La instalacion de {backend} no dejo el comando vllm en PATH.")
+    installed_bin = shutil.which("vllm")
+    try:
+        installed_hash = (sha256_file(installed_bin)
+                          if installed_bin and Path(installed_bin).is_file() else "")
+    except OSError:
+        installed_hash = ""
     write_json(marker, {"backend": backend,
                         "wheel_commit": MISTRAL_FORK_WHEEL_COMMIT
                         if backend == "vllm-mistral-fork" else "",
                         "vllm_version": VLLM_VERSION if backend == "vllm" else "",
+                        "vllm_bin_sha256": installed_hash,
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
@@ -1289,6 +1407,7 @@ def wait_ready(pid, port, api_key, alias, timeout, describe=False):
 def stop_server(state=None):
     state = state if state is not None else read_json(STATE_PATH)
     stopped = True
+    cloudflared_failed = False
     if isinstance(state, dict):
         cf_pid = state.get("cloudflared_pid")
         if cf_pid and pid_alive(cf_pid):
@@ -1296,6 +1415,7 @@ def stop_server(state=None):
                                  state.get("cloudflared_identity"),
                                  ("cloudflared",)):
                 stopped = False
+                cloudflared_failed = True
         pid = state.get("pid")
         if pid and pid_alive(pid):
             backend = str(((state.get("config") or {}).get("backend")
@@ -1305,8 +1425,10 @@ def stop_server(state=None):
                                  state.get("pid_identity"), markers):
                 stopped = False
     if not stopped:
-        raise RuntimeError(
-            "No se pudo detener el servidor o el tunel remoto; se conserva el estado.")
+        message = ("No se pudo detener el servidor o el tunel remoto; se conserva el estado.")
+        if cloudflared_failed:
+            message += " El tunel publico de cloudflared puede seguir activo."
+        raise RuntimeError(message)
     try:
         STATE_PATH.unlink(missing_ok=True)
         API_KEY_FILE.unlink(missing_ok=True)
@@ -1354,10 +1476,22 @@ def action_bootstrap(params):
     raw_key = params.get("api_key")
     requested_key = str(raw_key) if raw_key not in (None, "") else None
     rotate_key = bool(params.get("rotate_key"))
+    expected_instance = (params.get("_expected_instance_id")
+                         or params.get("expected_instance_id"))
+    tunnel_mode = str(params.get("tunnel_mode") or "ssh")
 
     # 1) Reutilizar un servidor ya levantado con esta misma configuracion,
     #    instancia y proceso verificados.
     old = read_json(STATE_PATH)
+    if expected_instance and isinstance(old, dict) and old:
+        if str(old.get("instance_id") or "") != str(expected_instance):
+            raise RuntimeError("El servidor remoto no coincide con la instancia esperada.")
+    if tunnel_mode != "cloudflared" and isinstance(old, dict):
+        old_url = old.get("tunnel_url")
+        if old.get("cloudflared_pid") or (old_url and _is_trycloudflare_url(old_url)):
+            # No declarar un endpoint privado si quedo un tunel publico vivo:
+            # se detiene en stop_server(old) y se rota la clave.
+            rotate_key = True
     if (not params.get("restart") and not rotate_key
             and isinstance(old, dict) and isinstance(old.get("config"), dict)):
         old_cfg = dict(old["config"])

@@ -1,5 +1,6 @@
 """Pruebas offline de la parte 1: seguridad, credenciales y red."""
 
+import base64
 import contextlib
 import hashlib
 import importlib.util
@@ -281,6 +282,67 @@ class TestValidationAndLocks(unittest.TestCase):
                 ct.open_ssh_tunnel(state, Path("colab.exe"), "colab-bridge",
                                    Path("key"), 18080, 8090, "key", "model")
 
+    def test_cloudflared_tunnel_preference_is_not_inherited(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = ct.build_parser().parse_args(["up", "--opencode-config", str(tmp / "cfg.json")])
+        prev = {"session": "colab-bridge", "tunnel_pref": "cloudflared",
+                "tunnel_mode": "cloudflared", "tunnel_url": "https://a.trycloudflare.com/v1"}
+        self.assertEqual(ct.resolve_up_options(args, prev)["tunnel"], "auto")
+        prev["tunnel_pref"] = "ssh"
+        self.assertEqual(ct.resolve_up_options(args, prev)["tunnel"], "ssh")
+
+    def test_stale_lock_break_is_atomic_and_has_age_limit(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = load_agent_module()
+        for client in (ct, agent):
+            with self.subTest(client=client.__name__):
+                lock = tmp / f"{client.__name__}.lock"
+                lock.write_text(f"999999:1:old:{time.time():.6f}", encoding="ascii")
+                active = 0
+                peak = 0
+                acquired = []
+                guard = threading.Lock()
+                barrier = threading.Barrier(3)
+
+                def worker():
+                    barrier.wait()
+                    with client.file_lock(lock, timeout=3):
+                        with guard:
+                            nonlocal active, peak
+                            active += 1
+                            peak = max(peak, active)
+                            acquired.append(1)
+                        time.sleep(0.05)
+                        with guard:
+                            active -= 1
+
+                with mock.patch.object(client, "pid_alive", return_value=False):
+                    threads = [threading.Thread(target=worker) for _ in range(2)]
+                    for thread in threads:
+                        thread.start()
+                    barrier.wait()
+                    for thread in threads:
+                        thread.join(timeout=5)
+                self.assertEqual(len(acquired), 2)
+                self.assertEqual(peak, 1)
+                self.assertFalse(lock.exists())
+                # Un lock con PID vivo pero demasiado antiguo tambien es stale.
+                old = lock.with_name(lock.name + ".old")
+                old.write_text(f"{os.getpid() + 777}:1:x:{time.time() - client.LOCK_MAX_AGE - 5}",
+                               encoding="ascii")
+                with mock.patch.object(client, "pid_alive", return_value=True):
+                    self.assertTrue(client._lock_is_stale(old))
+                    with client.file_lock(old, timeout=1):
+                        pass
+                self.assertFalse(old.exists())
+                # El mensaje de timeout incluye la ruta del lock.
+                held = lock.with_name(lock.name + ".held")
+                held.write_text(f"{os.getpid()}:1:x:{time.time():.6f}", encoding="ascii")
+                with self.assertRaises(Exception) as ctx:
+                    with client.file_lock(held, timeout=0.1):
+                        pass
+                self.assertIn(str(held), str(ctx.exception))
+
     def test_replace_json_preserves_symlink(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         target = tmp / "real.json"
@@ -474,6 +536,84 @@ class TestCredentialsAndOpenCode(unittest.TestCase):
                                    return_value=SimpleNamespace(returncode=1, stdout="")):
                 with self.assertRaises(ct.ToolError):
                     ct.validate_ssh_identity(key)
+            with mock.patch.object(ct, "_ssh_keygen", return_value=None):
+                self.assertFalse(ct._ssh_key_unencrypted(key))
+        if os.name == "nt":
+            with mock.patch.object(ct, "run_capture",
+                                   return_value=SimpleNamespace(returncode=1, stdout="")):
+                self.assertFalse(ct._ssh_key_acl_ok(key))
+
+    def test_keyring_error_flags_are_not_persisted(self):
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "credential": "s", "secure": True,
+        }), encoding="utf-8")
+        vault = self.fake_keyring(get=RuntimeError("locked"))
+        with mock.patch.dict(sys.modules, keyring=vault):
+            state = ct.load_state()
+            self.assertIn("credential_error", state)
+            ct.save_state(state)
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertNotIn("credential_error", disk)
+        self.assertNotIn("credential_missing", disk)
+
+    def test_cmd_down_retries_orphaned_credentials(self):
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "active": True, "provider": "colab",
+            "orphaned_credentials": ["old-1", "old-2"],
+        }), encoding="utf-8")
+        vault = self.fake_keyring()
+        args = ct.build_parser().parse_args(["down", "--session", "s"])
+        with mock.patch.dict(sys.modules, keyring=vault), \
+                mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
+                mock.patch.object(ct, "run_stream", return_value=(0, "")), \
+                mock.patch.object(ct, "stop_local_tunnel", return_value=True):
+            ct.cmd_down(args)
+        calls = [call.args for call in vault.delete_password.call_args_list]
+        self.assertIn(("Colab Bridge", "old-1"), calls)
+        self.assertIn(("Colab Bridge", "old-2"), calls)
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertNotIn("orphaned_credentials", disk)
+
+    def test_down_remove_config_without_secure_leaves_no_backup(self):
+        cfg = self.home / "opencode.jsonc"
+        cfg.write_text(json.dumps({
+            "providers": {"colab": {"settings": {"apiKey": "secret"}}}
+        }), encoding="utf-8")
+        backup = cfg.with_name(cfg.name + ".colab-t3.bak")
+        backup.write_text("old backup", encoding="utf-8")
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "theme": "dark", "provider": "colab", "active": True,
+            "api_key": "secret", "opencode_config": str(cfg),
+        }), encoding="utf-8")
+        args = ct.build_parser().parse_args(["down", "--session", "s", "--remove-config"])
+        with mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
+                mock.patch.object(ct, "run_stream", return_value=(0, "")), \
+                mock.patch.object(ct, "stop_local_tunnel", return_value=True):
+            ct.cmd_down(args)
+        self.assertNotIn("colab", json.loads(cfg.read_text(encoding="utf-8"))["providers"])
+        self.assertFalse(backup.exists())
+
+    def test_cmd_configure_revalidates_saved_opencode_path(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "tunnel_url": "http://127.0.0.1:18080/v1",
+            "api_key": "k", "alias": "m", "provider": "colab", "display_name": "M",
+            "opencode_config": str(tmp / "gone" / "opencode.json"),
+            "context": 4096, "output": 2048,
+        }), encoding="utf-8")
+        args = ct.build_parser().parse_args(["configure"])
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "xdg")}), \
+                mock.patch.object(ct, "verify_opencode_model", return_value=None), \
+                mock.patch.object(ct, "reload_opencode_service"):
+            ct.cmd_configure(args)
+        expected = tmp / "xdg" / "opencode" / "opencode.jsonc"
+        self.assertTrue(expected.is_file())
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(Path(disk["opencode_config"]), expected)
 
     def test_opencode_tools_and_vision_follow_verification(self):
         cfg = self.home / "opencode.jsonc"
@@ -569,6 +709,72 @@ class TestRemoteAgentHardening(unittest.TestCase):
         marker = json.loads((tmp / ".backend-vllm.json").read_text(encoding="utf-8"))
         self.assertEqual(marker["vllm_version"], "0.35.0")
 
+    def test_ensure_vllm_rejects_modified_binary(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.agent.WORK = tmp
+        binary = tmp / "vllm"
+        binary.write_text("v1", encoding="utf-8")
+        calls = []
+        self.agent.run = lambda cmd, **kwargs: calls.append([str(c) for c in cmd])
+        with mock.patch.object(self.agent.shutil, "which", return_value=str(binary)):
+            self.agent.ensure_vllm("vllm")
+            self.assertEqual(len(calls), 1)
+            self.agent.ensure_vllm("vllm")
+            self.assertEqual(len(calls), 1)
+            binary.write_text("v2", encoding="utf-8")
+            self.agent.ensure_vllm("vllm")
+            self.assertEqual(len(calls), 2)
+
+    def test_pid_matches_rejects_changed_starttime_same_cmdline(self):
+        identity = {"starttime": "100", "cmdline": "llama-server -m x"}
+        self.agent.pid_alive = lambda *_: True
+        with mock.patch.object(self.agent, "process_identity",
+                               return_value={"starttime": "200", "cmdline": "llama-server -m x"}):
+            self.assertFalse(self.agent.pid_matches(123, identity, ("llama-server",)))
+        with mock.patch.object(self.agent, "process_identity",
+                               return_value={"starttime": "100", "cmdline": "llama-server -m x"}):
+            self.assertTrue(self.agent.pid_matches(123, identity, ("llama-server",)))
+        with mock.patch.object(self.agent, "process_identity",
+                               return_value={"starttime": None, "cmdline": "llama-server -m x"}):
+            self.assertTrue(self.agent.pid_matches(123, identity, ("llama-server",)))
+
+    def test_bootstrap_old_public_tunnel_forces_restart_without_flag(self):
+        params = {"alias": "test", "model_file": "test.gguf", "port": 8000,
+                  "api_key": "fixture", "tunnel_mode": "ssh"}
+        cfg = self.agent.expected_config(params, 16384)
+        old = {"pid": 1234, "config": cfg, "instance_id": "inst",
+               "config_hash": self.agent.config_hash(cfg),
+               "pid_identity": {"starttime": "1", "cmdline": "llama-server"},
+               "tunnel_url": "https://abc.trycloudflare.com/v1", "cloudflared_pid": 99}
+        self.agent.WORK = mock.Mock()
+        self.agent.detect_gpu = lambda: {"name": "GPU", "driver": "test", "vram_mib": 20000}
+        self.agent.resolve_context = lambda *_: 16384
+        self.agent.read_json = lambda *_: old
+        self.agent.pid_alive = lambda *_: True
+        self.agent.pid_matches = lambda *_, **__: True
+        self.agent.stop_server = mock.Mock(side_effect=RuntimeError("stop requested"))
+        with self.assertRaisesRegex(RuntimeError, "stop requested"):
+            self.agent.action_bootstrap(params)
+        self.agent.stop_server.assert_called_once_with(old)
+
+    def test_bootstrap_rejects_expected_instance_mismatch(self):
+        params = {"alias": "test", "model_file": "test.gguf", "port": 8000,
+                  "api_key": "fixture", "_expected_instance_id": "expected"}
+        cfg = self.agent.expected_config(params, 16384)
+        old = {"pid": 1234, "config": cfg, "instance_id": "other",
+               "config_hash": self.agent.config_hash(cfg),
+               "pid_identity": {"starttime": "1", "cmdline": "llama-server"}}
+        self.agent.WORK = mock.Mock()
+        self.agent.detect_gpu = lambda: {"name": "GPU", "driver": "test", "vram_mib": 20000}
+        self.agent.resolve_context = lambda *_: 16384
+        self.agent.read_json = lambda *_: old
+        self.agent.pid_alive = lambda *_: True
+        self.agent.pid_matches = lambda *_, **__: True
+        self.agent.stop_server = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, "instancia esperada"):
+            self.agent.action_bootstrap(params)
+        self.agent.stop_server.assert_not_called()
+
     def test_ensure_llama_rejects_unknown_tag_and_bad_hash(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.agent.WORK = tmp
@@ -637,6 +843,29 @@ class TestRemoteAgentHardening(unittest.TestCase):
         self.agent.STATE_PATH = state_path
         with self.assertRaisesRegex(RuntimeError, "instancia esperada"):
             self.agent.action_cloudflared({"_expected_instance_id": "other"})
+
+    def test_cloudflared_rejects_bad_download_hash(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        state_path = tmp / "server.json"
+        cfg = {"repo": "o/m", "alias": "m", "model_file": "m.gguf", "mmproj_file": "",
+               "context": 4096, "port": 8090, "api_key": "k", "llama_tag": "b13335"}
+        state = {"pid": 1, "config": cfg, "instance_id": "inst-1",
+                 "config_hash": self.agent.config_hash(cfg)}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.agent.STATE_PATH = state_path
+        self.agent.WORK = tmp
+        self.agent.CLOUDFLARED_BIN = tmp / "cloudflared"
+        self.agent.TUNNEL_LOG = tmp / "cloudflared.log"
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "curl":
+                Path(cmd[-2]).write_bytes(b"not the pinned binary")
+
+        self.agent.run = fake_run
+        with mock.patch.object(self.agent, "Heartbeat", lambda *a, **k: contextlib.nullcontext()):
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 no coincide"):
+                self.agent.action_cloudflared({})
+        self.assertFalse(self.agent.CLOUDFLARED_BIN.exists())
 
     def test_bootstrap_rejects_state_without_instance_id(self):
         params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
@@ -716,6 +945,8 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
                     return
                 if is_vision and mode == "vision-empty":
                     message = {"role": "assistant", "content": ""}
+                elif is_vision and mode == "vision-wrong":
+                    message = {"role": "assistant", "content": "blue"}
                 elif mode == "reasoning-only":
                     message = {"role": "assistant", "content": "", "reasoning_content": "thinking"}
                 else:
@@ -734,19 +965,24 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
         good, detail = ct.smoke_chat(srv.base, "secret", "m", timeout=5, has_vision=True)
         self.assertTrue(good, detail)
         self.assertTrue(any(p.get("stream") for p in capture))
-        self.assertTrue(any(isinstance(p["messages"][0]["content"], list) for p in capture))
+        vision_payload = next(p for p in capture
+                              if isinstance(p["messages"][0]["content"], list))
+        image_url = vision_payload["messages"][0]["content"][1]["image_url"]["url"]
+        png = base64.b64decode(image_url.split(",", 1)[1])
+        self.assertEqual(struct.unpack(">II", png[16:24]), (64, 64))
         # Sin vision declarada no se manda imagen.
         capture.clear()
         good, _ = ct.smoke_chat(srv.base, "secret", "m", timeout=5, has_vision=False)
         self.assertTrue(good)
         self.assertTrue(all(isinstance(p["messages"][0]["content"], str) for p in capture))
 
-        for mode in ("reasoning-only", "json-not-sse", "no-done", "vision-empty"):
+        for mode in ("reasoning-only", "json-not-sse", "no-done", "vision-empty",
+                     "vision-wrong"):
             srv2 = self._smoke_server(mode=mode)
             self.addCleanup(srv2.close)
             with self.subTest(mode=mode):
                 good, detail = ct.smoke_chat(srv2.base, "secret", "m", timeout=5,
-                                             has_vision=(mode == "vision-empty"))
+                                             has_vision=(mode in ("vision-empty", "vision-wrong")))
                 self.assertFalse(good, detail)
 
     def test_smoke_fork_sampling_uses_root_min_p(self):
@@ -826,6 +1062,135 @@ class TestCmdUpSecurityFlow(unittest.TestCase):
             "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
         ])
         return cfg, args
+
+    def test_cloudflared_to_ssh_rotates_key_and_uses_private_tunnel(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "colab-bridge", "tunnel_mode": "cloudflared",
+            "tunnel_url": "https://abc.trycloudflare.com/v1",
+            "api_key": "old-public-key", "active": True,
+        }), encoding="utf-8")
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text(json.dumps({"providers": {}}), encoding="utf-8")
+        args = ct.build_parser().parse_args([
+            "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
+            "--tunnel", "ssh", "--no-smoke", "--no-configure",
+        ])
+        fake = {
+            "ok": True, "reused": False, "gpu_name": "NVIDIA A100", "vram_gib": 40.0,
+            "driver": "1", "context": 32768, "output": 16384,
+            "alias": "qwen4-35b-a3b-cyber", "served_model_id": "qwen4-35b-a3b-cyber",
+            "port": 8090, "api_key": "new-private-key", "instance_id": "inst-new",
+            "config_hash": "hash-new",
+        }
+        with mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(ct, "get_sessions", return_value={
+                    "colab-bridge": {"hardware": "A100", "shape": "S", "variant": "GPU"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(0, "", fake)) as remote, \
+                mock.patch.object(ct, "open_ssh_tunnel", return_value=("http://127.0.0.1:18080/v1", 4321)), \
+                mock.patch.object(ct, "check_endpoint", return_value={
+                    "ok": True, "health_status": 200, "models_status": 200,
+                    "models": ["qwen4-35b-a3b-cyber"], "detail": ""}):
+            ct.cmd_up(args)
+        params = remote.call_args.args[2]
+        self.assertTrue(params["rotate_key"])
+        self.assertEqual(params["tunnel_mode"], "ssh")
+        self.assertNotIn("api_key", params)
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(disk["tunnel_mode"], "ssh")
+        self.assertEqual(disk["api_key"], "new-private-key")
+
+    def test_cloudflared_to_ssh_warns_if_public_tunnel_may_remain(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "colab-bridge", "tunnel_mode": "cloudflared",
+            "tunnel_url": "https://abc.trycloudflare.com/v1", "active": True,
+        }), encoding="utf-8")
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text(json.dumps({"providers": {}}), encoding="utf-8")
+        args = ct.build_parser().parse_args([
+            "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
+            "--no-smoke", "--no-configure",
+        ])
+        failure = {"ok": False,
+                   "error": "No se pudo detener el servidor o el tunel remoto; se conserva el estado. "
+                            "El tunel publico de cloudflared puede seguir activo."}
+        with mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(ct, "get_sessions", return_value={
+                    "colab-bridge": {"hardware": "A100", "shape": "S", "variant": "GPU"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(0, "", failure)) as remote:
+            with self.assertRaisesRegex(ct.ToolError, "URL publica puede seguir viva"):
+                ct.cmd_up(args)
+        self.assertTrue(remote.call_args.args[2]["rotate_key"])
+
+    def test_secure_bootstrap_failure_does_not_store_placeholder_keyring(self):
+        tmp = self._setup_home()
+        cfg, args = self._up_mocks(tmp, None)
+        args = ct.build_parser().parse_args([
+            "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
+            "--secure", "--no-smoke", "--no-configure",
+        ])
+        vault = mock.Mock()
+        with mock.patch.dict(sys.modules, keyring=vault), \
+                mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(ct, "get_sessions", return_value={
+                    "colab-bridge": {"hardware": "A100", "shape": "S", "variant": "GPU"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(0, "", {"ok": False, "error": "fallo"})), \
+                mock.patch.object(ct, "save_state", wraps=ct.save_state):
+            with self.assertRaises(ct.ToolError):
+                ct.cmd_up(args)
+        vault.set_password.assert_not_called()
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertFalse(disk.get("secure"))
+
+    def test_expected_instance_is_sent_for_ssh_reuse(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "colab-bridge", "tunnel_mode": "ssh", "tunnel_pref": "ssh",
+            "remote_instance_id": "inst-old", "remote_config_hash": "hash-old",
+            "api_key": "old-key", "active": True,
+        }), encoding="utf-8")
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text(json.dumps({"providers": {}}), encoding="utf-8")
+        args = ct.build_parser().parse_args([
+            "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
+            "--tunnel", "ssh", "--no-smoke", "--no-configure",
+        ])
+        fake = {
+            "ok": True, "reused": True, "gpu_name": "NVIDIA A100", "vram_gib": 40.0,
+            "driver": "1", "context": 32768, "output": 16384,
+            "alias": "qwen4-35b-a3b-cyber", "served_model_id": "qwen4-35b-a3b-cyber",
+            "port": 8090, "api_key": "old-key", "instance_id": "inst-old",
+            "config_hash": "hash-old",
+        }
+        with mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(ct, "get_sessions", return_value={
+                    "colab-bridge": {"hardware": "A100", "shape": "S", "variant": "GPU"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(0, "", fake)) as remote, \
+                mock.patch.object(ct, "open_ssh_tunnel", return_value=("http://127.0.0.1:18080/v1", 4321)), \
+                mock.patch.object(ct, "check_endpoint", return_value={
+                    "ok": True, "health_status": 200, "models_status": 200,
+                    "models": ["qwen4-35b-a3b-cyber"], "detail": ""}):
+            ct.cmd_up(args)
+        params = remote.call_args.args[2]
+        self.assertEqual(params["_expected_instance_id"], "inst-old")
+        self.assertFalse(params["rotate_key"])
 
     def test_switch_session_deletes_old_keyring_credential(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
