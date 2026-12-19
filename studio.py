@@ -9,6 +9,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from math import cos, tau
 from string import Template
@@ -42,6 +45,66 @@ GPU_NAME_MATCHERS = (
     ("A100", 1), ("H100", 2), ("H200", 2), ("G4", 3), ("RTX PRO 6000", 3),
     ("L4", 4), ("T4", 5),
 )
+OFFLINE_RECONNECT_THRESHOLD = 3
+STATUS_FAILURE_THRESHOLD = 3
+POLL_INTERVAL = 60
+POLL_DEADLINE = 90
+TASK_DEADLINE = 300
+SESSION_WARNING_SECONDS = 11 * 3600
+CATALOG_HEALTH_INTERVAL = 6 * 3600
+CATALOG_HEAD_TIMEOUT = 8
+
+
+def remote_status_note(rc=1, out=""):
+    rows = [row.strip() for row in str(out or "").splitlines() if row.strip()]
+    return rows[-1][:200] if rows else f"status failed (codigo {rc})"
+
+
+def _catalog_head_status(url, timeout=CATALOG_HEAD_TIMEOUT):
+    req = urllib.request.Request(url, method="HEAD",
+                                 headers={"User-Agent": "colab-t3/" + cli.VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return int(getattr(response, "status", 200))
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except Exception:
+        return None
+
+
+def catalog_missing_files(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
+    """Comprueba con HEAD los archivos GGUF del catalogo local; devuelve los que fallan."""
+    source = Path(path) if path else Path(__file__).with_name("catalog.json")
+    try:
+        rows = json.loads(source.read_text("utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    checks = []
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            _name, repo, _kind, _q4, _q6, _kv, _limit, *extras = row
+            projection = extras[0] if extras and extras[0] else ""
+            model_file = (extras[1] if len(extras) > 1 and extras[1]
+                          else repo.split("/")[1].removesuffix("-GGUF") + "-Q4_K_M.gguf")
+            for filename in (model_file, projection):
+                if filename:
+                    checks.append((repo, filename,
+                                   f"https://huggingface.co/{repo}/resolve/main/{filename}"))
+        except (ValueError, TypeError, IndexError):
+            continue
+    check = head or (lambda url: _catalog_head_status(url, timeout=timeout))
+    def one(item):
+        repo, filename, url = item
+        try:
+            status = check(url)
+        except Exception:
+            status = None
+        return (repo, filename, status)
+    if not checks:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(checks))) as pool:
+        results = list(pool.map(one, checks))
+    return [item for item in results if item[2] != 200]
 
 
 def gpu_index_for_name(name):
@@ -552,10 +615,20 @@ class Studio(QWidget):
         self.retry_at = 0
         self.transcript = []
         self.tasks = set()
+        self.task_started = {}
         self.completed.connect(self.result)
         self.catalog_path = cli.state_dir() / "catalog.json"
         self.remote, self.serial, self.polling = None, 0, False
         self.poll_generation = 0
+        self.poll_started = 0.0
+        self.poll_delay = POLL_INTERVAL
+        self.status_failures = 0
+        self.offline_streak = 0
+        self._catalog_manual = False
+        self._version_manual = False
+        self.catalog_health = []
+        self.next_catalog_check = time.monotonic() + CATALOG_HEALTH_INTERVAL
+        self.session_started_at = None
         previous = cli.load_state()
         self.session = previous.get("session") or cli.DEFAULT_SESSION
         self.pending = bool(previous.get("active"))
@@ -716,7 +789,8 @@ class Studio(QWidget):
             QTimer.singleShot(100, lambda: self.check_version(True))
         if self.prefs.value("catalog", True, type=bool) and not os.getenv("BRIDGE_OFFLINE"):
             QTimer.singleShot(200, lambda: self.sync(True))
-        if previous.get("active") and previous.get("tunnel_mode") == "ssh" and previous.get("api_key"):
+        if (previous.get("active") and previous.get("tunnel_mode") in ("ssh", "cloudflared")
+                and previous.get("api_key")):
             self.hint.setText(self.t("Checking the previous session…", "Comprobando la sesión anterior…"))
             self.controls()
             self.recover(previous)
@@ -986,21 +1060,34 @@ class Studio(QWidget):
 
     def background(self, kind, fn):
         if kind in self.tasks:
-            return
+            return False
         self.tasks.add(kind)
+        self.task_started[kind] = time.monotonic()
         def worker():
+            data = None
             try:
                 data = fn()
             except Exception as exc:
                 data = exc
-            self.completed.emit(kind, data)
+            finally:
+                self.completed.emit(kind, data)
         threading.Thread(target=worker, daemon=True).start()
+        return True
 
     def sync(self, silent):
-        self.background("catalog" if silent else "catalog-manual", lambda: bridge.sync_catalog(self.catalog_path))
+        if not silent:
+            self._catalog_manual = True
+        self.background("catalog", lambda: bridge.sync_catalog(self.catalog_path))
 
     def check_version(self, silent):
-        self.background("version" if silent else "version-manual", lambda: bridge.latest(cli.VERSION))
+        if not silent:
+            self._version_manual = True
+        self.background("version", lambda: bridge.latest(cli.VERSION))
+
+    def check_catalog_health(self):
+        if os.getenv("BRIDGE_OFFLINE"):
+            return
+        self.background("catalog-health", lambda: catalog_missing_files(self.catalog_path))
 
     def _restart_blocked(self):
         active_server = isinstance(self.info, dict) and self.info.get("server_running")
@@ -1037,13 +1124,16 @@ class Studio(QWidget):
     def probe(self):
         """Comprueba en segundo plano si la sesión existe de verdad en Colab."""
         def check():
-            exe = cli.colab_exe()
-            if not exe.exists():
+            try:
+                exe = cli.colab_exe()
+                if not exe.exists():
+                    return None
+                res = cli.run_capture(cli.colab_command(exe, "sessions"), env=cli.colab_env(), timeout=30)
+                if res.returncode:
+                    return None
+                return cli.parse_sessions(res.stdout)
+            except Exception:
                 return None
-            res = cli.run_capture(cli.colab_command(exe, "sessions"), env=cli.colab_env(), timeout=30)
-            if res.returncode:
-                return None
-            return cli.parse_sessions(res.stdout)
         self.background("probe", check)
 
     def recover(self, st):
@@ -1056,7 +1146,7 @@ class Studio(QWidget):
                 raise ValueError(self.t("Could not confirm the previous session. Check Status in Options.",
                                         "No se pudo confirmar la sesión anterior. Comprueba Estado en Opciones."))
             _, _, info = cli.run_remote(cli.REMOTE_AGENT, st["session"], {"action": "status"}, exe, timeout=45, echo=False)
-            if not info or not info.get("server_running") or st.get("resolved_model_id") not in info.get("model_ids", []):
+            if not info or not info.get("ok") or not info.get("server_running") or st.get("resolved_model_id") not in info.get("model_ids", []):
                 raise ValueError(self.t("Choose a model again on the active VM.", "Vuelve a elegir un modelo en la VM activa."))
             return st, info, cli.check_endpoint(st["tunnel_url"], st["api_key"], st["alias"])["ok"]
         self.background("recover", check)
@@ -1121,6 +1211,7 @@ class Studio(QWidget):
     # ------------------------------------------------------------------ resultado de tareas
     def result(self, kind, data):
         self.tasks.discard(kind)
+        self.task_started.pop(kind, None)
         if kind == "recover":
             if self.recovery_superseded or self.job or self.page != 0:
                 return
@@ -1145,8 +1236,13 @@ class Studio(QWidget):
                 self.set_speed(f"{speed:.1f}", "chat")
             return
         if isinstance(data, Exception):
-            if kind not in ("catalog", "version"):
-                self.error(str(data))
+            if kind in ("catalog", "version"):
+                if kind == "catalog":
+                    self._catalog_manual = False
+                else:
+                    self._version_manual = False
+                return
+            self.error(str(data))
             return
         if kind == "recover":
             st, self.info, online = data
@@ -1154,7 +1250,16 @@ class Studio(QWidget):
             if self.client not in bridge.CLIENTS:
                 self.client = "T3 Code"
             self.api_only = self.client not in ("OpenCode", "T3 Code")
-            self.started = time.monotonic()
+            self.session_started_at = st.get("session_started_at")
+            age = 0.0
+            if self.session_started_at:
+                try:
+                    age = max(0.0, time.time() - float(self.session_started_at))
+                except (TypeError, ValueError):
+                    age = 0.0
+            self.started = time.monotonic() - age
+            self.status_failures = 0
+            self.offline_streak = 0
             self.selected = (models.Model(st["display_name"], st["repo"], st["model_file"], "Recuperado", 0, 0, st["context"]), st["context"])
             self.buffer = "TOOLS=ok" if st.get("tools_ok") else ""
             self.pending = True
@@ -1164,12 +1269,24 @@ class Studio(QWidget):
                 self.server_label.setText(self.t("Tunnel not confirmed", "Túnel sin confirmar"))
                 if self.prefs.value("reconnect", True, type=bool):
                     self.run(["reconnect"])
-        elif kind == "catalog-manual":
-            if self.page == 1 and self.remote is None and not self.job:
-                self.refresh()
-            if not self.job:
-                self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
-        elif kind.startswith("version"):
+        elif kind == "catalog":
+            manual = self._catalog_manual
+            self._catalog_manual = False
+            if manual:
+                if self.page == 1 and self.remote is None and not self.job:
+                    self.refresh()
+                if not self.job:
+                    self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
+            self.check_catalog_health()
+        elif kind == "catalog-health":
+            self.catalog_health = data if isinstance(data, list) else []
+            if self.catalog_health and not self.job and self.page == 1:
+                self.hint.setText(self.t(
+                    "Some catalog files could not be verified. Check your connection or refresh the catalog.",
+                    "No se pudieron verificar algunos archivos del catálogo. Comprueba la conexión o actualiza el catálogo."))
+        elif kind == "version":
+            manual = self._version_manual
+            self._version_manual = False
             if data and not self.job:
                 if os.name != "nt":
                     QDesktopServices.openUrl(QUrl("https://github.com/" + bridge.REPO + "/releases/latest"))
@@ -1179,19 +1296,39 @@ class Studio(QWidget):
                                                  f"¿Instalar {data['tag_name']} automaticamente e reiniciar?")) == QMessageBox.Yes:
                     self.hint.setText(self.t("Installing update…", "Instalando actualización…"))
                     self.background("download", lambda: bridge.install_and_activate(data))
-            elif kind == "version-manual":
+            elif manual:
                 if not self.job:
                     self.hint.setText(self.t("You are up to date · ", "Estás al día · ") + cli.VERSION)
         elif kind == "download":
             self.pending_restart = Path(data)
             self.restart(self.pending_restart)
 
+    def _mark_vm_lost(self):
+        """Limpia una sesion/VM muerta y vuelve a la pagina de busqueda de GPU."""
+        self.info = None
+        self.pending = False
+        self.set_reserved(False)
+        self.status_failures = 0
+        self.offline_streak = 0
+        self.poll_generation += 1
+        self.next_poll = 0
+        if self.page != 0:
+            self.show_page(0)
+        self.hint.setText(self.t(
+            "The Colab VM is no longer active. Search for a GPU again.",
+            "La VM de Colab ya no está activa. Vuelve a buscar una GPU."))
+        self.controls()
+
     def handle_probe(self, sessions):
-        if self.job or self.page != 0:
+        if self.job:
             return
         reason, job = self._probe_reason, self._probe_job
         self._probe_reason = ""
         if sessions is None:
+            if self.page != 0 or self.info:
+                if reason in ("status_failures", "dead_vm"):
+                    self._mark_vm_lost()
+                return
             if not self.has_gpu():
                 self.set_reserved(False)
                 if reason == "after_failure":
@@ -1201,25 +1338,35 @@ class Studio(QWidget):
             return
         active = self.session in sessions
         if active:
-            self.set_reserved(True)
-            if not self.info:
-                self.alert.hide()
-                self.hint.setText(self.t(
-                    f"VM '{self.session}' active. Find GPU reuses it; Release GPU stops it.",
-                    f"VM '{self.session}' activa. Buscar GPU la reutiliza; Liberar GPU la detiene.",
-                    f"VM '{self.session}' activa. Buscar GPU reutilízaa; Liberar GPU deteráa."))
-        else:
-            if not self.info:
-                self.set_reserved(False)
-                self.alert.hide()
-                if reason == "after_failure":
+            if self.page == 0:
+                self.set_reserved(True)
+                if not self.info:
+                    self.alert.hide()
                     self.hint.setText(self.t(
-                        "No active Colab VM remains. You can search again whenever you want." if job != "up" else
-                        "The operation failed and no Colab VM is active. Fix the issue and try again.",
-                        "No queda ninguna VM activa en Colab. Puedes volver a buscar cuando quieras." if job != "up" else
-                        "La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo."))
-                else:
-                    self.hint.setText(self.intro_hint())
+                        f"VM '{self.session}' active. Find GPU reuses it; Release GPU stops it.",
+                        f"VM '{self.session}' activa. Buscar GPU la reutiliza; Liberar GPU la detiene.",
+                        f"VM '{self.session}' activa. Buscar GPU reutilízaa; Liberar GPU deteráa."))
+            else:
+                self.set_reserved(True)
+                self.status_failures = 0
+            return
+        if self.page != 0 or self.info:
+            self._mark_vm_lost()
+            if reason == "after_failure" and job == "up":
+                self.hint.setText(self.t(
+                    "The operation failed and no Colab VM is active. Fix the issue and try again.",
+                    "La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo."))
+            return
+        self.set_reserved(False)
+        self.alert.hide()
+        if reason == "after_failure":
+            self.hint.setText(self.t(
+                "No active Colab VM remains. You can search again whenever you want." if job != "up" else
+                "The operation failed and no Colab VM is active. Fix the issue and try again.",
+                "No queda ninguna VM activa en Colab. Puedes volver a buscar cuando quieras." if job != "up" else
+                "La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo."))
+        else:
+            self.hint.setText(self.intro_hint())
 
     # ------------------------------------------------------------------ chat
     def chat(self):
@@ -1741,7 +1888,8 @@ class Studio(QWidget):
         if self.api_only:
             self.action.setText(self.t("Copy API URL", "Copiar URL de la API"))
         else:
-            ok_text = (self.t("OpenCode recognises the model.", "OpenCode reconoce el modelo.") if "OpenCode reconoce" in self.buffer
+            ok_text = (self.t("OpenCode recognises the model.", "OpenCode reconoce el modelo.")
+                       if any(m in self.buffer for m in ("OpenCode reconoce", "OpenCode recognizes"))
                        else self.t("Saved; OpenCode has not confirmed it yet.",
                                    "Guardado; OpenCode aún no lo confirma."))
             l.addWidget(label(ok_text, "small", True))
@@ -1790,68 +1938,137 @@ class Studio(QWidget):
             QTimer.singleShot(45000, clear_key)
 
     def poll(self):
-        if self.polling or self.job or not cli.colab_exe().exists():
+        try:
+            if self.polling or self.job or not cli.colab_exe().exists():
+                return
+        except Exception:
+            self.polling = False
             return
         self.polling = True
-        self.next_poll = time.monotonic() + 60
+        self.poll_started = time.monotonic()
         page, generation, session = self.page, self.poll_generation, self.session
         def read():
             data = {"generation": generation, "page": page}
-            exe = cli.colab_exe()
             try:
-                usage = cli.run_capture(cli.colab_command(exe, "usage"), timeout=20, env=cli.colab_env())
-                data["usage_raw"] = usage.stdout
-            except (OSError, subprocess.SubprocessError, cli.ToolError, ValueError):
-                data["usage_unavailable"] = True
-            if page in (1, 2):
                 try:
-                    _, _, info = cli.run_remote(cli.REMOTE_AGENT, session, {"action": "status"}, exe, timeout=45, echo=False)
-                    data["info"] = info or {}
-                except Exception:
-                    data["info"] = {}
-            if page == 2:
+                    exe = cli.colab_exe()
+                    usage = cli.run_capture(cli.colab_command(exe, "usage"), timeout=20, env=cli.colab_env())
+                    data["usage_raw"] = usage.stdout
+                except (OSError, subprocess.SubprocessError, cli.ToolError, ValueError):
+                    data["usage_unavailable"] = True
+                if page in (1, 2):
+                    status_ok = False
+                    try:
+                        exe = cli.colab_exe()
+                        rc, out, info = cli.run_remote(cli.REMOTE_AGENT, session, {"action": "status"},
+                                                       exe, timeout=45, echo=False)
+                        if isinstance(info, dict):
+                            data["info"] = info
+                            status_ok = info.get("ok") is not False and not info.get("error")
+                            if not status_ok:
+                                data["status_error"] = info.get("error") or remote_status_note(rc)
+                        else:
+                            data["info"] = {}
+                            data["status_error"] = remote_status_note(rc, out)
+                    except Exception as exc:
+                        data["info"] = {}
+                        data["status_error"] = str(exc)
+                    data["status_ok"] = status_ok
+                    try:
+                        exe = cli.colab_exe()
+                        sessions = cli.run_capture(cli.colab_command(exe, "sessions"), timeout=30,
+                                                   env=cli.colab_env())
+                        if sessions.returncode == 0:
+                            data["session_exists"] = session in cli.parse_sessions(sessions.stdout)
+                    except Exception:
+                        pass
+                if page == 2:
+                    try:
+                        st = cli.load_state()
+                        data["online"] = bool(st.get("tunnel_url") and cli.check_endpoint(st["tunnel_url"], st["api_key"], st["alias"])["ok"])
+                    except Exception:
+                        data["online"] = False
+            except Exception as exc:
+                data["poll_error"] = str(exc)
+            finally:
                 try:
-                    st = cli.load_state()
-                    data["online"] = bool(st.get("tunnel_url") and cli.check_endpoint(st["tunnel_url"], st["api_key"], st["alias"])["ok"])
+                    self.stats.emit(data)
                 except Exception:
-                    data["online"] = False
-            self.stats.emit(data)
+                    pass
         threading.Thread(target=read, daemon=True).start()
 
-    def metrics(self, data):
-        self.polling = False
-        if (data.get("generation", self.poll_generation) != self.poll_generation
-                or data.get("page", self.page) != self.page):
-            self.next_poll = 0
-            return
-        self.usage_raw = data.get("usage_raw", "")
-        self.refresh_balance()
-        if self.has_gpu() and "info" in data and not self.job:
-            self.update_vm(data["info"])
-        if self.page != 2 or self.job:
-            return
-        usage = bridge.usage(self.usage_raw, self.lang)
-        if usage:
-            self.cost.setText(usage + " · " + self.t("account estimate", "estimación de la cuenta"))
+    def _schedule_next_poll(self, ok=True):
+        if ok:
+            delay = POLL_INTERVAL
         else:
-            self.cost.setText(self.t("Usage unavailable", "Consumo no disponible"))
-        if "online" in data:
-            self.subtitle.setText((self.selected[0].name if self.selected else "Colab Bridge") if data["online"]
-                                  else self.t("No response from the server. Check the status.", "Sin respuesta del servidor. Comprueba el estado."))
-            self.server_label.setText(self.t("Server connected", "Servidor conectado") if data["online"]
-                                      else self.t("Connection not confirmed", "Conexión sin confirmar"))
-        info = data.get("info", {})
-        if data.get("online") is False and info.get("server_running") and self.prefs.value("reconnect", True, type=bool) and time.monotonic() > self.retry_at:
-            self.retry_at = time.monotonic() + 90
-            self.run(["reconnect"])
-        if info.get("temperature") is not None:
-            self.hardware.setText(f"{self.t('Temperature', 'Temperatura')}  {info['temperature']} °C     ·     GPU  {info['utilization']} %")
-        if info.get("vram_gib") and info.get("free_gib") is not None:
-            self.info = info
-            total = info["vram_gib"]
-            used = total - info["free_gib"]
-            self.usage.setText(f"{info['gpu_name']}   ·   {used:.1f} {self.t('of', 'de')} {total:.1f} GiB {self.t('in use', 'en uso')}")
-            self.gauge.setValue(round(100 * used / total))
+            delay = min(300, POLL_INTERVAL * (2 ** min(max(self.status_failures, 1), 2)))
+        self.next_poll = time.monotonic() + delay
+
+    def metrics(self, data):
+        try:
+            self.polling = False
+            if not isinstance(data, dict):
+                return
+            if (data.get("generation", self.poll_generation) != self.poll_generation
+                    or data.get("page", self.page) != self.page):
+                self.next_poll = 0
+                return
+            self.usage_raw = data.get("usage_raw", "")
+            self.refresh_balance()
+            page = self.page
+            info = data.get("info") if isinstance(data.get("info"), dict) else {}
+            status_ok = data.get("status_ok")
+            if page in (1, 2) and not self.job:
+                if status_ok:
+                    self.status_failures = 0
+                    if self.has_gpu() and info:
+                        self.update_vm(info)
+                elif "status_ok" in data:
+                    if data.get("session_exists") is False:
+                        self._mark_vm_lost()
+                        return
+                    self.status_failures += 1
+                    if self.status_failures >= STATUS_FAILURE_THRESHOLD:
+                        self._mark_vm_lost()
+                        return
+                elif self.has_gpu() and info:
+                    self.update_vm(info)
+            if page != 2 or self.job:
+                self._schedule_next_poll(ok=bool(status_ok) if "status_ok" in data else True)
+                return
+            usage = bridge.usage(self.usage_raw, self.lang)
+            if usage:
+                self.cost.setText(usage + " · " + self.t("account estimate", "estimación de la cuenta"))
+            else:
+                self.cost.setText(self.t("Usage unavailable", "Consumo no disponible"))
+            if "online" in data:
+                self.subtitle.setText((self.selected[0].name if self.selected else "Colab Bridge") if data["online"]
+                                      else self.t("No response from the server. Check the status.", "Sin respuesta del servidor. Comprueba el estado."))
+                self.server_label.setText(self.t("Server connected", "Servidor conectado") if data["online"]
+                                          else self.t("Connection not confirmed", "Conexión sin confirmar"))
+                if data["online"]:
+                    self.offline_streak = 0
+                else:
+                    self.offline_streak += 1
+            if (data.get("online") is False and status_ok is not False and info.get("server_running")
+                    and self.prefs.value("reconnect", True, type=bool)
+                    and self.offline_streak >= OFFLINE_RECONNECT_THRESHOLD
+                    and time.monotonic() > self.retry_at):
+                self.retry_at = time.monotonic() + 90
+                self.offline_streak = 0
+                self.run(["reconnect"])
+            if status_ok is not False:
+                if info.get("temperature") is not None:
+                    self.hardware.setText(f"{self.t('Temperature', 'Temperatura')}  {info['temperature']} °C     ·     GPU  {info['utilization']} %")
+                if info.get("vram_gib") and info.get("free_gib") is not None:
+                    self.info = info
+                    total = info["vram_gib"]
+                    used = total - info["free_gib"]
+                    self.usage.setText(f"{info['gpu_name']}   ·   {used:.1f} {self.t('of', 'de')} {total:.1f} GiB {self.t('in use', 'en uso')}")
+                    self.gauge.setValue(round(100 * used / total))
+            self._schedule_next_poll(ok=bool(status_ok) if "status_ok" in data else True)
+        finally:
+            self.polling = False
 
     def set_speed(self, number, kind):
         self.speed_num, self.speed_kind = str(number), kind
@@ -1864,10 +2081,20 @@ class Studio(QWidget):
         return f"{self.speed_num} tokens/s {suffix}"
 
     def tick(self):
+        now = time.monotonic()
+        if self.task_started:
+            for kind, started in list(self.task_started.items()):
+                if now - started >= TASK_DEADLINE:
+                    self.tasks.discard(kind)
+                    self.task_started.pop(kind, None)
+        if self.polling and self.poll_started and now - self.poll_started >= POLL_DEADLINE:
+            # Un poll colgado no debe desactivar los siguientes para siempre.
+            self.polling = False
+            self.poll_started = 0.0
+            self.next_poll = now + 5
         if self.job:
             stage = getattr(self, "stage", "") or self.t("Working", "Trabajando")
-            since = getattr(self, "since", time.monotonic())
-            now = time.monotonic()
+            since = getattr(self, "since", now)
             remaining = getattr(self, "retry_deadline", 0) - now
             if remaining > 0:
                 stage += f"  {int(remaining + .999)} s"
@@ -1877,10 +2104,16 @@ class Studio(QWidget):
             self.hint.setText(stage)
             self.job_time.setText(f"{elapsed // 60:02}:{elapsed % 60:02}")
         elif self.page == 2 and hasattr(self, "elapsed"):
-            secs = int(time.monotonic() - (self.started or time.monotonic()))
-            self.elapsed.setText(f"{self.t('Elapsed', 'Tiempo')}   {secs // 3600:02}:{secs // 60 % 60:02}:{secs % 60:02}    ·    {self.speed_text()}")
-        if self.page in (1, 2) and time.monotonic() >= self.next_poll:
+            secs = int(now - (self.started or now))
+            text = f"{self.t('Elapsed', 'Tiempo')}   {secs // 3600:02}:{secs // 60 % 60:02}:{secs % 60:02}    ·    {self.speed_text()}"
+            if secs >= SESSION_WARNING_SECONDS:
+                text += "    ·    " + self.t("Near Colab session limit", "Cerca del límite de sesión de Colab")
+            self.elapsed.setText(text)
+        if self.page in (1, 2) and now >= self.next_poll:
             self.poll()
+        if now >= self.next_catalog_check:
+            self.next_catalog_check = now + CATALOG_HEALTH_INTERVAL
+            self.check_catalog_health()
 
     # ------------------------------------------------------------------ acciones
     def set_reserved(self, value):
@@ -2074,7 +2307,8 @@ class Studio(QWidget):
             if split >= 0:
                 head += tail[:split]
                 tail = tail[split+1:]
-            markers = ("TOOLS=ok", "OpenCode reconoce", "Iniciando llama-server")
+            markers = ("TOOLS=ok", "OpenCode reconoce", "OpenCode recognizes",
+                       "Iniciando llama-server", "Starting llama-server")
             saved = [m for m in markers if m in head]
             for pattern in (r"GPU_INFO=[^\n]+", r"SPEED=[\d.]+"):
                 matches = re.findall(pattern, head)
@@ -2106,34 +2340,35 @@ class Studio(QWidget):
                 self.auth.setFocus()
                 self.stage = self.t("Authorize your account in Google and paste the code", "Autoriza tu cuenta en Google y pega el código")
                 self.buffer = self.buffer.replace("Enter the authorization code:", "")
-        stages = [("Solicitando ", "Requesting GPU", "Solicitando GPU"),
-                  ("sin capacidad", "Waiting for availability", "Esperando disponibilidad"),
-                  ("no capacity", "Waiting for availability", "Esperando disponibilidad"),
-                  ("Preparando la VM", "Preparing llama.cpp for CUDA", "Preparando llama.cpp para CUDA"),
-                  (" :: ", "Downloading weights", "Descargando pesos"),
-                  ("Iniciando llama-server", "Loading the model into the GPU", "Cargando el modelo en la GPU"),
-                  ("Iniciando vLLM", "Loading the model into the GPU", "Cargando el modelo en la GPU"),
-                  ("Instalando el fork oficial de vLLM", "Installing the Mistral vLLM fork", "Instalando el fork de vLLM de Mistral"),
-                  ("Instalando vLLM en la VM", "Installing vLLM on the VM", "Instalando vLLM en la VM"),
-                  ("no es compatible con NemoChonk", "Incompatible GPU for this model", "GPU incompatible con este modelo"),
-                  ("Abriendo tunel", "Opening the SSH tunnel", "Abriendo el túnel SSH"),
-                  ("Probando una peticion", "Testing chat", "Probando el chat"),
-                  ("Validando herramientas", "Validating tools", "Validando herramientas"),
-                  ("Configuracion de OpenCode", "Configuring OpenCode", "Configurando OpenCode")]
+        stages = [
+            (("Solicitando ", "Requesting "), "Requesting GPU", "Solicitando GPU"),
+            (("sin capacidad", "no capacity"), "Waiting for availability", "Esperando disponibilidad"),
+            (("Preparando la VM", "Preparing the Colab VM"), "Preparing llama.cpp for CUDA", "Preparando llama.cpp para CUDA"),
+            ((" :: ",), "Downloading weights", "Descargando pesos"),
+            (("Iniciando llama-server", "Starting llama-server"), "Loading the model into the GPU", "Cargando el modelo en la GPU"),
+            (("Iniciando vLLM", "Starting vLLM"), "Loading the model into the GPU", "Cargando el modelo en la GPU"),
+            (("Instalando el fork oficial de vLLM", "Installing the Mistral vLLM fork"), "Installing the Mistral vLLM fork", "Instalando el fork de vLLM de Mistral"),
+            (("Instalando vLLM en la VM", "Installing vLLM on the VM"), "Installing vLLM on the VM", "Instalando vLLM en la VM"),
+            (("no es compatible con NemoChonk", "Incompatible GPU for this model"), "Incompatible GPU for this model", "GPU incompatible con este modelo"),
+            (("Abriendo tunel", "Opening local SSH tunnel", "Opening a Cloudflare tunnel"), "Opening the SSH tunnel", "Abriendo el túnel SSH"),
+            (("Probando una peticion", "Testing a minimal chat request"), "Testing chat", "Probando el chat"),
+            (("Validando herramientas", "Validating tools"), "Validating tools", "Validando herramientas"),
+            (("Configuracion de OpenCode", "OpenCode configuration updated"), "Configuring OpenCode", "Configurando OpenCode"),
+        ]
         lines = (getattr(self, "progress_line", "") + text).replace("\r", "\n").split("\n")
         self.progress_line = lines.pop()[-2048:]
         for line in lines:
-            for marker, en, es in stages:
-                if marker in line:
+            for markers, en, es in stages:
+                if any(marker in line for marker in markers):
                     self.retry_deadline = 0
                     self.stage = self.t(en, es)
                     self.progress.setRange(0, 0)
-                    gpu = re.search(r"Solicitando ([A-Z0-9]+)\.", line)
+                    gpu = re.search(r"(?:Solicitando|Requesting) ([A-Z0-9]+)[. ]", line)
                     if gpu:
                         self.stage += "  ·  " + gpu[1]
                         if self.job == "reserve":
                             self.set_searching_gpu(gpu[1])
-                    elif marker in ("sin capacidad", "no capacity") and self.job == "reserve":
+                    elif any(m in line for m in ("sin capacidad", "no capacity")) and self.job == "reserve":
                         self.set_searching_gpu(None)
             retry = re.search(r"GPU_(RETRY|TIMEOUT)=(\d+(?:\.\d+)?)", line)
             if retry:
@@ -2143,8 +2378,9 @@ class Studio(QWidget):
                 if self.job == "reserve":
                     self.set_searching_gpu(None)
             transfer = re.search(r"TRANSFER_GIB=(\d+(?:\.\d+)?)", line)
-            if transfer and self.selected and "Iniciando llama-server" not in self.buffer \
-                    and "Iniciando vLLM" not in self.buffer:
+            if transfer and self.selected and not any(
+                    m in self.buffer for m in ("Iniciando llama-server", "Starting llama-server",
+                                               "Iniciando vLLM", "Starting vLLM")):
                 download = getattr(self.selected[0], "download_gib", 0)
                 size = download if isinstance(download, (int, float)) and download else self.selected[0].size
                 value = float(transfer[1])
@@ -2217,6 +2453,9 @@ class Studio(QWidget):
             self.sync_gpu_from_info(self.info)
             self.update_vm(self.info)
             self.started = time.monotonic()
+            self.session_started_at = time.time()
+            self.status_failures = 0
+            self.offline_streak = 0
             self.show_page(1)
             self.notify_gpu_found(self.info)
             if self.install_auto and self.selected:
@@ -2227,9 +2466,25 @@ class Studio(QWidget):
             self.transcript = []
             speed = re.findall(r"SPEED=([\d.]+)", self.buffer)
             self.set_speed(speed[-1] if speed else "", "test")
+            st = cli.load_state()
+            self.session_started_at = st.get("session_started_at")
+            if self.started is None:
+                age = 0.0
+                if self.session_started_at:
+                    try:
+                        age = max(0.0, time.time() - float(self.session_started_at))
+                    except (TypeError, ValueError):
+                        age = 0.0
+                self.started = time.monotonic() - age
+            self.status_failures = 0
+            self.offline_streak = 0
             self.show_page(2)
         elif job == "down":
             self.info = None
+            self.session_started_at = None
+            self.started = None
+            self.status_failures = 0
+            self.offline_streak = 0
             self.set_reserved(False)
             self.connection = {}
             self.transcript = []
@@ -2242,6 +2497,8 @@ class Studio(QWidget):
             self.poll()
             self.hint.setText(self.t("Session stopped on Colab.", "Sesión detenida en Colab."))
         elif job == "reconnect":
+            self.offline_streak = 0
+            self.status_failures = 0
             self.hint.setText(self.t("Tunnel restored.", "Túnel recuperado."))
             self.poll()
         elif job == "login":

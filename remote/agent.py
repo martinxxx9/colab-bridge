@@ -33,6 +33,15 @@ TUNNEL_STATE = WORK / "tunnel.json"
 TUNNEL_LOG = WORK / "cloudflared.log"
 CLOUDFLARED_BIN = WORK / "cloudflared"
 RESULT_PREFIX = "COLAT3_RESULT="
+HF_STALL_TIMEOUT = 300.0
+HF_DOWNLOAD_DEADLINE = 6 * 3600.0
+REUSE_READY_TIMEOUT = 30
+LOG_MAX_BYTES = 8 * 1024 * 1024
+LOG_ROTATE_INTERVAL = 15
+STATUS_GPU_TIMEOUT = 12
+STATUS_HEALTH_TIMEOUT = 3
+STATUS_MODELS_TIMEOUT = 5
+STATUS_PROPS_TIMEOUT = 4
 
 # --- Multimotor (espejo de backends.py; test de paridad) ---------------------
 MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
@@ -158,8 +167,175 @@ def tail_file(path, lines=40):
     return "\n".join(text.splitlines()[-lines:])
 
 
+def trim_log_file(path, max_bytes=LOG_MAX_BYTES):
+    """Recorta un log en su sitio conservando la mitad final si supera el limite."""
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return False
+    if size <= max_bytes:
+        return False
+    keep = min(size, max(1, max_bytes // 2))
+    try:
+        with open(path, "r+b") as stream:
+            stream.seek(size - keep)
+            data = stream.read(keep)
+            stream.seek(0)
+            stream.write(data)
+            stream.truncate()
+        return True
+    except OSError:
+        return False
+
+
+_LOGS_ROTATOR = {"started": False}
+
+
+def ensure_log_rotator():
+    """Hilo daemon unico en el kernel que poda server.log y cloudflared.log."""
+    if _LOGS_ROTATOR.get("started"):
+        return
+    _LOGS_ROTATOR["started"] = True
+
+    def loop():
+        while True:
+            time.sleep(LOG_ROTATE_INTERVAL)
+            trim_log_file(SERVER_LOG)
+            trim_log_file(TUNNEL_LOG)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def prepare_log(path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb"):
+        pass
+    return path
+
+
+def reap_async(proc):
+    """Recoge el codigo de salida del hijo en segundo plano (evita zombies)."""
+    def wait():
+        try:
+            proc.wait()
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=wait, daemon=True).start()
+    except Exception:
+        pass
+
+
+def _run_download_watchdog(label, call, bytes_fn, progress=None,
+                            stall_timeout=None, deadline_seconds=None, interval=5.0):
+    """Ejecuta una descarga bloqueante vigilando bytes y plazo maximo.
+
+    Si los bytes no cambian durante `stall_timeout` o se supera el deadline,
+    lanza RuntimeError para que no se siga facturando GPU con la descarga colgada.
+    """
+    stall_timeout = HF_STALL_TIMEOUT if stall_timeout is None else float(stall_timeout)
+    deadline_seconds = HF_DOWNLOAD_DEADLINE if deadline_seconds is None else float(deadline_seconds)
+    result = {"value": None, "error": None}
+    done = threading.Event()
+
+    def worker():
+        try:
+            result["value"] = call()
+        except BaseException as exc:  # noqa: BLE001
+            result["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    last_change = started
+    last_bytes = bytes_fn()
+    last_report = started
+    while not done.is_set():
+        done.wait(min(1.0, max(0.05, interval)))
+        if done.is_set():
+            break
+        now = time.monotonic()
+        current = bytes_fn()
+        if current != last_bytes:
+            last_bytes = current
+            last_change = now
+        if now - started >= deadline_seconds:
+            raise RuntimeError(
+                f"La descarga de {label} supero el plazo maximo de "
+                f"{int(deadline_seconds)} s sin completarse."
+            )
+        if now - last_change >= stall_timeout:
+            raise RuntimeError(
+                f"La descarga de {label} esta estancada sin progreso durante "
+                f"{int(stall_timeout)} s."
+            )
+        if progress is not None and now - last_report >= interval:
+            last_report = now
+            progress(now, current, started)
+    thread.join(timeout=1)
+    if result["error"] is not None:
+        raise result["error"]
+    return result["value"]
+
+
+def _terminate_process_tree(proc, grace=4.0):
+    """Mata el grupo/sesion del proceso y espera a que termine antes de re-lanzar."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            return
+        if proc.poll() is not None:
+            # El lider puede haber muerto; el grupo sigue vivo si quedan hijos.
+            try:
+                os.killpg(proc.pid, 0)
+            except OSError:
+                return
+        time.sleep(0.1)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
 def run(cmd, env=None, cwd=None, check=True, quiet=False, timeout=None):
-    proc = subprocess.run(
+    popen_kwargs = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
         [str(c) for c in cmd],
         env=env,
         cwd=str(cwd) if cwd else None,
@@ -168,17 +344,23 @@ def run(cmd, env=None, cwd=None, check=True, quiet=False, timeout=None):
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
+        **popen_kwargs,
     )
-    if not quiet and (proc.stdout or "").strip():
-        print(proc.stdout.rstrip(), flush=True)
-    if check and proc.returncode != 0:
-        tail = "\n".join((proc.stdout or "").strip().splitlines()[-8:])
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc)
+        raise
+    result = subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode, stdout or "", None)
+    if not quiet and (result.stdout or "").strip():
+        print(result.stdout.rstrip(), flush=True)
+    if check and result.returncode != 0:
+        tail = "\n".join((result.stdout or "").strip().splitlines()[-8:])
         raise RuntimeError(
-            f"fallo `{Path(str(cmd[0])).name}` (codigo {proc.returncode})"
+            f"fallo `{Path(str(cmd[0])).name}` (codigo {result.returncode})"
             + (f":\n{tail}" if tail else "")
         )
-    return proc
+    return result
 
 
 def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
@@ -215,13 +397,13 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
         return None, None, str(exc)
 
 
-def server_health(port):
-    status, body, _raw = http_json(f"http://127.0.0.1:{port}/health", timeout=4)
+def server_health(port, timeout=4):
+    status, body, _raw = http_json(f"http://127.0.0.1:{port}/health", timeout=timeout)
     return status == 200, status, body
 
 
-def served_model_ids(port, api_key):
-    status, body, _raw = http_json(f"http://127.0.0.1:{port}/v1/models", api_key, timeout=8)
+def served_model_ids(port, api_key, timeout=8):
+    status, body, _raw = http_json(f"http://127.0.0.1:{port}/v1/models", api_key, timeout=timeout)
     ids = []
     if status == 200 and isinstance(body, dict):
         for item in body.get("data") or []:
@@ -230,8 +412,8 @@ def served_model_ids(port, api_key):
     return ids
 
 
-def served_context(port, api_key, fallback):
-    status, body, _raw = http_json(f"http://127.0.0.1:{port}/props", api_key, timeout=8)
+def served_context(port, api_key, fallback, timeout=8):
+    status, body, _raw = http_json(f"http://127.0.0.1:{port}/props", api_key, timeout=timeout)
     if status == 200 and isinstance(body, dict):
         dgs = body.get("default_generation_settings")
         if isinstance(dgs, dict) and isinstance(dgs.get("n_ctx"), int) and dgs["n_ctx"] > 0:
@@ -275,8 +457,8 @@ def terminate_pid(pid, label, grace=15):
             os.kill(int(pid), signal.SIGTERM)
         except OSError:
             return
-    deadline = time.time() + grace
-    while time.time() < deadline:
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
         if not pid_alive(pid):
             return
         time.sleep(0.3)
@@ -297,17 +479,17 @@ def port_in_use(port):
 # GPU y contexto
 # ---------------------------------------------------------------------------
 
-def detect_gpu():
+def detect_gpu(timeout=30):
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("nvidia-smi no existe: la sesion de Colab no tiene GPU.")
     try:
         proc = run(
             ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap,temperature.gpu,utilization.gpu",
              "--format=csv,noheader,nounits"],
-            quiet=True, timeout=30,
+            quiet=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        raise RuntimeError("nvidia-smi no respondio en 30 s.")
+        raise RuntimeError(f"nvidia-smi no respondio en {int(timeout)} s.")
     rows = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
     if not rows:
         raise RuntimeError("nvidia-smi no devolvio ninguna GPU.")
@@ -578,28 +760,26 @@ def ensure_model(repo, filename):
                 log("Reutilizando GGUF de Google Drive.")
                 return cached
     folder.mkdir(parents=True, exist_ok=True)
-    stop = threading.Event()
-    started = time.time()
 
-    def beat():
-        while not stop.wait(2):
-            try:
-                partial = sum(f.stat().st_size for f in folder.rglob("*.incomplete"))
-            except OSError:
-                continue
-            log(f"TRANSFER_GIB={partial / 1024**3:.2f}")
-            log(f"Descargando {filename}... ({int(time.time() - started)} s)")
+    def partial_bytes():
+        try:
+            return sum(f.stat().st_size for f in folder.rglob("*.incomplete"))
+        except OSError:
+            return 0
 
-    thread = threading.Thread(target=beat, daemon=True)
-    thread.start()
+    def progress(now, current, started):
+        log(f"TRANSFER_GIB={current / 1024**3:.2f}")
+        log(f"Descargando {filename}... ({int(now - started)} s)")
+
     log(f"Descargando {repo} :: {filename} (se reanuda si ya existe)...")
-    try:
-        path = Path(hub.hf_hub_download(repo_id=str(repo), filename=filename, local_dir=str(folder)))
-    finally:
-        stop.set()
+    path = Path(_run_download_watchdog(
+        filename,
+        lambda: hub.hf_hub_download(repo_id=str(repo), filename=filename, local_dir=str(folder)),
+        partial_bytes, progress=progress, interval=2.0,
+    ))
     if not path.is_file() or path.stat().st_size < 1024 * 1024:
         raise RuntimeError(f"La descarga de {filename} no produjo un archivo valido.")
-    log(f"Listo: {filename} ({path.stat().st_size / 1024**3:.2f} GiB, {int(time.time() - started)} s)")
+    log(f"Listo: {filename} ({path.stat().st_size / 1024**3:.2f} GiB)")
     return path
 
 
@@ -652,9 +832,7 @@ def ensure_safetensors(repo, files, download_gib=0):
         pass
     folder.mkdir(parents=True, exist_ok=True)
     total = float(download_gib or 0) * 1024**3
-    stop = threading.Event()
-    started = time.time()
-    last = [0, started]
+    last = [0, 0.0]
 
     def downloaded_bytes():
         try:
@@ -662,31 +840,29 @@ def ensure_safetensors(repo, files, download_gib=0):
         except OSError:
             return 0
 
-    def beat():
-        while not stop.wait(5):
-            done = downloaded_bytes()
-            now = time.time()
-            speed = max(0.0, (done - last[0]) / max(1.0, now - last[1]))
-            last[0], last[1] = done, now
-            log(f"TRANSFER_GIB={done / 1024**3:.2f}")
-            percent = f" · {min(99, int(100 * done / total))}%" if total else ""
-            log(f"Descargando {repo} en la VM: {done / 1024**3:.2f} GiB{percent} · "
-                f"{speed / 1024**2:.1f} MiB/s · {int(now - started)} s")
+    def progress(now, done, started):
+        speed = max(0.0, (done - last[0]) / max(1.0, now - last[1]))
+        last[0], last[1] = done, now
+        log(f"TRANSFER_GIB={done / 1024**3:.2f}")
+        percent = f" · {min(99, int(100 * done / total))}%" if total else ""
+        log(f"Descargando {repo} en la VM: {done / 1024**3:.2f} GiB{percent} · "
+            f"{speed / 1024**2:.1f} MiB/s · {int(now - started)} s")
 
-    thread = threading.Thread(target=beat, daemon=True)
-    thread.start()
+    started_at = time.monotonic()
+    last[1] = started_at
     log(f"Descargando {repo} directamente de Hugging Face a la VM "
         f"({len(files)} archivos, se reanuda si ya existe)...")
-    try:
-        hub.snapshot_download(repo_id=str(repo), local_dir=str(folder),
-                              allow_patterns=files)
-    finally:
-        stop.set()
+    _run_download_watchdog(
+        repo,
+        lambda: hub.snapshot_download(repo_id=str(repo), local_dir=str(folder),
+                                      allow_patterns=files),
+        downloaded_bytes, progress=progress, interval=5.0,
+    )
     if not safetensors_cached(folder, files):
         raise RuntimeError("La descarga Safetensors no produjo todos los archivos "
                            "necesarios; reintenta para reanudarla.")
     log(f"Listo: {repo} ({downloaded_bytes() / 1024**3:.2f} GiB, "
-        f"{int(time.time() - started)} s)")
+        f"{int(time.monotonic() - started_at)} s)")
     return folder
 
 
@@ -724,12 +900,46 @@ def mistral_fork_install_commands(workdir):
     ]
 
 
+def _git_clone_valid(target):
+    target = Path(target)
+    if not (target / ".git").is_dir():
+        return False
+    try:
+        head = run(["git", "-C", str(target), "rev-parse", "--verify", "HEAD"],
+                   quiet=True, check=False, timeout=30)
+        if head.returncode != 0:
+            return False
+        remote = run(["git", "-C", str(target), "remote", "get-url", "origin"],
+                     quiet=True, check=False, timeout=30)
+        url = (remote.stdout or "").strip().rstrip("/")
+        return remote.returncode == 0 and url == MISTRAL_FORK_REPO.rstrip("/")
+    except Exception:
+        return False
+
+
+def _vllm_works():
+    exe = shutil.which("vllm")
+    if not exe:
+        return False
+    try:
+        proc = run([exe, "--version"], quiet=True, check=False, timeout=60)
+    except Exception:
+        return False
+    return proc.returncode == 0
+
+
 def ensure_vllm(backend):
     """Instala el motor solo en la VM y solo cuando hace falta."""
     marker = WORK / f".backend-{backend}.json"
-    if shutil.which("vllm") and read_json(marker):
+    marker_data = read_json(marker)
+    if (shutil.which("vllm") and isinstance(marker_data, dict)
+            and marker_data.get("backend") == backend and _vllm_works()):
         log(f"Motor {backend} ya instalado en la VM; se reutiliza.")
         return
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError:
+        pass
     WORK.mkdir(parents=True, exist_ok=True)
     if backend == "vllm-mistral-fork":
         log("Instalando el fork oficial de vLLM de Mistral en la VM "
@@ -738,9 +948,26 @@ def ensure_vllm(backend):
         env = dict(os.environ, VLLM_USE_PRECOMPILED="1",
                    VLLM_PRECOMPILED_WHEEL_COMMIT=MISTRAL_FORK_WHEEL_COMMIT)
         target = Path(commands[0][-1])
-        for command in commands:
-            if command[0] == "git" and (target / ".git").is_dir():
-                continue
+        if not _git_clone_valid(target):
+            if target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+            tmp = target.with_name(target.name + f".tmp-{os.getpid()}")
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+            clone_cmd = [str(part) for part in commands[0]]
+            clone_cmd[-1] = str(tmp)
+            try:
+                with Heartbeat("Instalando vLLM (fork Mistral)"):
+                    run(clone_cmd, env=env, timeout=3600)
+                if not _git_clone_valid(tmp):
+                    raise RuntimeError("El clon del fork de Mistral quedo incompleto; se reintentara.")
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                os.replace(str(tmp), str(target))
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+        for command in commands[1:]:
             with Heartbeat("Instalando vLLM (fork Mistral)"):
                 run(command, env=env, timeout=3600)
     elif backend == "vllm":
@@ -750,8 +977,8 @@ def ensure_vllm(backend):
                  "--disable-pip-version-check", "vllm"], timeout=3600)
     else:
         raise RuntimeError(f"Motor Safetensors desconocido: {backend!r}")
-    if not shutil.which("vllm"):
-        raise RuntimeError(f"La instalacion de {backend} no dejo el comando vllm en PATH.")
+    if not _vllm_works():
+        raise RuntimeError(f"La instalacion de {backend} no dejo un comando vllm funcional.")
     write_json(marker, {"backend": backend,
                         "wheel_commit": MISTRAL_FORK_WHEEL_COMMIT
                         if backend == "vllm-mistral-fork" else "",
@@ -846,9 +1073,9 @@ def bootstrap_result(state, served, context, output, reused):
 
 
 def wait_ready(pid, port, api_key, alias, timeout, describe=False):
-    started = time.time()
+    started = time.monotonic()
     last_note = 0.0
-    while time.time() - started < timeout:
+    while time.monotonic() - started < timeout:
         if not pid_alive(pid):
             raise RuntimeError("El servidor del modelo termino durante el arranque.\n" + redact(tail_file(SERVER_LOG, 40), [api_key]))
         alive, _status, _body = server_health(port)
@@ -859,7 +1086,7 @@ def wait_ready(pid, port, api_key, alias, timeout, describe=False):
                 if served != alias:
                     log(f"Aviso: el servidor sirve el modelo como {served!r} (alias pedido {alias!r}).")
                 return served
-        now = time.time()
+        now = time.monotonic()
         if now - last_note >= 15:
             log(f"  esperando a que el servidor cargue el modelo... ({int(now - started)} s)")
             last_note = now
@@ -884,6 +1111,116 @@ def stop_server(state=None):
         STATE_PATH.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def find_listener_pid(port):
+    """PID del proceso que escucha en `port` en Linux (/proc; mejor esfuerzo)."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    inodes = set()
+    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(name).read_text(encoding="utf-8", errors="replace").splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            parts = row.split()
+            if len(parts) < 10 or parts[3].upper() != "0A":
+                continue
+            if parts[1].rsplit(":", 1)[-1].upper() == f"{port:04X}":
+                inodes.add(parts[9])
+    if not inodes:
+        return None
+    proc = Path("/proc")
+    try:
+        entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            for fd in (entry / "fd").iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if any(target == f"socket:[{inode}]" for inode in inodes):
+                    return int(entry.name)
+        except OSError:
+            continue
+    return None
+
+
+def _server_cmdline(pid):
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except (OSError, TypeError, ValueError):
+        return ""
+    return raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+
+
+def _looks_like_expected_server(pid, cfg):
+    if not pid:
+        return False
+    cmdline = _server_cmdline(pid)
+    if not cmdline:
+        return False
+    port_ok = (f"--port {cfg['port']}" in cmdline
+               or f"--port={cfg['port']}" in cmdline)
+    identity = str(cfg.get("alias") or "") in cmdline
+    model_file = str(cfg.get("model_file") or "")
+    if model_file and model_file in cmdline:
+        identity = True
+    return port_ok and identity
+
+
+def adopt_running_server(cfg, context, output, gpu):
+    """Adopta un servidor sano si clave, alias y contexto coinciden."""
+    port = int(cfg["port"])
+    api_key = str(cfg["api_key"])
+    alias = str(cfg["alias"])
+    alive, _status, _body = server_health(port, timeout=STATUS_HEALTH_TIMEOUT)
+    if not alive:
+        return None
+    ids = served_model_ids(port, api_key, timeout=STATUS_MODELS_TIMEOUT)
+    if not ids:
+        return None
+    served = alias if alias in ids else ids[0]
+    if served != alias:
+        return None
+    ctx_now = served_context(port, api_key, context, timeout=STATUS_PROPS_TIMEOUT)
+    if context and ctx_now != context:
+        log(f"El servidor escuchando en {port} tiene contexto {ctx_now} y se pidio {context}; no se adopta.")
+        return None
+    pid = find_listener_pid(port)
+    state = {
+        "pid": pid,
+        "config": cfg,
+        "gpu": gpu.get("name", "?"),
+        "vram_mib": int(gpu.get("vram_mib") or 0),
+        "driver": gpu.get("driver", "?"),
+        "compute_capability": gpu.get("compute_capability", ""),
+        "model_path": None,
+        "mmproj_path": None,
+        "model_size_gb": None,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "cloudflared_pid": None,
+        "tunnel_url": None,
+    }
+    write_json(STATE_PATH, state)
+    out_now = resolve_output(output, ctx_now)
+    log(f"Servidor sano ya en marcha en 127.0.0.1:{port}; se adopta tras verificar clave y modelo.")
+    return bootstrap_result(state, served, ctx_now, out_now, reused=True)
+
+
+def _wait_port_free(port, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while port_in_use(port):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
 
 
 def action_bootstrap(params):
@@ -912,11 +1249,13 @@ def action_bootstrap(params):
 
     # 1) Reutilizar un servidor ya levantado con esta misma configuracion.
     old = read_json(STATE_PATH)
-    if not params.get("restart") and isinstance(old, dict) and old.get("config") == cfg and pid_alive(old.get("pid")):
+    old_alive = isinstance(old, dict) and bool(old.get("pid")) and pid_alive(old.get("pid"))
+    if not params.get("restart") and isinstance(old, dict) and old.get("config") == cfg and old_alive:
         log("El servidor ya esta configurado con estos parametros; comprobando salud...")
         try:
-            served = wait_ready(old["pid"], port, api_key, alias,
-                                timeout=int(params.get("load_timeout") or 900))
+            reuse_timeout = min(int(params.get("load_timeout") or REUSE_READY_TIMEOUT),
+                                REUSE_READY_TIMEOUT)
+            served = wait_ready(old["pid"], port, api_key, alias, timeout=reuse_timeout)
             ctx_now = served_context(port, api_key, context)
             out_now = resolve_output(output, ctx_now)
             log("Servidor reutilizado; no hace falta descargar ni reiniciar nada.")
@@ -924,11 +1263,38 @@ def action_bootstrap(params):
         except RuntimeError as exc:
             log(f"El servidor existente no esta sano ({str(exc).splitlines()[0]}); se reiniciara.")
 
-    # 2) Cualquier servidor anterior con otra configuracion debe liberar GPU/puerto.
+    # 2) Comprobar el puerto ANTES de parar el servidor anterior o descargar.
+    # Si server.json falta/corrupto, intentar adoptar el servidor sano por
+    # clave+alias+contexto; nunca matar un proceso ajeno a ciegas.
+    old_owns_port = (isinstance(old, dict) and old_alive
+                     and int((old.get("config") or {}).get("port") or 0) == int(port))
+    if port_in_use(port) and not old_owns_port:
+        adopted = adopt_running_server(cfg, context, output, gpu)
+        if adopted is not None:
+            return adopted
+        pid = find_listener_pid(port)
+        if params.get("restart") and pid and _looks_like_expected_server(pid, cfg):
+            log(f"Parando servidor previo verificado en el puerto {port} (PID {pid})...")
+            terminate_pid(pid, "servidor del modelo anterior")
+            if not _wait_port_free(port):
+                raise RuntimeError(
+                    f"El puerto remoto {port} sigue ocupado por otro proceso. Usa --remote-port."
+                )
+        else:
+            raise RuntimeError(
+                f"El puerto remoto {port} esta ocupado por un proceso que no coincide con "
+                "la configuracion verificada. Usa --remote-port o, si es un servidor propio, --restart."
+            )
+
+    # 3) Cualquier servidor anterior registrado debe liberar GPU/puerto.
     if old:
         stop_server(old)
+        if not _wait_port_free(port):
+            raise RuntimeError(
+                f"El puerto remoto {port} sigue ocupado tras parar el servidor anterior. Usa --remote-port."
+            )
 
-    # 3) Espacio en disco antes de descargar nada.
+    # 4) Espacio en disco antes de descargar nada.
     free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
     gguf_files = [cfg["model_file"]] + [f for f in cfg.get("model_files") or []
                                        if f != cfg["model_file"]]
@@ -975,7 +1341,8 @@ def action_bootstrap(params):
 
     WORK.mkdir(parents=True, exist_ok=True)
     log(start_label)
-    with open(SERVER_LOG, "wb") as log_file:
+    prepare_log(SERVER_LOG)
+    with open(SERVER_LOG, "ab") as log_file:
         proc = subprocess.Popen(
             cmd,
             cwd=str(tag_dir),
@@ -986,25 +1353,36 @@ def action_bootstrap(params):
             start_new_session=True,
             close_fds=True,
         )
-
-    state = {
-        "pid": proc.pid,
-        "config": cfg,
-        "gpu": gpu["name"],
-        "vram_mib": int(gpu["vram_mib"]),
-        "driver": gpu["driver"],
-        "compute_capability": gpu.get("compute_capability", ""),
-        "model_path": str(model_path),
-        "mmproj_path": str(mmproj_path) if mmproj_path else None,
-        "model_size_gb": round(
-            (sum(f.stat().st_size for f in Path(model_path).rglob("*") if f.is_file())
-             if Path(model_path).is_dir() else Path(model_path).stat().st_size)
-            / 1024**3, 2),
-        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "cloudflared_pid": None,
-        "tunnel_url": None,
-    }
-    write_json(STATE_PATH, state)
+    reap_async(proc)
+    ensure_log_rotator()
+    try:
+        state = {
+            "pid": proc.pid,
+            "config": cfg,
+            "gpu": gpu["name"],
+            "vram_mib": int(gpu["vram_mib"]),
+            "driver": gpu["driver"],
+            "compute_capability": gpu.get("compute_capability", ""),
+            "model_path": str(model_path),
+            "mmproj_path": str(mmproj_path) if mmproj_path else None,
+            "model_size_gb": round(
+                (sum(f.stat().st_size for f in Path(model_path).rglob("*") if f.is_file())
+                 if Path(model_path).is_dir() else Path(model_path).stat().st_size)
+                / 1024**3, 2),
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "cloudflared_pid": None,
+            "tunnel_url": None,
+        }
+        write_json(STATE_PATH, state)
+    except BaseException:
+        try:
+            terminate_pid(proc.pid, "servidor del modelo")
+        finally:
+            try:
+                STATE_PATH.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     log(f"Servidor PID {proc.pid}; esperando a que cargue el modelo (puede tardar varios minutos)...")
     try:
         served = wait_ready(proc.pid, port, api_key, alias,
@@ -1036,6 +1414,57 @@ def _url_works(root_url, api_key):
     return status == 200
 
 
+def _cloudflared_valid(path):
+    try:
+        path = Path(path)
+        if not path.is_file() or path.stat().st_size < 1024 * 1024:
+            return False
+        with path.open("rb") as stream:
+            return stream.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def ensure_cloudflared_bin():
+    """Descarga cloudflared en temporal, valida ejecutable y renombra atomico."""
+    if _cloudflared_valid(CLOUDFLARED_BIN):
+        return CLOUDFLARED_BIN
+    try:
+        Path(CLOUDFLARED_BIN).unlink(missing_ok=True)
+    except OSError:
+        pass
+    work = Path(CLOUDFLARED_BIN).parent
+    work.mkdir(parents=True, exist_ok=True)
+    tmp = Path(CLOUDFLARED_BIN).with_name(Path(CLOUDFLARED_BIN).name + f".tmp-{os.getpid()}")
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    log("Descargando cloudflared (tunel alternativo)...")
+    try:
+        with Heartbeat("Descargando cloudflared"):
+            run(["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3",
+                 "--connect-timeout", "20", "-sS", "-o", str(tmp), CLOUDFLARED_URL],
+                quiet=True, timeout=600)
+        if not _cloudflared_valid(tmp):
+            raise RuntimeError("La descarga de cloudflared no produjo un binario valido.")
+        try:
+            tmp.chmod(tmp.stat().st_mode | 0o111)
+        except OSError:
+            pass
+        os.replace(str(tmp), str(CLOUDFLARED_BIN))
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        CLOUDFLARED_BIN.chmod(CLOUDFLARED_BIN.stat().st_mode | 0o111)
+    except OSError:
+        pass
+    return CLOUDFLARED_BIN
+
+
 def action_cloudflared(params):
     state = read_json(STATE_PATH)
     if not isinstance(state, dict):
@@ -1044,29 +1473,24 @@ def action_cloudflared(params):
     api_key = str(state["config"].get("api_key") or "")
     cf_pid = state.get("cloudflared_pid")
     old_url = state.get("tunnel_url")
-    if cf_pid and pid_alive(cf_pid) and old_url and _url_works(old_url, api_key):
-        log(f"cloudflared ya esta en marcha: {old_url}")
-        return {"action": "cloudflared", "reused": True, "tunnel_url": old_url, "port": port}
+    if cf_pid and pid_alive(cf_pid) and old_url:
+        for attempt in range(3):
+            if _url_works(old_url, api_key):
+                log(f"cloudflared ya esta en marcha: {old_url}")
+                return {"action": "cloudflared", "reused": True, "tunnel_url": old_url, "port": port}
+            if attempt < 2:
+                time.sleep(0.5)
     if cf_pid and pid_alive(cf_pid):
         terminate_pid(cf_pid, "cloudflared")
         state["cloudflared_pid"] = None
         state["tunnel_url"] = None
         write_json(STATE_PATH, state)
 
-    if not CLOUDFLARED_BIN.is_file():
-        WORK.mkdir(parents=True, exist_ok=True)
-        log("Descargando cloudflared (tunel alternativo)...")
-        with Heartbeat("Descargando cloudflared"):
-            run(["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3",
-                 "--connect-timeout", "20", "-sS", "-o", CLOUDFLARED_BIN, CLOUDFLARED_URL],
-                quiet=True, timeout=600)
-    try:
-        CLOUDFLARED_BIN.chmod(CLOUDFLARED_BIN.stat().st_mode | 0o111)
-    except OSError:
-        pass
+    ensure_cloudflared_bin()
 
     log(f"Abriendo tunel Cloudflare hacia http://127.0.0.1:{port} ...")
-    with open(TUNNEL_LOG, "wb") as tunnel_file:
+    prepare_log(TUNNEL_LOG)
+    with open(TUNNEL_LOG, "ab") as tunnel_file:
         proc = subprocess.Popen(
             [str(CLOUDFLARED_BIN), "tunnel", "--no-autoupdate", "--protocol", "http2",
              "--http-host-header", f"localhost:{port}", "--url", f"http://127.0.0.1:{port}"],
@@ -1076,28 +1500,39 @@ def action_cloudflared(params):
             start_new_session=True,
             close_fds=True,
         )
-
-    deadline = time.time() + 60
-    tunnel_url = None
-    last_note = 0.0
-    while time.time() < deadline:
-        if not pid_alive(proc.pid):
-            raise RuntimeError("cloudflared termino antes de publicar una URL.\n" + tail_file(TUNNEL_LOG, 25))
-        tunnel_url = _cloudflared_url()
-        if tunnel_url:
-            break
-        now = time.time()
-        if now - last_note >= 10:
-            log(f"  esperando la URL de cloudflared... ({int(60 - (deadline - now))} s)")
-            last_note = now
-        time.sleep(0.7)
-    if not tunnel_url:
-        terminate_pid(proc.pid, "cloudflared")
-        raise RuntimeError("cloudflared no publico una URL en 60 s.\n" + tail_file(TUNNEL_LOG, 25))
-
-    state["cloudflared_pid"] = proc.pid
-    state["tunnel_url"] = tunnel_url
-    write_json(STATE_PATH, state)
+    reap_async(proc)
+    ensure_log_rotator()
+    try:
+        deadline = time.monotonic() + 60
+        tunnel_url = None
+        last_note = 0.0
+        while time.monotonic() < deadline:
+            if not pid_alive(proc.pid):
+                raise RuntimeError("cloudflared termino antes de publicar una URL.\n" + tail_file(TUNNEL_LOG, 25))
+            tunnel_url = _cloudflared_url()
+            if tunnel_url:
+                break
+            now = time.monotonic()
+            if now - last_note >= 10:
+                log(f"  esperando la URL de cloudflared... ({int(60 - (deadline - now))} s)")
+                last_note = now
+            time.sleep(0.7)
+        if not tunnel_url:
+            raise RuntimeError("cloudflared no publico una URL en 60 s.\n" + tail_file(TUNNEL_LOG, 25))
+        state["cloudflared_pid"] = proc.pid
+        state["tunnel_url"] = tunnel_url
+        write_json(STATE_PATH, state)
+    except BaseException:
+        try:
+            terminate_pid(proc.pid, "cloudflared")
+        finally:
+            state["cloudflared_pid"] = None
+            state["tunnel_url"] = None
+            try:
+                write_json(STATE_PATH, state)
+            except Exception:
+                pass
+        raise
     log(f"Tunel Cloudflare listo: {tunnel_url}")
     return {"action": "cloudflared", "reused": False, "tunnel_url": tunnel_url, "port": port}
 
@@ -1131,7 +1566,7 @@ def action_status(params):
     gpu = None
     gpu_error = None
     try:
-        gpu = detect_gpu()
+        gpu = detect_gpu(timeout=STATUS_GPU_TIMEOUT)
     except Exception as exc:
         gpu_error = str(exc)
     state = read_json(STATE_PATH)
@@ -1140,8 +1575,8 @@ def action_status(params):
     cfg = state.get("config") or {}
     port = int(cfg.get("port") or params.get("port") or 8090)
     api_key = str(cfg.get("api_key") or params.get("api_key") or "")
-    alive, health_status, _body = server_health(port)
-    ids = served_model_ids(port, api_key) if alive else []
+    alive, health_status, _body = server_health(port, timeout=STATUS_HEALTH_TIMEOUT)
+    ids = served_model_ids(port, api_key, timeout=STATUS_MODELS_TIMEOUT) if alive else []
     return {
         **vm_resources(),
         "action": "status",
@@ -1157,7 +1592,8 @@ def action_status(params):
         "server_running": bool(alive and state.get("pid") and pid_alive(state.get("pid"))),
         "health_status": health_status,
         "model_ids": ids,
-        "context": served_context(port, api_key, cfg.get("context")) if alive else None,
+        "context": served_context(port, api_key, cfg.get("context"),
+                                  timeout=STATUS_PROPS_TIMEOUT) if alive else None,
         "server_pid": state.get("pid"),
         "cloudflared_running": bool(state.get("cloudflared_pid") and pid_alive(state.get("cloudflared_pid"))),
         "tunnel_url": state.get("tunnel_url"),
