@@ -2313,21 +2313,87 @@ def _looks_like_expected_server(pid, cfg, any_port=False):
         return False
     first = Path(tokens[0]).name.lower()
     joined = " ".join(tokens[:4]).lower()
-    if not ("llama-server" in first or "vllm" in first or "vllm" in joined):
+    is_llama = "llama-server" in first
+    is_vllm = (not is_llama) and ("vllm" in first or "vllm" in joined)
+    backend = str(cfg.get("backend") or "llamacpp")
+    if backend == "llamacpp":
+        if not is_llama:
+            return False
+    elif not is_vllm:
         return False
     port_value = _flag_value(tokens, "--port")
     port_ok = port_value is not None if any_port else port_value == str(cfg["port"])
     if not port_ok:
         return False
     alias = str(cfg.get("alias") or "")
-    identity = False
-    for flag in ("--alias", "--served-model-name"):
-        if alias and _flag_value(tokens, flag) == alias:
-            identity = True
-    model_file = str(cfg.get("model_file") or "")
-    if model_file and any(Path(token).name == model_file for token in tokens):
-        identity = True
-    return bool(identity)
+    if alias:
+        alias_ok = any(_flag_value(tokens, flag) == alias
+                       for flag in ("--alias", "--served-model-name"))
+        if not alias_ok:
+            return False
+    if is_llama:
+        model_file = str(cfg.get("model_file") or "")
+        if model_file and not any(Path(token).name == model_file for token in tokens):
+            return False
+    else:
+        repo = str(cfg.get("repo") or "").replace("\\", "/").strip("/")
+        if repo:
+            paths = [token.replace("\\", "/").rstrip("/") for token in tokens]
+            if not any(path == repo or path.endswith("/" + repo) for path in paths):
+                return False
+    return True
+
+
+def _proc_cmdline_tokens(pid):
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except (OSError, TypeError, ValueError):
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
+
+
+def find_cloudflared_pids_for_port(port):
+    """PIDs de procesos cloudflared que apuntan al puerto local indicado."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return []
+    url_needle = f"http://127.0.0.1:{port}"
+    host_needle = f"localhost:{port}"
+    pids = []
+    proc = Path("/proc")
+    try:
+        entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            pid = int(entry.name)
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        tokens = _proc_cmdline_tokens(pid)
+        if not tokens or "cloudflared" not in Path(tokens[0]).name.lower():
+            continue
+        if url_needle in tokens or host_needle in tokens:
+            pids.append(pid)
+    return pids
+
+
+def stop_orphan_cloudflared(port):
+    """Detiene cloudflared verificados que apuntan al puerto antes de exponer/privar."""
+    stopped = []
+    for pid in find_cloudflared_pids_for_port(port):
+        identity = process_identity(pid)
+        if not identity:
+            continue
+        log(f"Deteniendo cloudflared existente hacia el puerto {port} (PID {pid})...")
+        if not terminate_pid(pid, "cloudflared existente", identity, ("cloudflared",)):
+            raise RuntimeError(
+                f"No se pudo detener el cloudflared existente del puerto {port}; se conserva el estado.")
+        stopped.append(pid)
+    return stopped
 
 
 def find_other_bridge_server_pids(cfg):
@@ -2351,7 +2417,7 @@ def find_other_bridge_server_pids(cfg):
 
 
 def adopt_running_server(cfg, context, output, gpu):
-    """Adopta un servidor sano si clave, alias y contexto coinciden."""
+    """Adopta un servidor sano si proceso, modelo (cmdline), clave y contexto coinciden."""
     port = int(cfg["port"])
     api_key = str(cfg["api_key"])
     alias = str(cfg["alias"])
@@ -2375,13 +2441,27 @@ def adopt_running_server(cfg, context, output, gpu):
         log(f"El servidor escuchando en {port} tiene contexto {ctx_now} y se pidio {context}; no se adopta.")
         return None
     pid = find_listener_pid(port)
+    identity = process_identity(pid) if pid else None
+    if not pid or not pid_alive(pid) or not identity:
+        log(f"No se pudo verificar el PID o la identidad del servidor en {port}; no se adopta.")
+        return None
+    if not _looks_like_expected_server(pid, cfg):
+        log(f"El proceso {pid} del puerto {port} no coincide con el motor/modelo esperado; no se adopta.")
+        return None
+    # Un cloudflared viejo apuntando al puerto no debe quedar huerfano ni
+    # declararse un endpoint privado mientras siga publico.
+    stop_orphan_cloudflared(port)
+    cfg_hash = config_hash(cfg)
+    adopted_id = hashlib.sha256(
+        f"adopted:{pid}:{identity.get('starttime') or ''}:{cfg_hash}".encode("utf-8")
+    ).hexdigest()[:32]
     state = {
         "pid": pid,
-        "pid_identity": process_identity(pid) if pid else None,
+        "pid_identity": identity,
         "ready": True,
         "config": cfg,
-        "instance_id": secrets.token_hex(16),
-        "config_hash": config_hash(cfg),
+        "instance_id": adopted_id,
+        "config_hash": cfg_hash,
         "gpu": gpu.get("name", "?"),
         "vram_mib": int(gpu.get("vram_mib") or 0),
         "driver": gpu.get("driver", "?"),
@@ -2394,9 +2474,10 @@ def adopt_running_server(cfg, context, output, gpu):
         "cloudflared_identity": None,
         "tunnel_url": None,
     }
+    write_api_key_file(api_key)
     write_json(STATE_PATH, state)
     out_now = resolve_output(output, ctx_now)
-    log(f"Servidor sano ya en marcha en 127.0.0.1:{port}; se adopta tras verificar clave, modelo y contexto.")
+    log(f"Servidor sano ya en marcha en 127.0.0.1:{port}; se adopta tras verificar proceso, clave, modelo y contexto.")
     return bootstrap_result(state, served, ctx_now, out_now, reused=True)
 
 
@@ -2471,6 +2552,10 @@ def action_bootstrap(params):
             # No declarar un endpoint privado si quedo un tunel publico vivo:
             # se detiene en stop_server(old) y se rota la clave.
             rotate_key = True
+    if tunnel_mode != "cloudflared":
+        # Cualquier cloudflared vivo hacia este puerto es un resto de un estado
+        # perdido/corrupto o de un tunel anterior: no dejarlo publico.
+        stop_orphan_cloudflared(port)
     if (not params.get("restart") and not rotate_key
             and isinstance(old, dict) and isinstance(old.get("config"), dict)):
         old_cfg = dict(old["config"])
@@ -2526,11 +2611,14 @@ def action_bootstrap(params):
                      and int((old.get("config") or {}).get("port") or 0) == int(port))
     if port_in_use(port) and not old_owns_port:
         adopted = None
-        for key in candidate_keys:
-            cfg_probe = expected_config(dict(params, api_key=key), context)
-            adopted = adopt_running_server(cfg_probe, context, output, gpu)
-            if adopted is not None:
-                return adopted
+        if not rotate_key and not params.get("restart"):
+            for key in candidate_keys:
+                cfg_probe = expected_config(dict(params, api_key=key), context)
+                adopted = adopt_running_server(cfg_probe, context, output, gpu)
+                if adopted is not None:
+                    return adopted
+        # Si no se adopta, no dejar un cloudflared viejo exponiendo el puerto.
+        stop_orphan_cloudflared(port)
         pid = find_listener_pid(port)
         if params.get("restart") and pid and _looks_like_expected_server(pid, cfg_base):
             log(f"Parando servidor previo verificado en el puerto {port} (PID {pid})...")
@@ -2627,12 +2715,15 @@ def action_bootstrap(params):
         mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None
         context, output, cfg = apply_gguf_limit(
             dict(params, api_key=api_key), context, output, cfg, model_path=model_path)
-        write_api_key_file(api_key)
         cmd = gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias,
                            output=output, sampling=sampling,
                            reasoning=bool(params.get("reasoning")),
                            api_key_file=_api_key_file())
         start_label = "Iniciando llama-server..."
+
+    # La clave tambien queda en .api-key (0600) para vLLM: permite verificar
+    # una adopcion futura si server.json falta o esta corrupto.
+    write_api_key_file(api_key)
 
     if port_in_use(port):
         raise RuntimeError(

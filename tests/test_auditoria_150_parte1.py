@@ -122,5 +122,153 @@ class EndpointAuthTests(unittest.TestCase):
         popen.assert_not_called()
 
 
+class AdoptionSafetyTests(unittest.TestCase):
+    def _gpu(self):
+        return {"name": "NVIDIA A100", "vram_mib": 81920, "vram_free_mib": 80000,
+                "driver": "580", "compute_capability": "8.0"}
+
+    def _params(self, **extra):
+        params = {"repo": "o/m", "alias": "alias", "model_file": "f.gguf", "mmproj_file": "",
+                  "port": 8090, "api_key": "k", "llama_tag": "b13335", "context": 0,
+                  "output": 16384, "format": "gguf", "backend": "llamacpp"}
+        params.update(extra)
+        return params
+
+    def test_adoption_skipped_when_rotate_key_or_restart(self):
+        for flag in ("rotate_key", "restart"):
+            with self.subTest(flag=flag):
+                agent = load_agent_module()
+                tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                agent.WORK = tmp
+                agent.STATE_PATH = tmp / "server.json"
+                agent.API_KEY_FILE = tmp / ".api-key"
+                agent.API_KEY_FILE.write_text("old-key\n", encoding="utf-8")
+                with mock.patch.object(agent, "detect_gpu", return_value=self._gpu()), \
+                        mock.patch.object(agent, "resolve_context", return_value=16384), \
+                        mock.patch.object(agent, "port_in_use", return_value=True), \
+                        mock.patch.object(agent, "read_json", return_value=None), \
+                        mock.patch.object(agent, "stop_orphan_cloudflared"), \
+                        mock.patch.object(agent, "adopt_running_server") as adopt, \
+                        mock.patch.object(agent, "find_listener_pid", return_value=None):
+                    with self.assertRaisesRegex(RuntimeError, "puerto remoto"):
+                        agent.action_bootstrap(self._params(**{flag: True}))
+                adopt.assert_not_called()
+                self.assertFalse(agent.STATE_PATH.exists())
+
+    def test_adoption_requires_pid_identity_and_cmdline(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        cfg = agent.expected_config(self._params(), 16384)
+        common = [
+            mock.patch.object(agent, "server_health", return_value=(True, 200, {})),
+            mock.patch.object(agent, "served_model_ids", return_value=["alias"]),
+            mock.patch.object(agent, "_served_context_value", return_value=16384),
+            mock.patch.object(agent, "stop_orphan_cloudflared"),
+        ]
+        for p in common:
+            p.start(); self.addCleanup(p.stop)
+        with mock.patch.object(agent, "find_listener_pid", return_value=None):
+            self.assertIsNone(agent.adopt_running_server(cfg, 16384, 16384, self._gpu()))
+        with mock.patch.object(agent, "find_listener_pid", return_value=4321), \
+                mock.patch.object(agent, "process_identity", return_value=None):
+            self.assertIsNone(agent.adopt_running_server(cfg, 16384, 16384, self._gpu()))
+        identity = {"pid": 4321, "starttime": "1", "cmdline": "llama-server ..."}
+        with mock.patch.object(agent, "find_listener_pid", return_value=4321), \
+                mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "process_identity", return_value=identity), \
+                mock.patch.object(agent, "_looks_like_expected_server", return_value=False):
+            self.assertIsNone(agent.adopt_running_server(cfg, 16384, 16384, self._gpu()))
+        self.assertFalse(agent.STATE_PATH.exists())
+
+    def test_adoption_stops_cloudflared_and_records_verified_identity(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        cfg = agent.expected_config(self._params(), 16384)
+        identity = {"pid": 4321, "starttime": "99", "cmdline": "llama-server --port 8090"}
+        stopped = []
+
+        def fake_identity(pid):
+            if int(pid) == 777:
+                return {"pid": 777, "starttime": "1", "cmdline": "cloudflared tunnel --url http://127.0.0.1:8090"}
+            return identity
+
+        def fake_terminate(pid, label, ident=None, markers=(), grace=15, **kwargs):
+            stopped.append((pid, markers))
+            return True
+
+        with mock.patch.object(agent, "server_health", return_value=(True, 200, {})), \
+                mock.patch.object(agent, "served_model_ids", return_value=["alias"]), \
+                mock.patch.object(agent, "_served_context_value", return_value=16384), \
+                mock.patch.object(agent, "find_listener_pid", return_value=4321), \
+                mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "process_identity", side_effect=fake_identity), \
+                mock.patch.object(agent, "_looks_like_expected_server", return_value=True), \
+                mock.patch.object(agent, "find_cloudflared_pids_for_port", return_value=[777]), \
+                mock.patch.object(agent, "terminate_pid", side_effect=fake_terminate):
+            result = agent.adopt_running_server(cfg, 16384, 16384, self._gpu())
+            first_id = result["instance_id"]
+            again = agent.adopt_running_server(cfg, 16384, 16384, self._gpu())
+        self.assertTrue(result["reused"])
+        self.assertEqual(result["server_pid"], 4321)
+        self.assertEqual(again["instance_id"], first_id)
+        self.assertEqual([pid for pid, _ in stopped], [777, 777])
+        self.assertEqual(agent.API_KEY_FILE.read_text(encoding="utf-8"), "k\n")
+        disk = json.loads(agent.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(disk["pid"], 4321)
+        self.assertEqual(disk["pid_identity"], identity)
+        self.assertIsNone(disk["cloudflared_pid"])
+
+    def test_adoption_rejects_mismatched_model_with_same_alias(self):
+        agent = load_agent_module()
+        cfg = {"port": 8090, "alias": "alias", "model_file": "f.gguf", "repo": "o/m"}
+        tokens = ["/opt/llama-server", "-m", "/models/other.gguf", "--port", "8090",
+                  "--alias", "alias"]
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
+            self.assertFalse(agent._looks_like_expected_server(4321, cfg))
+
+    def test_vllm_bootstrap_writes_api_key_file(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        agent.SERVER_LOG = tmp / "server.log"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        model_dir = tmp / "model"
+        model_dir.mkdir()
+        (model_dir / "model.safetensors").write_bytes(b"x")
+        params = self._params(format="safetensors", backend="vllm", repo="o/m",
+                              model_file="model.safetensors", model_files=["model.safetensors"],
+                              llama_tag="b13335")
+        proc = mock.Mock(pid=4321)
+        with mock.patch.object(agent, "detect_gpu", return_value=self._gpu()), \
+                mock.patch.object(agent, "check_backend_env"), \
+                mock.patch.object(agent, "resolve_context", return_value=16384), \
+                mock.patch.object(agent, "port_in_use", return_value=False), \
+                mock.patch.object(agent, "read_json", return_value=None), \
+                mock.patch.object(agent, "stop_orphan_cloudflared"), \
+                mock.patch.object(agent, "ensure_vllm"), \
+                mock.patch.object(agent, "ensure_safetensors", return_value=model_dir), \
+                mock.patch.object(agent, "serve_command", return_value=["vllm"]), \
+                mock.patch.object(agent.shutil, "disk_usage",
+                                  return_value=mock.Mock(free=200 * 1024**3)), \
+                mock.patch.object(agent, "prepare_log"), \
+                mock.patch.object(agent.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(agent, "start_log_pump"), \
+                mock.patch.object(agent, "reap_async"), \
+                mock.patch.object(agent, "process_identity", return_value={"pid": 4321}), \
+                mock.patch.object(agent, "wait_ready", return_value="alias"), \
+                mock.patch.object(agent, "served_context", return_value=16384), \
+                mock.patch.object(agent, "pid_alive", return_value=True):
+            result = agent.action_bootstrap(params)
+        self.assertFalse(result["reused"])
+        self.assertEqual(agent.API_KEY_FILE.read_text(encoding="utf-8"), "k\n")
+
+
 if __name__ == "__main__":
     unittest.main()
