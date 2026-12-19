@@ -1,5 +1,6 @@
 """Pruebas unitarias de colab-t3 (sin red, sin GPU, sin tocar ~/.config)."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -280,6 +281,19 @@ class _FakeLlama(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer " + self.api_key:
             self._send(401, {"error": "unauthorized"})
             return
+        if payload.get("stream"):
+            events = [
+                'data: {"id":"chatcmpl-test","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":null}]}',
+                "data: [DONE]",
+                "",
+            ]
+            body = ("\n".join(events) + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self._send(200, {
             "id": "chatcmpl-test",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"},
@@ -426,16 +440,27 @@ class TestLifecycle(unittest.TestCase):
     def test_interrupted_cuda_download_retries_only_missing_archive(self):
         agent = load_agent_module()
         downloads = []
-
-        def fake_run(cmd, **kwargs):
-            if cmd[0] == "curl":
-                downloads.append(cmd[-2].name)
-                if len(downloads) == 2:
-                    raise TimeoutError()
-            elif cmd[0] == "tar":
-                (cmd[-1] / "llama-server").touch()
-
         with tempfile.TemporaryDirectory() as tmp:
+            asset_dir = Path(tmp) / "assets"
+            asset_dir.mkdir()
+            hashes = {}
+            for filename, _label in agent.llama_assets("test"):
+                content = filename.encode("ascii")
+                (asset_dir / filename).write_bytes(content)
+                hashes[filename] = hashlib.sha256(content).hexdigest()
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "curl":
+                    archive = Path(cmd[-2])
+                    downloads.append(archive.name)
+                    if len(downloads) == 2:
+                        raise TimeoutError()
+                    archive.write_bytes((asset_dir / archive.name).read_bytes())
+                elif cmd[0] == "tar":
+                    (cmd[-1] / "llama-server").touch()
+
+            agent.LLAMA_ASSET_SHA256["test"] = hashes
+            self.addCleanup(lambda: agent.LLAMA_ASSET_SHA256.pop("test", None))
             agent.WORK = Path(tmp)
             agent.DOWNLOADS = Path(tmp) / "downloads"
             agent.run = fake_run
@@ -449,12 +474,16 @@ class TestLifecycle(unittest.TestCase):
     def test_restart_bypasses_reuse(self):
         agent = load_agent_module()
         params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
-        old = {"pid": 1234, "config": agent.expected_config(params, 16384)}
+        cfg = agent.expected_config(params, 16384)
+        old = {"pid": 1234, "config": cfg, "instance_id": "inst",
+               "config_hash": agent.config_hash(cfg),
+               "pid_identity": {"starttime": "1", "cmdline": "llama-server"}}
         agent.WORK = mock.Mock()
         agent.detect_gpu = lambda: {"name": "GPU", "driver": "test", "vram_mib": 20000}
         agent.resolve_context = lambda *_: 16384
         agent.read_json = lambda *_: old
         agent.pid_alive = lambda *_: True
+        agent.pid_matches = lambda *_, **__: True
         agent.wait_ready = mock.Mock(return_value="test")
         agent.served_context = mock.Mock(return_value=16384)
         agent.bootstrap_result = mock.Mock()
