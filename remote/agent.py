@@ -761,7 +761,8 @@ def _terminate_process_tree(proc, grace=4.0):
     if os.name == "nt":
         try:
             subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                           env=_env_without_hf_token())
         except Exception:
             pass
         try:
@@ -3431,6 +3432,7 @@ def action_cloudflared(params):
     proc = subprocess.Popen(
         [str(CLOUDFLARED_BIN), "tunnel", "--no-autoupdate", "--protocol", "http2",
          "--http-host-header", f"localhost:{port}", "--url", f"http://127.0.0.1:{port}"],
+        env=_env_without_hf_token(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

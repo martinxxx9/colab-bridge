@@ -214,6 +214,8 @@ def run_capture(cmd, timeout=None, env=None, cwd=None):
     El proceso tiene su propio grupo/sesion para poder matar tambien a sus
     descendientes (pip, git, etc.) cuando vence el timeout.
     """
+    if env is None:
+        env = colab_env()
     proc = subprocess.Popen(
         [str(c) for c in cmd],
         stdin=subprocess.DEVNULL,
@@ -249,6 +251,8 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
     La salida devuelta se conserva acotada para no crecer sin limite en memoria.
     Devuelve (returncode, salida_reciente).
     """
+    if env is None:
+        env = colab_env()
     proc = subprocess.Popen(
         [str(c) for c in cmd],
         stdin=None,
@@ -2636,6 +2640,7 @@ def open_ssh_tunnel(state, colab, session, identity, local_port, remote_port, ap
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            env=colab_env(),
             creationflags=creationflags if os.name == "nt" else 0,
             start_new_session=(os.name != "nt"),
         )
