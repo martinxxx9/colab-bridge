@@ -2141,8 +2141,7 @@ class Studio(QWidget):
             self.error(
                 self.t("The model server stopped, but the Colab VM is still active. "
                        "Retry to reinstall it on the same VM, or choose another model.",
-                       "El servidor del modelo se ha detenido, pero la VM de Colab sigue activa. "
-                       "Reintenta instalarlo en la misma VM o elige otro modelo."),
+                       "El servidor del modelo se ha detenido, pero la VM de Colab sigue activa. Reintenta instalarlo en la misma VM o elige otro modelo."),
                 retry=["up", "--existing"])
             self.controls()
 
