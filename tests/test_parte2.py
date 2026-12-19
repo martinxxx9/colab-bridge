@@ -103,6 +103,21 @@ class TestWatchdogsLocal(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertGreaterEqual(time.monotonic() - started, 0.8)
 
+    def test_run_stream_interactive_window_is_finite(self):
+        code = ("import time; print('Enter the authorization code:', flush=True); time.sleep(10)")
+        started = time.monotonic()
+        with mock.patch.object(ct, "OAUTH_WINDOW", 0.4):
+            rc, _ = ct.run_stream([sys.executable, "-c", code], echo=False, timeout=0.2)
+        self.assertEqual(rc, 124)
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_pid_alive_posix_treats_zombie_as_dead(self):
+        with mock.patch.object(ct.os, "name", "posix"), \
+                mock.patch.object(ct.os, "kill", return_value=None, create=True), \
+                mock.patch.object(ct.Path, "exists", return_value=True), \
+                mock.patch.object(ct.Path, "read_text", return_value="123 (cmd) Z 1 2 3"):
+            self.assertFalse(ct.pid_alive(123))
+
     def test_run_capture_kills_descendants_on_timeout(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         marker = tmp / "grandchild.txt"
@@ -414,6 +429,59 @@ class TestRemoteCaches(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args.args[0], ["/usr/bin/vllm", "--version"])
 
+    def test_progress_bytes_dedupes_nested_roots(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        models = tmp / "models"
+        models.mkdir()
+        home = tmp / "home"
+        home.mkdir()
+        cache_root = home / ".cache" / "huggingface"
+        cache = cache_root / "hub"
+        cache.mkdir(parents=True)
+        child = cache / "staging"
+        child.mkdir()
+        env = mock.patch.dict(os.environ, {"HF_HOME": str(cache_root),
+                                           "HF_HUB_CACHE": str(cache)}, clear=False)
+        env.start(); self.addCleanup(env.stop)
+        with mock.patch.object(agent.Path, "home", return_value=home):
+            baseline = agent._download_progress_bytes(models)
+            (models / "part.bin").write_bytes(b"x" * 100)
+            (cache / "old.bin").write_bytes(b"y" * 500)
+            (child / "stage.bin").write_bytes(b"z" * 200)
+            total = agent._download_progress_bytes(models)
+        self.assertEqual(total - baseline, 100 + 500 + 200)
+
+    def test_ensure_model_progress_subtracts_baseline(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = tmp / "home"
+        home.mkdir()
+        env = mock.patch.dict(os.environ, {"HF_HOME": str(tmp / "cache"),
+                                           "HF_HUB_CACHE": str(tmp / "cache" / "hub"),
+                                           "HF_XET_CACHE": str(tmp / "cache" / "xet")}, clear=False)
+        env.start(); self.addCleanup(env.stop)
+        agent.MODELS = tmp / "models"
+        folder = agent.MODELS / "org/model"
+        folder.mkdir(parents=True)
+        (folder / "old.bin").write_bytes(b"a" * (5 * 1024 * 1024))
+        hub = mock.Mock()
+        agent.ensure_hf_hub = lambda: hub
+        seen = {}
+        def fake_worker(label, payload, bytes_fn, progress=None, interval=5.0, worker_code=None):
+            seen["before"] = bytes_fn()
+            target = Path(payload["local_dir"]) / payload["filename"]
+            target.write_bytes(b"GGUF" + b"b" * (1024 * 1024))
+            seen["after"] = bytes_fn()
+            return ""
+        with mock.patch.object(agent.Path, "home", return_value=home), \
+                mock.patch.object(agent, "_run_hf_download_worker", side_effect=fake_worker):
+            path = agent.ensure_model("org/model", "model.gguf")
+        self.assertTrue(path.is_file())
+        self.assertEqual(seen["before"], 0)
+        self.assertGreaterEqual(seen["after"], 1024 * 1024)
+        self.assertLess(seen["after"], 5 * 1024 * 1024)
+
     def test_git_clone_validation(self):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -628,11 +696,37 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "server_health", return_value=(True, 200, {})), \
                 mock.patch.object(agent, "served_model_ids", return_value=["alias"]), \
                 mock.patch.object(agent, "_served_context_value", return_value=None), \
+                mock.patch.object(agent, "_model_context_value", return_value=None), \
                 mock.patch.object(agent, "find_listener_pid", return_value=4321), \
                 mock.patch.object(agent, "ensure_llama", side_effect=AssertionError("no descargar")), \
                 mock.patch.object(agent, "ensure_model", side_effect=AssertionError("no descargar")):
             with self.assertRaisesRegex(RuntimeError, "puerto remoto"):
                 agent.action_bootstrap(params)
+
+    def test_adopts_vllm_context_from_max_model_len(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        params = {"repo": "o/m", "alias": "alias", "model_file": "f.gguf", "mmproj_file": "",
+                  "port": 8090, "api_key": "k", "llama_tag": "b13335", "context": 0,
+                  "output": 16384, "format": "safetensors", "backend": "vllm",
+                  "model_files": ["a.safetensors"]}
+        with mock.patch.object(agent, "detect_gpu", return_value=self._gpu()), \
+                mock.patch.object(agent, "resolve_context", return_value=16384), \
+                mock.patch.object(agent, "check_backend_env"), \
+                mock.patch.object(agent, "port_in_use", return_value=True), \
+                mock.patch.object(agent, "server_health", return_value=(True, 200, {})), \
+                mock.patch.object(agent, "served_model_ids", return_value=["alias"]), \
+                mock.patch.object(agent, "_served_context_value", return_value=None), \
+                mock.patch.object(agent, "_model_context_value", return_value=16384) as model_ctx, \
+                mock.patch.object(agent, "find_listener_pid", return_value=4321), \
+                mock.patch.object(agent, "ensure_vllm", side_effect=AssertionError("no instalar")), \
+                mock.patch.object(agent, "ensure_safetensors", side_effect=AssertionError("no descargar")):
+            result = agent.action_bootstrap(params)
+        self.assertTrue(result["reused"])
+        model_ctx.assert_called_once()
+        self.assertEqual(result["server_pid"], 4321)
 
     def test_other_port_bridge_server_is_stopped_before_download(self):
         agent = load_agent_module()
@@ -775,6 +869,31 @@ class TestAgentBootstrap(unittest.TestCase):
         disk = json.loads(agent.STATE_PATH.read_text(encoding="utf-8"))
         self.assertIsNone(disk["cloudflared_pid"])
         self.assertIsNone(disk["tunnel_url"])
+
+    def test_log_pump_flushes_short_line_while_child_alive(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = tmp / "cloudflared.log"
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c",
+             "import time; print('https://short.trycloudflare.com', flush=True); time.sleep(5)"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.addCleanup(lambda: proc.poll() is None and agent._terminate_process_tree(proc, grace=1.0))
+        agent.start_log_pump(proc, path)
+        deadline = time.monotonic() + 2.0
+        text = ""
+        while time.monotonic() < deadline:
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            if "short.trycloudflare.com" in text:
+                break
+            time.sleep(0.02)
+        self.assertIn("short.trycloudflare.com", text)
+        self.assertIsNone(proc.poll(), "la linea debio aparecer antes de cerrar el hijo")
+        agent._terminate_process_tree(proc, grace=1.0)
 
     def test_log_pump_rotates_bounded_file(self):
         agent = load_agent_module()

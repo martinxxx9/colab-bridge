@@ -97,6 +97,7 @@ STREAM_OUTPUT_LIMIT = 256 * 1024
 LOCAL_TIMEOUT_GRACE = 30
 TUNNEL_RETRY_ATTEMPTS = 3
 GRAB_COMMAND_TIMEOUT = 180
+OAUTH_WINDOW = 600.0
 
 
 class ToolError(RuntimeError):
@@ -246,6 +247,7 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
     output_lock = threading.Lock()
     last_activity = [time.monotonic()]
     interactive = [False]
+    interactive_until = [0.0]
     prompt_window = [""]
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     auth_prompts = ("Enter the authorization code:", "Press Enter after you have granted access",
@@ -279,8 +281,9 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
                 if text:
                     last_activity[0] = time.monotonic()
                     prompt_window[0] = (prompt_window[0] + text)[-128:]
-                    if any(marker in prompt_window[0] for marker in auth_prompts):
+                    if not interactive[0] and any(marker in prompt_window[0] for marker in auth_prompts):
                         interactive[0] = True
+                        interactive_until[0] = time.monotonic() + OAUTH_WINDOW
                     remember(text)
                     if echo:
                         sys.stdout.write(_clean(text))
@@ -307,6 +310,9 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
         except subprocess.TimeoutExpired:
             now = time.monotonic()
             if interactive[0]:
+                if now >= interactive_until[0]:
+                    timed_out = True
+                    break
                 continue
             if timeout is not None and now - started >= timeout:
                 timed_out = True
@@ -351,9 +357,17 @@ def pid_alive(pid):
         return f'"{pid}"' in (res.stdout or "")
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            stat = stat_path.read_text(encoding="utf-8", errors="replace")
+            if stat.rsplit(")", 1)[1].split()[0] == "Z":
+                return False
+        except (OSError, IndexError):
+            pass
+    return True
 
 
 def _process_cmdline(pid):

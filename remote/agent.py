@@ -192,7 +192,11 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
             current = open(path, "wb")
             while stream is not None:
                 try:
-                    chunk = stream.read(4096)
+                    try:
+                        chunk = os.read(stream.fileno(), 4096)
+                    except (AttributeError, OSError, ValueError):
+                        read1 = getattr(stream, "read1", None)
+                        chunk = read1(4096) if read1 is not None else stream.read(4096)
                 except Exception:
                     break
                 if not chunk:
@@ -268,29 +272,38 @@ else:
 
 
 def _download_progress_bytes(folder):
-    """Bytes en destino y caches HF/Xet (incluye staging fuera de local_dir)."""
-    roots = [Path(folder)]
+    """Bytes en destino y caches HF/Xet, deduplicando raices anidadas."""
+    raw_roots = [Path(folder)]
     for var in ("HF_HOME", "HF_HUB_CACHE", "HF_XET_CACHE", "XDG_CACHE_HOME"):
         value = os.environ.get(var)
         if value:
-            roots.append(Path(value))
+            raw_roots.append(Path(value))
             if var == "XDG_CACHE_HOME":
-                roots.append(Path(value) / "huggingface")
+                raw_roots.append(Path(value) / "huggingface")
     try:
-        roots.append(Path.home() / ".cache" / "huggingface")
+        raw_roots.append(Path.home() / ".cache" / "huggingface")
     except Exception:
         pass
-    roots.append(Path("/root/.cache/huggingface"))
-    seen = set()
+    raw_roots.append(Path("/root/.cache/huggingface"))
+    resolved = []
+    for root in raw_roots:
+        try:
+            p = root.resolve()
+        except Exception:
+            p = root
+        if not p.is_dir():
+            continue
+        if any(p == q or q in p.parents for q in resolved):
+            continue
+        resolved.append(p)
+    roots = []
+    for p in sorted(resolved, key=lambda item: len(str(item))):
+        # Un ancestro ya incluido cubre a sus descendientes.
+        if any(p == q or q in p.parents for q in roots):
+            continue
+        roots.append(p)
     total = 0
     for root in roots:
-        try:
-            key = str(root.resolve())
-        except Exception:
-            key = str(root)
-        if key in seen or not root.is_dir():
-            continue
-        seen.add(key)
         for dirpath, _dirnames, filenames in os.walk(root):
             for name in filenames:
                 try:
@@ -524,8 +537,24 @@ def _served_context_value(port, api_key, timeout=8):
     return None
 
 
+def _model_context_value(port, api_key, timeout=8):
+    """Contexto desde /v1/models (vLLM expone max_model_len; llama puede omitirlo)."""
+    status, body, _raw = http_json(f"http://127.0.0.1:{port}/v1/models", api_key, timeout=timeout)
+    if status == 200 and isinstance(body, dict):
+        for item in body.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            for key in ("max_model_len", "context_length", "n_ctx"):
+                value = item.get(key)
+                if isinstance(value, int) and value > 0:
+                    return value
+    return None
+
+
 def served_context(port, api_key, fallback, timeout=8):
     value = _served_context_value(port, api_key, timeout=timeout)
+    if value is None:
+        value = _model_context_value(port, api_key, timeout=min(timeout, 5))
     return fallback if value is None else value
 
 
@@ -867,6 +896,8 @@ def ensure_model(repo, filename):
                 return cached
     folder.mkdir(parents=True, exist_ok=True)
 
+    baseline_bytes = _download_progress_bytes(folder)
+
     def progress(now, current, started):
         log(f"TRANSFER_GIB={current / 1024**3:.2f}")
         log(f"Descargando {filename}... ({int(now - started)} s)")
@@ -875,7 +906,8 @@ def ensure_model(repo, filename):
     payload = {"mode": "gguf", "repo_id": str(repo), "filename": filename,
                "local_dir": str(folder)}
     _run_hf_download_worker(
-        filename, payload, lambda: _download_progress_bytes(folder),
+        filename, payload,
+        lambda: max(0, _download_progress_bytes(folder) - baseline_bytes),
         progress=progress, interval=2.0,
     )
     path = folder / filename
@@ -950,6 +982,7 @@ def ensure_safetensors(repo, files, download_gib=0):
         log(f"Descargando {repo} en la VM: {done / 1024**3:.2f} GiB{percent} · "
             f"{speed / 1024**2:.1f} MiB/s · {int(now - started)} s")
 
+    baseline_bytes = _download_progress_bytes(folder)
     started_at = time.monotonic()
     last[1] = started_at
     log(f"Descargando {repo} directamente de Hugging Face a la VM "
@@ -957,7 +990,8 @@ def ensure_safetensors(repo, files, download_gib=0):
     payload = {"mode": "snapshot", "repo_id": str(repo), "local_dir": str(folder),
                "allow_patterns": files}
     _run_hf_download_worker(
-        repo, payload, lambda: _download_progress_bytes(folder),
+        repo, payload,
+        lambda: max(0, _download_progress_bytes(folder) - baseline_bytes),
         progress=progress, interval=5.0,
     )
     if not safetensors_cached(folder, files):
@@ -1379,7 +1413,10 @@ def adopt_running_server(cfg, context, output, gpu):
         return None
     ctx_now = _served_context_value(port, api_key, timeout=STATUS_PROPS_TIMEOUT)
     if ctx_now is None:
-        log(f"No se pudo verificar el contexto del servidor en {port} (/props fallo); no se adopta.")
+        # vLLM no implementa /props de llama.cpp: exponer max_model_len en /v1/models.
+        ctx_now = _model_context_value(port, api_key, timeout=STATUS_MODELS_TIMEOUT)
+    if ctx_now is None:
+        log(f"No se pudo verificar el contexto del servidor en {port}; no se adopta.")
         return None
     if context and ctx_now != context:
         log(f"El servidor escuchando en {port} tiene contexto {ctx_now} y se pidio {context}; no se adopta.")
