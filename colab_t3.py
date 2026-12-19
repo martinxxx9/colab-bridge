@@ -50,7 +50,7 @@ try:
 except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None  # type: ignore[assignment]
 
-VERSION = "1.4.9"
+VERSION = "1.5.0"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
