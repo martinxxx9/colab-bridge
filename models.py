@@ -74,26 +74,22 @@ _VISION_ARCHITECTURES = frozenset({
 
 
 def config_vision(config, architecture="", model_type=""):
-    """Vision por config.json (vision_config/vision_tower) o arquitectura VL."""
+    """Vision solo por vision_config/vision_tower o arquitectura VL conocida.
+
+    preprocessor_config.json, processor_config.json o un sufijo generico
+    ForConditionalGeneration (audio, texto, etc.) no declaran vision.
+    """
     config = config if isinstance(config, dict) else {}
     for key in ("vision_config", "vision_tower"):
         if isinstance(config.get(key), dict) or config.get(key):
             return True
-    if config.get("image_token_index") is not None:
-        return True
     text_config = config.get("text_config")
     if isinstance(text_config, dict):
         for key in ("vision_config", "vision_tower"):
             if isinstance(text_config.get(key), dict) or text_config.get(key):
                 return True
     arch = str(architecture or ((config.get("architectures") or [""])[0]) or "").lower()
-    kind = str(model_type or config.get("model_type") or "").lower()
-    if arch in _VISION_ARCHITECTURES:
-        return True
-    if arch.endswith("forconditionalgeneration") and any(
-            tag in arch for tag in ("vl", "vision", "pixtral", "llava", "gemma3", "idefics", "internvl")):
-        return True
-    return any(tag in kind for tag in ("_vl", "vision", "pixtral", "llava"))
+    return arch in _VISION_ARCHITECTURES
 
 
 def _reasoning_profile(repo, name, category, architecture="", model_type="", backend="llamacpp"):
@@ -281,7 +277,7 @@ class Model:
                  "--kv-kib", str(self.kv), "--context-limit", str(self.limit),
                  "--download-gib", str(self.download_gib or self.size),
                  *sampling, *reasoning,
-                 *(["--vision"] if self.vision else []), "--no-mmproj"]
+                 *(["--vision"] if vision and self.vision else []), "--no-mmproj"]
         if self.file_sizes:
             extra += ["--model-sizes", ",".join(str(int(n)) for n in self.file_sizes)]
         if self.file_hashes:
@@ -1159,11 +1155,7 @@ def inspect_repo(repo, data):
         kv = UNKNOWN_KV_KIB
     if gated:
         note = (note + " " if note else "") + _gated_note(gated)
-    vision = bool(
-        config_vision(config, architecture, model_type)
-        or any(tag in (architecture or "").lower()
-               for tag in ("vision", "pixtral", "conditionalgeneration"))
-        or bool({"preprocessor_config.json", "processor_config.json"} & root_names))
+    vision = bool(config_vision(config, architecture, model_type))
     category = normalize_category("Vision" if vision else "General")
     reasoning, parser = _reasoning_profile(repo, repo.split("/")[1], category, architecture,
                                            model_type, backend)

@@ -1080,15 +1080,24 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
         self.assertTrue(good)
         self.assertTrue(all(isinstance(p["messages"][0]["content"], str) for p in capture))
 
-        for mode in ("reasoning-only", "json-not-sse", "no-done", "vision-empty",
-                     "vision-wrong", "vision-negation"):
+        for mode in ("reasoning-only", "json-not-sse", "no-done"):
             srv2 = self._smoke_server(mode=mode)
             self.addCleanup(srv2.close)
             with self.subTest(mode=mode):
                 good, detail = ct.smoke_chat(srv2.base, "secret", "m", timeout=5,
-                                             has_vision=(mode in ("vision-empty", "vision-wrong",
-                                                                  "vision-negation")))
+                                             has_vision=False)
                 self.assertFalse(good, detail)
+        # Un fallo de vision no tumba el chat de texto: degrada con aviso.
+        for mode in ("vision-empty", "vision-wrong", "vision-negation"):
+            srv2 = self._smoke_server(mode=mode)
+            self.addCleanup(srv2.close)
+            with self.subTest(mode=mode):
+                report = {}
+                good, detail = ct.smoke_chat(srv2.base, "secret", "m", timeout=5,
+                                             has_vision=True, vision_report=report)
+                self.assertTrue(good, detail)
+                self.assertFalse(report["ok"])
+                self.assertIn("aviso: vision", detail)
 
     def test_smoke_fork_sampling_uses_root_min_p(self):
         capture = []

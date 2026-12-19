@@ -1946,8 +1946,13 @@ def smoke_vision(base_url, api_key, model_id, timeout=600, backend="llamacpp"):
 
 
 def smoke_chat(base_url, api_key, model_id, timeout=600, backend="llamacpp",
-               has_vision=False):
+               has_vision=False, vision_report=None):
     """Peticion minima (no-stream + SSE + vision si se declara) para validar la inferencia.
+
+    Si el modelo declara vision pero la prueba de imagen falla, se avisa y se
+    continua con el smoke de texto: un fallo de vision degrada la sesion a
+    texto en vez de tumbar `up`. El resultado de vision se puede consultar en
+    `vision_report` (dict opcional con ok/detail).
 
     El timeout es amplio a proposito: la primera inferencia de una VM nueva
     puede tardar minutos mientras CUDA compila PTX para la GPU (JIT); despues
@@ -1959,11 +1964,14 @@ def smoke_chat(base_url, api_key, model_id, timeout=600, backend="llamacpp",
     def remaining():
         return max(1.0, deadline - time.monotonic())
 
+    vision_ok = None
+    vision_detail = ""
     if has_vision:
         vision_ok, vision_detail = smoke_vision(
             base_url, api_key, model_id, timeout=remaining(), backend=backend)
-        if not vision_ok:
-            return False, vision_detail
+        if isinstance(vision_report, dict):
+            vision_report["ok"] = bool(vision_ok)
+            vision_report["detail"] = vision_detail
     url = base_url.rstrip("/") + "/chat/completions"
     payload = {
         "model": model_id,
@@ -1992,7 +2000,11 @@ def smoke_chat(base_url, api_key, model_id, timeout=600, backend="llamacpp",
     report_speed(body)
     elapsed = time.time() - started
     sample = text.replace("\n", " ")[:90]
-    return True, f"{elapsed:.1f}s" + (f"; respuesta: {sample!r}" if sample else "")
+    detail = f"{elapsed:.1f}s" + (f"; respuesta: {sample!r}" if sample else "")
+    if has_vision and not vision_ok:
+        detail += (f"; aviso: vision no disponible ({str(vision_detail)[:200]}); "
+                   "se continua en modo texto")
+    return True, detail
 
 
 def port_in_use(port):
@@ -3714,9 +3726,11 @@ def _cmd_up_locked(args):
     has_vision_contract = bool(state.get("mmproj_file") or state.get("vision"))
     if opts["smoke"]:
         step("Probando una peticion de chat minima (smoke test)...")
+        vision_report = {}
         good, detail = smoke_chat(base_url, opts["api_key"], served_id,
                                   backend=opts.get("backend", "llamacpp"),
-                                  has_vision=has_vision_contract)
+                                  has_vision=has_vision_contract,
+                                  vision_report=vision_report)
         if not good:
             _mark_up_failed(state)
             raise ToolError(
@@ -3726,7 +3740,13 @@ def _cmd_up_locked(args):
                   "o prueba `colab-t3 up --no-smoke` para saltar esta prueba."
             )
         state["chat_ok"]=True
-        state["vision_ok"]=has_vision_contract
+        if has_vision_contract and vision_report.get("ok") is False:
+            state["vision_ok"] = False
+            warn("La prueba de vision fallo ("
+                 + str(vision_report.get("detail") or "sin detalle")
+                 + "); se continua en modo texto sin anunciar vision.")
+        else:
+            state["vision_ok"] = has_vision_contract
         ok("Smoke test correcto (" + detail + ").")
     else:
         state["chat_ok"] = False

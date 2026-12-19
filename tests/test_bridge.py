@@ -524,13 +524,18 @@ class Features(unittest.TestCase):
     def test_connection_details_show_real_limits_and_capabilities(self):
         details = bridge.connection_details({
             "context": 131072, "output": 16384, "mmproj_file": "mmproj.gguf",
-            "tools_ok": True}, "en")
+            "vision_ok": True, "tools_ok": True}, "en")
         self.assertEqual(details["context"], 131072)
         self.assertTrue(details["vision"] and details["tools"])
         self.assertIn("131,072", details["text"])
         self.assertIn("Vision: yes", details["text"])
+        unverified = bridge.connection_details({
+            "context": 32768, "output": 8192, "mmproj_file": "mmproj.gguf",
+            "vision": True, "vision_ok": False}, "en")
+        self.assertFalse(unverified["vision"])
+        self.assertIn("Vision: no", unverified["text"])
         galician = bridge.connection_details({
-            "context": 32768, "output": 8192, "vision": True, "tools_ok": True}, "gl")
+            "context": 32768, "output": 8192, "vision_ok": True, "tools_ok": True}, "gl")
         self.assertIn("Saída máxima: 8,192", galician["text"])
         self.assertIn("Ferramentas: si", galician["text"])
         self.assertIn("Visión: si", galician["text"])
