@@ -495,7 +495,9 @@ class TestLifecycle(unittest.TestCase):
         agent.stop_server.assert_called_once_with(old)
 
     def test_down_cleans_local_state_for_matching_session(self):
-        for session, rc, cleanup in (("other", 0, False), ("current", 1, True), ("current", 0, True)):
+        # rc=0 confirma: limpia. rc=1 pidiendo sesiones que no responde deja
+        # estado/credencial recuperables (no se puede confirmar la parada).
+        for session, rc, cleanup in (("other", 0, False), ("current", 1, False), ("current", 0, True)):
             state = {"session": "current", "active": True, "secure": True, "provider": "colab"}
             vault = mock.Mock()
             with self.subTest(session=session, rc=rc), mock.patch.dict(sys.modules, keyring=vault), \
@@ -506,14 +508,20 @@ class TestLifecycle(unittest.TestCase):
                     mock.patch.object(ct, "stop_local_tunnel") as stop, \
                     mock.patch.object(ct, "save_state") as save:
                 args = ct.build_parser().parse_args(["down", "--session", session])
-                if rc:
-                    self.assertRaises(ct.ToolError, ct.cmd_down, args)
+                if rc or session != "current":
+                    if rc and session == "current":
+                        self.assertRaises(ct.ToolError, ct.cmd_down, args)
+                    else:
+                        ct.cmd_down(args)
                 else:
                     ct.cmd_down(args)
-                self.assertEqual(stop.called, cleanup)
-                self.assertEqual(save.called, cleanup)
-                self.assertEqual(vault.delete_password.called, cleanup)
-                self.assertEqual(state["active"], not cleanup)
+                self.assertEqual(stop.called, cleanup and session == "current")
+                self.assertEqual(save.called, cleanup and session == "current")
+                self.assertEqual(vault.delete_password.called, cleanup and session == "current")
+                if cleanup and session == "current":
+                    self.assertFalse(state["active"])
+                else:
+                    self.assertTrue(state["active"])
 
     def test_configure_persists_only_after_success(self):
         state = {"tunnel_url": "http://localhost", "configured": False}

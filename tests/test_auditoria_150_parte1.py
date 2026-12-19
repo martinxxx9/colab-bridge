@@ -3,6 +3,7 @@
 import importlib.util
 import itertools
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -374,6 +375,123 @@ class TerminationTests(unittest.TestCase):
                 agent.stop_server(state)
         self.assertTrue(agent.STATE_PATH.exists())
         self.assertTrue(agent.API_KEY_FILE.exists())
+
+
+class DownRecoveryTests(unittest.TestCase):
+    def _env(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(home)}))
+        return home
+
+    def _sessions_output(self, session):
+        return f"[{session}] https://example.test | Hardware: A100 | Shape: Standard | Variant: GPU\n"
+
+    def test_unconfirmed_stop_preserves_credential_provider_and_state(self):
+        home = self._env()
+        cfg = home / "opencode.jsonc"
+        cfg.write_text(json.dumps({
+            "providers": {"colab": {"settings": {"apiKey": "secret"}}}
+        }), encoding="utf-8")
+        backup = cfg.with_name(cfg.name + ".colab-t3.bak")
+        backup.write_text("old backup", encoding="utf-8")
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        state_doc = {
+            "session": "s", "secure": True, "credential": "s", "configured": True,
+            "provider": "colab", "opencode_config": str(cfg), "active": True,
+            "tunnel_url": "https://old.trycloudflare.com/v1", "tunnel_mode": "cloudflared",
+            "alias": "m", "resolved_model_id": "m", "display_name": "M", "context": 4096,
+            "output": 2048,
+        }
+        ct.state_path().write_text(json.dumps(state_doc), encoding="utf-8")
+        vault = mock.Mock()
+        vault.get_password.return_value = "secret"
+        args = ct.build_parser().parse_args(["down", "--session", "s", "--remove-config"])
+        with mock.patch.dict(sys.modules, keyring=vault), \
+                mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
+                mock.patch.object(ct, "run_stream", side_effect=[
+                    (124, "Tiempo de espera agotado; comando terminado."),
+                    (0, self._sessions_output("s")),
+                ]), \
+                mock.patch.object(ct, "stop_local_tunnel") as stop, \
+                mock.patch.object(ct, "reload_opencode_service"):
+            with self.assertRaises(ct.ToolError) as error:
+                ct.cmd_down(args)
+        text = str(error.exception)
+        self.assertIn("down", text)
+        self.assertIn("reconnect", text)
+        stop.assert_not_called()
+        vault.delete_password.assert_not_called()
+        vault.set_password.assert_not_called()
+        self.assertIn("colab", json.loads(cfg.read_text(encoding="utf-8"))["providers"])
+        self.assertTrue(backup.exists())
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertTrue(disk["active"])
+        self.assertEqual(disk["credential"], "s")
+        self.assertEqual(disk["tunnel_url"], state_doc["tunnel_url"])
+        self.assertNotIn("api_key", disk)
+
+    def test_unknown_session_state_after_failed_stop_is_unconfirmed(self):
+        home = self._env()
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "active": True, "api_key": "secret",
+            "tunnel_mode": "ssh", "tunnel_url": "http://127.0.0.1:18080/v1",
+        }), encoding="utf-8")
+        args = ct.build_parser().parse_args(["down", "--session", "s"])
+        with mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
+                mock.patch.object(ct, "run_stream", side_effect=[
+                    (1, "network error"),
+                    (1, "sessions unavailable"),
+                ]), \
+                mock.patch.object(ct, "stop_local_tunnel") as stop:
+            with self.assertRaises(ct.ToolError):
+                ct.cmd_down(args)
+        stop.assert_not_called()
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertTrue(disk["active"])
+        self.assertEqual(disk["api_key"], "secret")
+
+    def test_already_gone_session_cleans_local_state(self):
+        self._env()
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "active": True, "api_key": "secret",
+            "secure": False, "tunnel_mode": "ssh", "tunnel_url": "http://127.0.0.1:18080/v1",
+        }), encoding="utf-8")
+        vault = mock.Mock()
+        args = ct.build_parser().parse_args(["down", "--session", "s"])
+        with mock.patch.dict(sys.modules, keyring=vault), \
+                mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
+                mock.patch.object(ct, "run_stream", side_effect=[
+                    (1, "session not found"),
+                    (0, ""),
+                ]), \
+                mock.patch.object(ct, "stop_local_tunnel", return_value=True) as stop:
+            rc = ct.cmd_down(args)
+        self.assertEqual(rc, 0)
+        stop.assert_called_once()
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertFalse(disk["active"])
+        self.assertIsNone(disk.get("tunnel_url"))
+        self.assertIsNone(disk.get("tunnel_pid"))
+
+    def test_missing_colab_client_preserves_recoverable_state(self):
+        self._env()
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "active": True, "api_key": "secret",
+            "tunnel_mode": "cloudflared", "tunnel_url": "https://x.trycloudflare.com/v1",
+        }), encoding="utf-8")
+        args = ct.build_parser().parse_args(["down", "--session", "s"])
+        missing = Path(tempfile.gettempdir()) / "no-existe-colab.exe"
+        with mock.patch.object(ct, "colab_exe", return_value=missing), \
+                mock.patch.object(ct, "stop_local_tunnel") as stop:
+            with self.assertRaises(ct.ToolError):
+                ct.cmd_down(args)
+        stop.assert_not_called()
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertTrue(disk["active"])
+        self.assertEqual(disk["api_key"], "secret")
 
 
 if __name__ == "__main__":

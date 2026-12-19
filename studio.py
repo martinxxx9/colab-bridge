@@ -3520,8 +3520,9 @@ class Studio(QWidget):
                 self._probe_reason, self._probe_job = "after_failure", job
                 self.probe()
             elif job == "down":
-                msg += " " + self.t("The GPU might still be active. Check Status or click Release GPU.",
-                                    "La GPU podría seguir activa. Comprueba Estado o pulsa Liberar GPU.")
+                msg += " " + self.t(
+                    "The GPU might still be active. Retry Release GPU or use Reconnect to recover the connection.",
+                    "La GPU podría seguir activa. Reintenta Liberar GPU o usa Reconectar para recuperar la conexión.")
                 self.error(msg, retry=retry)
             else:
                 self.error(msg, retry=retry)
