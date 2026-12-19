@@ -450,7 +450,7 @@ class DownRecoveryTests(unittest.TestCase):
         self.assertNotIn("api_key", disk)
 
     def test_unknown_session_state_after_failed_stop_is_unconfirmed(self):
-        home = self._env()
+        self._env()
         ct.state_path().parent.mkdir(parents=True, exist_ok=True)
         ct.state_path().write_text(json.dumps({
             "session": "s", "active": True, "api_key": "secret",
