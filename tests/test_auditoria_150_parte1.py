@@ -1,5 +1,6 @@
 """Pruebas offline de la auditoria 1.5.0, parte 1 (seguridad y sesion)."""
 
+import contextlib
 import importlib.util
 import itertools
 import json
@@ -237,6 +238,88 @@ class AdoptionSafetyTests(unittest.TestCase):
                   "--alias", "alias"]
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
             self.assertFalse(agent._looks_like_expected_server(4321, cfg))
+
+    def test_rotate_key_stops_verified_orphan_and_starts_new_server(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        agent.SERVER_LOG = tmp / "server.log"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        agent.MODELS = tmp / "models"
+        model = tmp / "f.gguf"
+        model.write_bytes(b"not a real gguf")
+        identity = {"pid": 4321, "starttime": "7",
+                    "cmdline": "llama-server -m f.gguf --port 8090 --alias alias"}
+        proc = mock.Mock(pid=9999)
+        params = self._params(rotate_key=True, tunnel_mode="ssh", api_key=None)
+        params.pop("api_key", None)
+        with contextlib.ExitStack() as stack:
+            def patch(name, *args, **kwargs):
+                return stack.enter_context(mock.patch.object(agent, name, *args, **kwargs))
+
+            patch("detect_gpu", return_value=self._gpu())
+            patch("resolve_context", return_value=16384)
+            patch("read_json", return_value=None)
+            patch("stop_orphan_cloudflared")
+            patch("port_in_use", side_effect=[True, False])
+            patch("find_listener_pid", return_value=4321)
+            patch("_looks_like_expected_server", return_value=True)
+            patch("process_identity", return_value=identity)
+            terminate = patch("terminate_pid", return_value=agent.TERMINATE_STOPPED)
+            patch("_wait_port_free", return_value=True)
+            patch("find_other_bridge_server_pids", return_value=[])
+            stack.enter_context(mock.patch.object(
+                agent.shutil, "disk_usage", return_value=mock.Mock(free=200 * 1024**3)))
+            patch("ensure_llama", return_value=(tmp / "llama-server", tmp, {}))
+            ensure_model = patch("ensure_model", return_value=model)
+            patch("gguf_command", return_value=["llama-server"])
+            patch("prepare_log")
+            popen = stack.enter_context(mock.patch.object(
+                agent.subprocess, "Popen", return_value=proc))
+            patch("start_log_pump")
+            patch("reap_async")
+            patch("wait_ready", return_value="alias")
+            patch("served_context", return_value=16384)
+            patch("pid_alive", return_value=True)
+            result = agent.action_bootstrap(params)
+        self.assertFalse(result["reused"])
+        terminate.assert_called_once()
+        self.assertEqual(terminate.call_args.args[:2], (4321, "servidor del modelo anterior"))
+        ensure_model.assert_called_once()
+        popen.assert_called_once()
+        disk = json.loads(agent.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(disk["pid"], 9999)
+        self.assertNotEqual(disk["config"]["api_key"], "old-key")
+
+    def test_rotate_key_rejects_unverified_listener_before_download(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        params = self._params(rotate_key=True, tunnel_mode="ssh")
+        params.pop("api_key", None)
+        for looks, identity in ((False, {"pid": 4321}), (True, None)):
+            with self.subTest(looks=looks, identity=identity), \
+                    mock.patch.object(agent, "detect_gpu", return_value=self._gpu()), \
+                    mock.patch.object(agent, "resolve_context", return_value=16384), \
+                    mock.patch.object(agent, "read_json", return_value=None), \
+                    mock.patch.object(agent, "stop_orphan_cloudflared"), \
+                    mock.patch.object(agent, "port_in_use", return_value=True), \
+                    mock.patch.object(agent, "find_listener_pid", return_value=4321), \
+                    mock.patch.object(agent, "_looks_like_expected_server", return_value=looks), \
+                    mock.patch.object(agent, "process_identity", return_value=identity), \
+                    mock.patch.object(agent, "terminate_pid") as terminate, \
+                    mock.patch.object(agent.shutil, "disk_usage",
+                                      side_effect=AssertionError("no debe llegar a descargar")), \
+                    mock.patch.object(agent, "ensure_llama",
+                                      side_effect=AssertionError("no descargar")), \
+                    mock.patch.object(agent, "ensure_model",
+                                      side_effect=AssertionError("no descargar")):
+                with self.assertRaisesRegex(RuntimeError, "no se pudo verificar|no coincide"):
+                    agent.action_bootstrap(params)
+            terminate.assert_not_called()
 
     def test_vllm_bootstrap_writes_api_key_file(self):
         agent = load_agent_module()
@@ -665,6 +748,37 @@ class ReconnectAndCloudflaredTests(unittest.TestCase):
             state, base_url="https://new.trycloudflare.com/v1",
             context=4096, output=2048, served_model_id="m")
 
+    def test_reconnect_retry_after_opencode_failure_updates_same_new_url(self):
+        old_url = "https://old.trycloudflare.com/v1"
+        new_url = "https://new.trycloudflare.com"
+        state = {
+            "active": True, "api_key": "k", "session": "s", "alias": "m",
+            "resolved_model_id": "m", "provider": "colab", "display_name": "M",
+            "context": 4096, "output": 2048, "configured": True,
+            "opencode_config": "C:/tmp/opencode.jsonc",
+            "tunnel_mode": "cloudflared", "tunnel_url": old_url,
+        }
+        with mock.patch.object(ct, "load_state", return_value=state), \
+                mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab")), \
+                mock.patch.object(ct, "get_sessions", return_value={"s": {"hardware": "A100"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(
+                    0, "", {"ok": True, "tunnel_url": new_url})), \
+                mock.patch.object(ct, "wait_endpoint", return_value={"ok": True}), \
+                mock.patch.object(ct, "save_state") as save, \
+                mock.patch.object(ct, "_save_opencode",
+                                  side_effect=[ct.ToolError("llavero bloqueado"), None]) as save_oc:
+            with self.assertRaises(ct.ToolError) as error:
+                ct.cmd_reconnect(type("Args", (), {})())
+            self.assertIn("reconnect", str(error.exception))
+            self.assertEqual(state["tunnel_url"], old_url)
+            save.assert_not_called()
+            rc = ct.cmd_reconnect(type("Args", (), {})())
+        self.assertEqual(rc, 0)
+        self.assertEqual(state["tunnel_url"], new_url + "/v1")
+        self.assertEqual(save_oc.call_count, 2)
+        self.assertEqual(save_oc.call_args.kwargs["base_url"], new_url + "/v1")
+        save.assert_called_once_with(state)
+
     def test_reconnect_legacy_state_without_configured_flag_rewrites_opencode(self):
         state = {
             "active": True, "api_key": "k", "session": "s", "alias": "m",
@@ -703,6 +817,26 @@ class ReconnectAndCloudflaredTests(unittest.TestCase):
                 mock.patch.object(ct, "_save_opencode") as save_opencode:
             ct.cmd_reconnect(type("Args", (), {})())
         save_opencode.assert_not_called()
+
+    def test_wait_url_works_bounds_total_time_to_deadline(self):
+        agent = load_agent_module()
+        clock = [0.0]
+        seen = []
+
+        def fake_url_works(url, key, timeout=12):
+            seen.append(timeout)
+            clock[0] += timeout
+            return False
+
+        with mock.patch.object(agent, "_url_works", side_effect=fake_url_works), \
+                mock.patch.object(agent.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(agent.time, "sleep",
+                                  side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            self.assertFalse(agent._wait_url_works(
+                "https://x.trycloudflare.com", "k", timeout=5, interval=1.5))
+        self.assertLessEqual(clock[0], 5.0001)
+        self.assertTrue(seen)
+        self.assertTrue(all(value <= 5 for value in seen))
 
     def test_cloudflared_rejects_dead_server_before_spawning(self):
         agent = load_agent_module()

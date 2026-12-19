@@ -3834,7 +3834,7 @@ def _refresh_opencode_after_reconnect(state, base_url):
     except Exception as exc:
         raise ToolError(
             f"El tunel se recupero en {base_url}, pero no se pudo actualizar OpenCode: {exc}. "
-            "Ejecuta `colab-t3 configure`.")
+            "Reintenta `colab-t3 reconnect` o ejecuta `colab-t3 configure`.")
 
 
 def cmd_reconnect(args):
@@ -3853,10 +3853,12 @@ def cmd_reconnect(args):
             identity = ensure_ssh_identity(state.get("identity") or None)
             url, pid = open_ssh_tunnel(state, colab, session, Path(identity),
                 state["local_port"], state["remote_port"], state["api_key"], model_id)
-            state.update(tunnel_url=url, tunnel_mode="ssh", tunnel_pid=pid, updated_at=_utc_now())
-            save_state(state)
+            # Refrescar OpenCode antes de persistir la URL nueva: si falla, el
+            # estado conserva old_url y un reconnect posterior lo reintenta.
             if old_url != url:
                 _refresh_opencode_after_reconnect(state, url)
+            state.update(tunnel_url=url, tunnel_mode="ssh", tunnel_pid=pid, updated_at=_utc_now())
+            save_state(state)
             ok("Túnel SSH comprobado.")
             return 0
         rc, out, res = run_remote(
@@ -3881,12 +3883,12 @@ def cmd_reconnect(args):
         if not check["ok"]:
             raise ToolError(
                 f"El túnel Cloudflare no respondió correctamente ({check['detail'] or check['models_status']}).")
+        if old_url != base_url:
+            _refresh_opencode_after_reconnect(state, base_url)
         state.update(tunnel_url=base_url, tunnel_mode="cloudflared", tunnel_pid=None,
                      updated_at=_utc_now())
         state.pop("tunnel_identity", None)
         save_state(state)
-        if old_url != base_url:
-            _refresh_opencode_after_reconnect(state, base_url)
         ok(f"Túnel Cloudflare comprobado: {base_url}")
         return 0
 

@@ -2771,17 +2771,24 @@ def action_bootstrap(params):
         # Si no se adopta, no dejar un cloudflared viejo exponiendo el puerto.
         stop_orphan_cloudflared(port)
         pid = find_listener_pid(port)
-        if params.get("restart") and pid and _looks_like_expected_server(pid, cfg_base):
+        verified_old = (pid and _looks_like_expected_server(pid, cfg_base)
+                        and process_identity(pid) is not None)
+        if verified_old and (params.get("restart") or rotate_key):
             log(f"Parando servidor previo verificado en el puerto {port} (PID {pid})...")
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
+            identity = process_identity(pid)
             result = terminate_pid(pid, "servidor del modelo anterior",
-                                   process_identity(pid), markers, port=port)
+                                   identity, markers, port=port)
             if not terminate_succeeded(result):
                 raise RuntimeError("No se pudo detener el servidor previo verificado; se conserva el estado.")
             if not _wait_port_free(port):
                 raise RuntimeError(
                     f"El puerto remoto {port} sigue ocupado por otro proceso. Usa --remote-port."
                 )
+        elif pid and _looks_like_expected_server(pid, cfg_base) and rotate_key:
+            raise RuntimeError(
+                f"El puerto remoto {port} esta ocupado por un servidor que no se pudo verificar; "
+                "no se rota la clave ni se descarga nada. Usa --remote-port o revisa el proceso.")
         else:
             raise RuntimeError(
                 f"El puerto remoto {port} esta ocupado por un proceso que no coincide con "
@@ -2975,35 +2982,52 @@ def _cloudflared_url():
 def _auth_enforced(base_url, api_key, timeout=6):
     """True solo si /v1/models rechaza sin clave y con una clave falsa (401/403)."""
     base = base_url.rstrip("/")
+    deadline = time.monotonic() + max(0.05, float(timeout))
     fake_key = "colab-t3-invalid-" + secrets.token_hex(12)
     if fake_key == str(api_key or ""):
         fake_key += "x"
-    unauth_status, _ubody, _uraw = http_json(base + "/models", None, timeout=timeout)
-    if unauth_status not in (401, 403):
-        return False
-    bad_key_status, _bbody, _braw = http_json(base + "/models", fake_key, timeout=timeout)
-    return bad_key_status in (401, 403)
+    for key in (None, fake_key):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        status, _body, _raw = http_json(base + "/models", key,
+                                        timeout=max(0.05, remaining))
+        if status not in (401, 403):
+            return False
+    return True
 
 
-def _url_works(root_url, api_key):
+def _url_works(root_url, api_key, timeout=12):
     if not _trusted_url(root_url):
         return False
     base = root_url.rstrip("/") + "/v1"
-    status, _body, _raw = http_json(base + "/models", api_key, timeout=12)
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    status, _body, _raw = http_json(base + "/models", api_key,
+                                    timeout=max(0.05, remaining))
     if status != 200:
         return False
-    return _auth_enforced(base, api_key, timeout=12)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    return _auth_enforced(base, api_key, timeout=remaining)
 
 
 def _wait_url_works(root_url, api_key, timeout=None, interval=1.5):
     """Espera a que el tunel publico sirva /v1/models con auth obligatoria."""
     deadline = time.monotonic() + (CLOUDFLARED_READY_TIMEOUT if timeout is None else timeout)
     while True:
-        if _url_works(root_url, api_key):
-            return True
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return False
-        time.sleep(interval)
+        if _url_works(root_url, api_key, timeout=remaining):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(interval, remaining))
 
 
 def _local_server_ready(port, api_key, alias=""):
