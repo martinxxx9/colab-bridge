@@ -552,11 +552,8 @@ def _try_break_stale_lock(path):
                     claim = None
                 except OSError:
                     pass
-            if claim is not None:
-                try:
-                    claim.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            # Si no se pudo restaurar porque otro proceso creo un lock nuevo,
+            # se conserva el claim en disco en vez de borrar el token ajeno.
 
 
 @contextlib.contextmanager
@@ -1297,8 +1294,10 @@ def smoke_vision(base_url, api_key, model_id, timeout=600, backend="llamacpp"):
     if not isinstance(content, str) or not content.strip():
         return False, "vision: respuesta sin content"
     text = content.strip().lower()
-    if not any(word in text for word in (
-            "red", "rojo", "roja", "vermello", "crimson", "scarlet")):
+    words = re.findall(r"[a-záéíóúüñ]+", text)
+    first = words[0] if words else ""
+    if first not in ("red", "rojo", "roja", "vermello", "vermella",
+                     "crimson", "scarlet"):
         return False, f"vision: la respuesta no identifica el color rojo ({content.strip()[:80]!r})"
     return True, "vision OK"
 
@@ -2466,10 +2465,11 @@ def _cmd_up_locked(args):
         state["orphaned_credentials"] = existing_orphans
     state["gpu_grabbed"] = sessions.get(session, {}).get("hardware") or opts["gpu"]
     if secure_requested:
-        # No guardar aun una clave provisional en el llavero: si el bootstrap
-        # falla no debe quedar una clave que no es la del servidor.
+        # No guardar aun la clave provisional en el llavero ni en claro en
+        # state.json: se conserva el estado secure sin api_key y la referencia
+        # de credencial anterior hasta que el bootstrap devuelva la clave real.
         provisional = dict(state)
-        provisional["secure"] = False
+        provisional.pop("api_key", None)
         save_state(provisional)
     else:
         save_state(state)
@@ -2617,7 +2617,8 @@ def _cmd_up_locked(args):
                 res2.get("config_hash") != state.get("remote_config_hash")):
             save_state(state)
             raise ToolError(
-                "El tunel cloudflared no pertenece a la instancia esperada; no se reutiliza.")
+                "El tunel cloudflared no pertenece a la instancia esperada; no se reutiliza. "
+                "Si reiniciaste la VM, repite con `colab-t3 up --restart`.")
         tunnel_root = res2.get("tunnel_url")
         if not isinstance(tunnel_root, str) or not _is_trycloudflare_url(tunnel_root):
             save_state(state)

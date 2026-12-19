@@ -47,6 +47,8 @@ KNOWN_SECRETS = set()
 # --- Multimotor (espejo de backends.py; test de paridad) ---------------------
 MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
 MISTRAL_FORK_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
+# vLLM 0.35.0: ultima version de PyPI que declara torch==2.14.0 y
+# flashinfer-python==0.7.6.post1 (consultado 2026-12-19).
 VLLM_VERSION = "0.35.0"
 BACKEND_COMPUTE_CAPABILITIES = {"vllm-mistral-fork": ((9, 0), (10, 0), (10, 3))}
 BACKEND_MIN_VRAM_GIB = {"vllm-mistral-fork": 70.0}
@@ -62,11 +64,16 @@ SAFE_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 
 CUDA_FLAVOR = "ubuntu-cuda-12.8-x64"
 CLOUDFLARED_VERSION = "2026.12.2"
+# SHA-256 publicado en el cuerpo de la release oficial de cloudflared
+# (https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2,
+# seccion "SHA256 Checksums"), asset cloudflared-linux-amd64.
 CLOUDFLARED_SHA256 = "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
 CLOUDFLARED_URL = (
     f"https://github.com/cloudflare/cloudflared/releases/download/"
     f"{CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
 )
+# SHA-256 de los assets de la release b13335 de ggml-org/llama.cpp segun el
+# campo "digest" de la API de releases de GitHub (consultado 2026-12-19).
 LLAMA_ASSET_SHA256 = {
     "b13335": {
         "llama-b13335-bin-ubuntu-cuda-12.8-x64.tar.gz":
@@ -273,11 +280,8 @@ def _try_break_stale_lock(path):
                     claim = None
                 except OSError:
                     pass
-            if claim is not None:
-                try:
-                    claim.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            # Si no se pudo restaurar, se deja el claim en disco; borrarlo
+            # destruiria el token de otro proceso.
 
 
 @contextlib.contextmanager
@@ -1167,7 +1171,7 @@ def ensure_vllm(backend):
             bin_hash = sha256_file(bin_path)
         except OSError:
             bin_hash = ""
-    if (bin_path and isinstance(marker_data, dict)
+    if (bin_path and bin_hash and isinstance(marker_data, dict)
             and marker_data.get("backend") == backend
             and marker_data.get("vllm_bin_sha256") == bin_hash
             and (backend != "vllm-mistral-fork"
@@ -1485,7 +1489,9 @@ def action_bootstrap(params):
     old = read_json(STATE_PATH)
     if expected_instance and isinstance(old, dict) and old:
         if str(old.get("instance_id") or "") != str(expected_instance):
-            raise RuntimeError("El servidor remoto no coincide con la instancia esperada.")
+            raise RuntimeError(
+                "El servidor remoto no coincide con la instancia esperada; "
+                "si reiniciaste la VM o el servidor, repite con --restart.")
     if tunnel_mode != "cloudflared" and isinstance(old, dict):
         old_url = old.get("tunnel_url")
         if old.get("cloudflared_pid") or (old_url and _is_trycloudflare_url(old_url)):
@@ -1660,7 +1666,9 @@ def action_cloudflared(params):
     expected_hash = params.get("_expected_config_hash") or params.get("expected_config_hash")
     current_hash = state.get("config_hash") or config_hash(cfg)
     if expected_instance and str(state.get("instance_id") or "") != str(expected_instance):
-        raise RuntimeError("El servidor remoto no coincide con la instancia esperada.")
+        raise RuntimeError(
+            "El servidor remoto no coincide con la instancia esperada; "
+            "si reiniciaste la VM o el servidor, repite con --restart.")
     if expected_hash and str(current_hash) != str(expected_hash):
         raise RuntimeError("La configuracion remota no coincide con la esperada.")
     if expected_hash and state.get("config_hash") != current_hash:

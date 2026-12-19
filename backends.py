@@ -26,6 +26,8 @@ MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
 # fija a la misma referencia versionada; si Mistral publica otra, se actualiza
 # aqui y en remote/agent.py a la vez (hay un test de paridad).
 MISTRAL_FORK_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
+# vLLM 0.35.0: ultima version de PyPI que declara torch==2.14.0 y
+# flashinfer-python==0.7.6.post1 (consultado 2026-12-19).
 VLLM_VERSION = "0.35.0"
 MISTRAL_FORK_REQUIREMENTS = {
     "python": ">=3.11,<3.15",

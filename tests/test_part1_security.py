@@ -947,6 +947,8 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
                     message = {"role": "assistant", "content": ""}
                 elif is_vision and mode == "vision-wrong":
                     message = {"role": "assistant", "content": "blue"}
+                elif is_vision and mode == "vision-negation":
+                    message = {"role": "assistant", "content": "not red, it's blue"}
                 elif mode == "reasoning-only":
                     message = {"role": "assistant", "content": "", "reasoning_content": "thinking"}
                 else:
@@ -977,12 +979,13 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
         self.assertTrue(all(isinstance(p["messages"][0]["content"], str) for p in capture))
 
         for mode in ("reasoning-only", "json-not-sse", "no-done", "vision-empty",
-                     "vision-wrong"):
+                     "vision-wrong", "vision-negation"):
             srv2 = self._smoke_server(mode=mode)
             self.addCleanup(srv2.close)
             with self.subTest(mode=mode):
                 good, detail = ct.smoke_chat(srv2.base, "secret", "m", timeout=5,
-                                             has_vision=(mode in ("vision-empty", "vision-wrong")))
+                                             has_vision=(mode in ("vision-empty", "vision-wrong",
+                                                                  "vision-negation")))
                 self.assertFalse(good, detail)
 
     def test_smoke_fork_sampling_uses_root_min_p(self):
@@ -1135,12 +1138,18 @@ class TestCmdUpSecurityFlow(unittest.TestCase):
 
     def test_secure_bootstrap_failure_does_not_store_placeholder_keyring(self):
         tmp = self._setup_home()
-        cfg, args = self._up_mocks(tmp, None)
+        cfg, _args = self._up_mocks(tmp, None)
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "colab-bridge", "secure": True, "credential": "colab-bridge",
+            "active": True,
+        }), encoding="utf-8")
         args = ct.build_parser().parse_args([
             "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
             "--secure", "--no-smoke", "--no-configure",
         ])
         vault = mock.Mock()
+        vault.get_password.return_value = "old-secret"
         with mock.patch.dict(sys.modules, keyring=vault), \
                 mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
                 mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
@@ -1151,8 +1160,11 @@ class TestCmdUpSecurityFlow(unittest.TestCase):
             with self.assertRaises(ct.ToolError):
                 ct.cmd_up(args)
         vault.set_password.assert_not_called()
+        vault.delete_password.assert_not_called()
         disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
-        self.assertFalse(disk.get("secure"))
+        self.assertTrue(disk.get("secure"))
+        self.assertNotIn("api_key", disk)
+        self.assertEqual(disk.get("credential"), "colab-bridge")
 
     def test_expected_instance_is_sent_for_ssh_reuse(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
