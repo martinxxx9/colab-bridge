@@ -1161,17 +1161,19 @@ class TestStudioPart2(unittest.TestCase):
         self.assertFalse(w.has_gpu())
         self.assertIn("no longer active", w.hint.text())
 
-    def test_status_failures_clear_after_threshold(self):
+    def test_status_failures_with_unknown_session_keep_vm_until_absence_confirmed(self):
         w = self.window(active=True)
         w.result("recover", (self.state.return_value, {"gpu_name": "T4"}, True))
         self.assertEqual(w.page, 2)
-        for _ in range(2):
+        for _ in range(3):
             w.metrics({"generation": w.poll_generation, "page": 2, "status_ok": False,
                        "info": {}, "online": False})
         self.assertEqual(w.page, 2)
         self.assertEqual(w.info.get("gpu_name"), "T4")
+        self.assertTrue(w.has_gpu())
+        # Solo una ausencia confirmada por colab sessions marca la VM perdida.
         w.metrics({"generation": w.poll_generation, "page": 2, "status_ok": False,
-                   "info": {}, "online": False})
+                   "session_exists": False, "info": {}, "online": False})
         self.assertEqual(w.page, 0)
         self.assertIsNone(w.info)
         self.assertFalse(w.has_gpu())

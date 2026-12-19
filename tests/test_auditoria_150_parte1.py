@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import find_spec
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import colab_t3 as ct  # noqa: E402
+
+if find_spec("PySide6"):
+    import studio  # noqa: E402
 
 
 def load_agent_module():
@@ -492,6 +496,131 @@ class DownRecoveryTests(unittest.TestCase):
         disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
         self.assertTrue(disk["active"])
         self.assertEqual(disk["api_key"], "secret")
+
+
+@unittest.skipUnless(find_spec("PySide6"), "PySide6 no instalado")
+class StudioServerDownTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = studio.QApplication.instance() or studio.QApplication([])
+
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, COLAB_T3_HOME=home, BRIDGE_OFFLINE="1"))
+        self.state_return = {
+            "active": True, "tunnel_mode": "ssh", "session": "test",
+            "api_key": "fixture", "display_name": "Test model",
+            "repo": "a/b", "model_file": "b.gguf", "context": 8192,
+            "alias": "m", "resolved_model_id": "m",
+            "tunnel_url": "http://127.0.0.1:18080/v1",
+        }
+        self.state = self.enterContext(mock.patch.object(
+            studio.cli, "load_state", side_effect=lambda *a, **k: self.state_return))
+        self.save_state = self.enterContext(mock.patch.object(studio.cli, "save_state"))
+        self.stop_tunnel = self.enterContext(mock.patch.object(studio.cli, "stop_local_tunnel"))
+        self.enterContext(mock.patch.object(studio.Studio, "poll"))
+        self.enterContext(mock.patch.object(studio.Studio, "background"))
+        self.enterContext(mock.patch.object(studio, "notification_sound"))
+
+    def window(self):
+        w = studio.Studio()
+        w.setAttribute(studio.Qt.WA_DontShowOnScreen)
+        w.show()
+        self.addCleanup(w.hide)
+        self.addCleanup(w.timer.stop)
+        return w
+
+    def recovered(self):
+        w = self.window()
+        info = {"ok": True, "server_running": True, "gpu_name": "T4",
+                "vram_gib": 15, "free_gib": 14, "temperature": 40,
+                "utilization": 0, "model_ids": ["m"]}
+        w.result("recover", (self.state_return, info, True))
+        self.assertEqual(w.page, 2)
+        return w
+
+    def poll_data(self, w, **extra):
+        data = {"generation": w.poll_generation, "page": 2, "status_ok": True,
+                "online": False, "usage_raw": ""}
+        data.update(extra)
+        return data
+
+    def test_persistent_server_down_offers_retry_up_and_keeps_vm_reserved(self):
+        w = self.recovered()
+        down = {"ok": True, "server_running": False, "gpu_name": "T4",
+                "vram_gib": 15, "free_gib": 14, "temperature": 45,
+                "utilization": 0, "model_ids": []}
+        with mock.patch.object(w, "run") as run:
+            for _ in range(2):
+                w.metrics(self.poll_data(w, info=down))
+            self.assertTrue(w.alert.isHidden())
+            self.assertEqual(w.page, 2)
+            w.metrics(self.poll_data(w, info=down))
+            run.assert_not_called()
+        self.assertEqual(w.page, 2)
+        self.assertFalse(w.alert.isHidden())
+        self.assertEqual(w._retry_args, ["up", "--existing"])
+        self.assertTrue(w.pending)
+        self.assertTrue(w.has_gpu())
+        self.assertEqual(w.info.get("gpu_name"), "T4")
+        self.assertIn("stopped", w.server_label.text().lower())
+        with mock.patch.object(w, "run") as run:
+            w.retry_error()
+        run.assert_called_once_with(["up", "--existing"])
+        # Volver a modelos conserva la VM reservada.
+        w.show_page(1)
+        self.assertEqual(w.page, 1)
+        self.assertTrue(w.pending)
+        self.assertTrue(w.has_gpu())
+
+    def test_server_down_clears_when_server_returns(self):
+        w = self.recovered()
+        down = {"ok": True, "server_running": False, "gpu_name": "T4",
+                "vram_gib": 15, "free_gib": 14, "temperature": 45,
+                "utilization": 0}
+        for _ in range(3):
+            w.metrics(self.poll_data(w, info=down))
+        self.assertFalse(w.alert.isHidden())
+        self.assertEqual(w._retry_args, ["up", "--existing"])
+        up = dict(down, server_running=True)
+        w.metrics(self.poll_data(w, info=up, online=True))
+        self.assertTrue(w.alert.isHidden())
+        self.assertEqual(w.server_down_streak, 0)
+        self.assertFalse(w._server_down_notified)
+        self.assertIn("connected", w.server_label.text().lower())
+        self.assertEqual(w.page, 2)
+
+    def test_recover_with_dead_server_shows_recoverable_state(self):
+        w = self.window()
+        info = {"ok": True, "server_running": False, "gpu_name": "T4",
+                "vram_gib": 15, "free_gib": 14, "temperature": 40,
+                "utilization": 0, "model_ids": []}
+        with mock.patch.object(w, "run") as run:
+            w.result("recover", (self.state_return, info, False))
+            run.assert_not_called()
+        self.assertEqual(w.page, 2)
+        self.assertFalse(w.alert.isHidden())
+        self.assertEqual(w._retry_args, ["up", "--existing"])
+        self.assertTrue(w.pending)
+        self.assertEqual(w.info.get("gpu_name"), "T4")
+
+    def test_transient_status_failure_does_not_mark_vm_lost(self):
+        w = self.recovered()
+        for i in range(4):
+            data = self.poll_data(w, status_ok=False, online=True, info={})
+            if i >= 1:
+                data["session_exists"] = True
+            w.metrics(data)
+        self.assertEqual(w.page, 2)
+        self.assertEqual(w.info.get("gpu_name"), "T4")
+        self.stop_tunnel.assert_not_called()
+        self.save_state.assert_not_called()
+        # Ausencia confirmada: solo entonces se limpia la VM.
+        w.metrics(self.poll_data(w, status_ok=False, online=False, info={},
+                                 session_exists=False))
+        self.assertEqual(w.page, 0)
+        self.assertIsNone(w.info)
+        self.assertFalse(w.has_gpu())
 
 
 if __name__ == "__main__":
