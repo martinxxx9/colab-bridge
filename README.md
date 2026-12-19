@@ -99,7 +99,7 @@ Select **OpenCode**. After installation, click **Open OpenCode**, choose your pr
 
 #### Cline, Continue, and Open WebUI
 
-These profiles show the steps to configure each client manually. Cline uses OpenAI Compatible. In Continue use the `openai` provider with `apiBase`, `apiKey`, and `model`. In Open WebUI configure a local OpenAI connection. From a container, localhost may point to the container itself. Avoid exposing the tunnel to the Internet.
+These profiles show the steps to configure each client manually. Cline uses OpenAI Compatible. In Continue use the `openai` provider with `apiBase`, `apiKey`, and `model`. In Open WebUI configure a local OpenAI connection. From a container, localhost may point to the container itself. Avoid exposing the tunnel to the Internet. The endpoint is chat-only: `/v1/embeddings` is not served, so Open WebUI RAG embeddings will not work.
 
 #### OpenAI-compatible API
 
@@ -137,7 +137,7 @@ GPU capacity requests repeat in rounds starting at 60–90 seconds (60 s base pl
 
 **Options** gives access to **Status**, **Logs**, **Configure OpenCode**, **Diagnostics**, and **Prepare**; direct CLI actions are disabled while a job is running, and **Configure OpenCode** is disabled in API mode. It also lets you toggle **Dark theme**, **Release GPU on close**, **Notify when GPU is found**, **Reconnect SSH**, **Check for updates on launch**, and **Refresh catalog on launch**; choose **English**, **Español**, or **Galego** under **Language**; and run **Refresh catalog now** or **Check for updates now**. **Release GPU on close** requires a normal close with a detected session. If a task is running, cancel it and then confirm shutdown. A computer lock or forced close can leave the session active.
 
-**View activity** opens the **CLI ACTIVITY** console with a dark background, monospaced text, line-type colors (steps, confirmations, and errors), and **Copy** and **Clear** buttons. The console can be shown or hidden without losing its contents and is the recommended way to review what the program is doing.
+**View activity** opens the **CLI ACTIVITY** console with a dark background, monospaced text, line-type colors (steps, confirmations, and errors), and **Copy** and **Clear** buttons. The console can be shown or hidden without losing its contents and is the recommended way to review what the program is doing. The CLI activity log itself is intentionally kept in Spanish; the interface controls and status messages are translated.
 
 On startup, GitHub is queried to update the catalog and check for new versions. The local catalog is kept if the connection fails. On Windows, accepting an update downloads and verifies the ZIP, installs it side-by-side in the versioned Programs folder, updates Colab Bridge shortcuts, and restarts the app. Temporary files are removed automatically. On Linux and macOS it checks the new version on GitHub. You can disable both launch checks in **Options**.
 
@@ -268,7 +268,7 @@ Selecciona **OpenCode**. Tras la instalación, pulsa **Abrir OpenCode**, elige t
 
 #### Cline, Continue y Open WebUI
 
-Estos perfiles muestran los pasos para configurar cada cliente manualmente. Cline usa OpenAI Compatible. En Continue usa el proveedor `openai` con `apiBase`, `apiKey` y `model`. En Open WebUI configura una conexión OpenAI local. Desde un contenedor, localhost puede apuntar al propio contenedor. Evita exponer el túnel a Internet.
+Estos perfiles muestran los pasos para configurar cada cliente manualmente. Cline usa OpenAI Compatible. En Continue usa el proveedor `openai` con `apiBase`, `apiKey` y `model`. En Open WebUI configura una conexión OpenAI local. Desde un contenedor, localhost puede apuntar al propio contenedor. Evita exponer el túnel a Internet. El endpoint es solo de chat: no se sirve `/v1/embeddings`, así que el RAG con embeddings de Open WebUI no funcionará.
 
 #### API compatible con OpenAI
 
@@ -306,7 +306,7 @@ Las peticiones de capacidad de GPU se repiten en rondas que empiezan en 60–90 
 
 **Opciones** da acceso a **Estado**, **Registros**, **Configurar OpenCode**, **Diagnóstico** y **Preparar**; las acciones directas de la CLI se desactivan mientras hay una tarea en curso y **Configurar OpenCode** se desactiva en modo API. También permite activar o desactivar **Tema oscuro**, **Liberar GPU al cerrar**, **Avisar al encontrar GPU**, **Reconectar SSH**, **Buscar versiones al abrir** y **Actualizar catálogo al abrir**; elegir **English**, **Español** o **Galego** en **Idioma**; y ejecutar **Actualizar catálogo ahora** o **Buscar actualizaciones ahora**. **Liberar GPU al cerrar** requiere un cierre normal con una sesión detectada. Si hay una tarea en curso, cancélala y confirma la parada. Bloquear el equipo o forzar el cierre puede dejar la sesión activa.
 
-**Ver actividad** abre la consola **CLI ACTIVITY** con fondo oscuro, texto monoespaciado, colores por tipo de línea (pasos, confirmaciones y errores) y botones **Copiar** y **Limpiar**. La consola se puede mostrar u ocultar sin perder su contenido y es la forma recomendada de revisar lo que hace el programa.
+**Ver actividad** abre la consola **CLI ACTIVITY** con fondo oscuro, texto monoespaciado, colores por tipo de línea (pasos, confirmaciones y errores) y botones **Copiar** y **Limpiar**. La consola se puede mostrar u ocultar sin perder su contenido y es la forma recomendada de revisar lo que hace el programa. El registro de actividad del CLI se mantiene deliberadamente en español; los controles y mensajes de estado de la interfaz sí se traducen.
 
 Al iniciar se consulta GitHub para actualizar el catálogo y buscar versiones nuevas. Si falla la conexión se conserva el catálogo local. En Windows, al aceptar una actualización se descarga y verifica el ZIP, se instala en paralelo en la carpeta versionada de Programs, se actualizan los accesos directos de Colab Bridge y se reinicia la aplicación. Los archivos temporales se eliminan automáticamente. En Linux y macOS se comprueba la nueva versión en GitHub. Puedes desactivar ambas comprobaciones al iniciar en **Opciones**.
 
