@@ -1,9 +1,13 @@
 """Pruebas offline de la parte 3 de la auditoría 1.5.0 (API, visión y rendimiento)."""
+import contextlib
+import hashlib
 import importlib.util
 import json
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import colab_t3 as cli
@@ -164,6 +168,102 @@ class DownloadProgressAuditTests(unittest.TestCase):
         self.assertGreaterEqual(seen["gguf"][1], 1024 * 1024)
         self.assertEqual(seen["snapshot"][0], 0)
         self.assertEqual(seen["snapshot"][1], 2 * 1024 * 1024)
+
+
+class HashAndHeartbeatAuditTests(unittest.TestCase):
+    def test_cache_check_does_not_hash_twice_and_heartbeats_hashing(self):
+        agent = load_agent()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.MODELS = tmp / "models"
+        folder = agent.MODELS / "org" / "model"
+        folder.mkdir(parents=True)
+        payload = b"x" * (2 * 1024 * 1024)
+        (folder / "a.safetensors").write_bytes(payload)
+        files = ["a.safetensors"]
+        sizes = [len(payload)]
+        hashes = [hashlib.sha256(payload).hexdigest()]
+        labels = []
+
+        class RecordingHeartbeat:
+            def __init__(self, label, interval=20):
+                labels.append(label)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(agent, "Heartbeat", RecordingHeartbeat), \
+                mock.patch.object(agent, "_sha256_file", wraps=agent._sha256_file) as digest:
+            self.assertTrue(agent.safetensors_cached(folder, files, sizes, hashes))
+            self.assertEqual(digest.call_count, 1)
+            self.assertTrue(any("SHA-256" in label for label in labels))
+            hub = types.ModuleType("huggingface_hub")
+            hub.snapshot_download = mock.Mock(side_effect=AssertionError("no descargar"))
+            agent.ensure_hf_hub = lambda: hub
+            # bootstrap ya verifico la cache: no se vuelve a hashear antes de reutilizarla.
+            self.assertEqual(agent.ensure_safetensors(
+                "org/model", files, 0.01, sizes, hashes,
+                verified=True, cache_checked=True), folder)
+            self.assertEqual(digest.call_count, 1)
+            hub.snapshot_download.assert_not_called()
+            # Llamada directa con cache valida: un solo hash y reutiliza.
+            self.assertEqual(agent.ensure_safetensors(
+                "org/model", files, 0.01, sizes, hashes), folder)
+            self.assertEqual(digest.call_count, 2)
+            hub.snapshot_download.assert_not_called()
+
+    def test_ensure_llama_heartbeats_hash_and_extraction(self):
+        agent = load_agent()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        labels = []
+        tar_timeouts = []
+
+        class RecordingHeartbeat:
+            def __init__(self, label, interval=20):
+                labels.append(label)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        hashes = {}
+        for filename, _label in agent.llama_assets("testp3"):
+            content = filename.encode("ascii")
+            hashes[filename] = hashlib.sha256(content).hexdigest()
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "curl":
+                archive = Path(cmd[-2])
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                archive.write_bytes((Path(tmp) / "assets" / archive.name).read_bytes())
+            elif cmd[0] == "tar":
+                tar_timeouts.append(kwargs.get("timeout"))
+                (Path(cmd[-1]) / "llama-server").touch()
+
+        assets = Path(tmp) / "assets"
+        assets.mkdir()
+        for filename in hashes:
+            (assets / filename).write_bytes(filename.encode("ascii"))
+        agent.LLAMA_ASSET_SHA256["testp3"] = hashes
+        self.addCleanup(lambda: agent.LLAMA_ASSET_SHA256.pop("testp3", None))
+        agent.WORK = tmp / "work"
+        agent.DOWNLOADS = tmp / "downloads"
+        agent.run = fake_run
+        agent.validate_llama = mock.Mock()
+        with mock.patch.object(agent, "Heartbeat", RecordingHeartbeat):
+            agent.ensure_llama("testp3")
+        self.assertTrue(any("SHA-256" in label for label in labels), labels)
+        self.assertTrue(any("Extrayendo" in label for label in labels), labels)
+        self.assertEqual(len(tar_timeouts), 2)
+        self.assertTrue(all(value is None or value > 300 for value in tar_timeouts))
+
+    def test_cmd_login_has_timeout_and_idle_watchdog(self):
+        with mock.patch.object(cli, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(cli, "colab_command", return_value=["colab.exe", "sessions"]), \
+                mock.patch.object(cli, "run_stream", return_value=(0, "")) as run:
+            self.assertEqual(cli.cmd_login(SimpleNamespace()), 0)
+        self.assertEqual(run.call_args.kwargs.get("timeout"), cli.SESSION_TIMEOUT)
+        self.assertEqual(run.call_args.kwargs.get("idle_timeout"), cli.SESSION_TIMEOUT)
 
 
 if __name__ == "__main__":

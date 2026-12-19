@@ -3236,7 +3236,8 @@ def cmd_setup(args):
 def cmd_login(args):
     colab = ensure_colab_cli()
     step("Iniciando sesion en Colab (si ya tienes token, se reutiliza)...")
-    rc, out = run_stream(colab_command(colab, "sessions"), env=colab_env(), echo=True)
+    rc, out = run_stream(colab_command(colab, "sessions"), env=colab_env(), echo=True,
+                         timeout=SESSION_TIMEOUT, idle_timeout=SESSION_TIMEOUT)
     if rc != 0:
         raise ToolError("No se pudo completar el inicio de sesion en Colab.")
     ok("Sesion de Colab lista.")

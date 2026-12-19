@@ -1509,7 +1509,8 @@ def _extract_llama(tag_dir, archives):
     try:
         for archive, filename in archives:
             log(f"Extrayendo {filename}...")
-            run(["tar", "-xzf", str(archive), "-C", temp_dir], timeout=300)
+            with Heartbeat(f"Extrayendo {filename}"):
+                run(["tar", "-xzf", str(archive), "-C", temp_dir], timeout=1200)
         if find_llama_server(temp_dir) is None:
             raise RuntimeError("No se encontro llama-server tras extraer.")
         if tag_dir.exists() or tag_dir.is_symlink():
@@ -1565,7 +1566,8 @@ def ensure_llama(tag):
         archive_ok = False
         if archive.is_file() and not archive.is_symlink():
             try:
-                archive_ok = sha256_file(archive).lower() == expected_hash.lower()
+                with Heartbeat(f"Comprobando SHA-256 de {filename}"):
+                    archive_ok = sha256_file(archive).lower() == expected_hash.lower()
             except OSError:
                 archive_ok = False
         if not archive_ok:
@@ -1584,7 +1586,8 @@ def ensure_llama(tag):
                 raise RuntimeError(
                     f"No se pudo descargar {filename} del release {tag} de llama.cpp: {exc}"
                 )
-            actual_hash = sha256_file(archive).lower()
+            with Heartbeat(f"Comprobando SHA-256 de {filename}"):
+                actual_hash = sha256_file(archive).lower()
             if actual_hash != expected_hash.lower():
                 try:
                     archive.unlink()
@@ -1728,46 +1731,57 @@ def safetensors_cached(folder, files, sizes=None, hashes=None):
     folder = Path(folder)
     files = [str(f) for f in files or []]
     sizes, hashes = _normalize_expected(files, sizes, hashes)
-    for index, filename in enumerate(files):
-        path = folder / filename
-        if not path.is_file():
-            return False
-        try:
-            actual = path.stat().st_size
-        except OSError:
-            return False
-        if actual <= 0:
-            return False
-        if sizes:
-            if actual != sizes[index]:
+    needs_hash = bool(hashes and any(hashes))
+    with (Heartbeat("Comprobando SHA-256 de Safetensors")
+          if needs_hash else contextlib.nullcontext()):
+        for index, filename in enumerate(files):
+            path = folder / filename
+            if not path.is_file():
                 return False
-        elif filename.lower().endswith(".safetensors") and actual < 1024 * 1024:
-            return False
-        if hashes and hashes[index]:
             try:
-                if _sha256_file(path) != hashes[index]:
-                    return False
+                actual = path.stat().st_size
             except OSError:
                 return False
+            if actual <= 0:
+                return False
+            if sizes:
+                if actual != sizes[index]:
+                    return False
+            elif filename.lower().endswith(".safetensors") and actual < 1024 * 1024:
+                return False
+            if needs_hash and hashes[index]:
+                try:
+                    if _sha256_file(path) != hashes[index]:
+                        return False
+                except OSError:
+                    return False
     return True
 
 
-def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, verified=False):
+def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, verified=False,
+                       cache_checked=False):
     """Descarga HF -> VM (nunca via PC local), con reanudacion y progreso.
 
     Solo los archivos necesarios (allow_patterns); si ya estan completos en
-    la VM o en Drive se reutilizan sin descargar duplicados.
+    la VM o en Drive se reutilizan sin descargar duplicados. Con
+    `cache_checked=True` el llamador ya verifico la cache (y su hash): no se
+    hashea dos veces seguidas antes de descargar.
     """
     repo = validate_repo(repo)
     files = validate_model_files(files)
     sizes, hashes = _normalize_expected(files, sizes, hashes)
     folder = MODELS / str(repo)
-    if verified and safetensors_cached(folder, files, sizes):
-        log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
-        return folder
-    if safetensors_cached(folder, files, sizes, hashes):
-        log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
-        return folder
+    if cache_checked:
+        if verified:
+            log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
+            return folder
+    else:
+        if verified and safetensors_cached(folder, files, sizes):
+            log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
+            return folder
+        if safetensors_cached(folder, files, sizes, hashes):
+            log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
+            return folder
     hub = ensure_hf_hub()
     try:
         hub.utils.disable_progress_bars()
@@ -3161,7 +3175,7 @@ def action_bootstrap(params):
         model_path = ensure_safetensors(params["repo"], cfg.get("model_files") or [],
                                         params.get("download_gib"),
                                         model_sizes, model_hashes,
-                                        verified=model_cached)
+                                        verified=model_cached, cache_checked=True)
         tag_dir, env = WORK, engine_env()
         env["VLLM_API_KEY"] = api_key
         cmd = serve_command(backend, model_path, alias, port, api_key, context,
