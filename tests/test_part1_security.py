@@ -1,0 +1,950 @@
+"""Pruebas offline de la parte 1: seguridad, credenciales y red."""
+
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import re
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import backends  # noqa: E402
+import colab_t3 as ct  # noqa: E402
+
+
+def load_agent_module():
+    spec = importlib.util.spec_from_file_location("part1_agent", ROOT / "remote" / "agent.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def make_png_1x1():
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    raw = b"\x00\xff\x00\x00"
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b""))
+
+
+class _Server:
+    def __init__(self, handler_cls):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base(self):
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TestValidationAndLocks(unittest.TestCase):
+    def parse(self, argv, cfg):
+        return ct.build_parser().parse_args(["up", "--opencode-config", cfg] + argv)
+
+    def test_local_input_validation_rejects_paths_and_unpinned_tags(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = str(tmp / "opencode.jsonc")
+        bad = [
+            ["--repo", "../../etc"],
+            ["--repo", "org/../x"],
+            ["--repo", "org/x/extra"],
+            ["--quant", "Q4/../x"],
+            ["--model-file", "../../x.gguf"],
+            ["--model-file", "/abs.gguf"],
+            ["--model-file", "model.py"],
+            ["--mmproj-file", "../mm.gguf"],
+            ["--llama-tag", "../../b13335"],
+            ["--llama-tag", "b99999"],
+        ]
+        for extra in bad:
+            with self.subTest(extra=extra), self.assertRaises(ct.ToolError):
+                ct.resolve_up_options(self.parse(extra, cfg), {})
+        ok = ct.resolve_up_options(self.parse([], cfg), {})
+        self.assertEqual(ok["repo"], ct.DEFAULT_REPO)
+        self.assertEqual(ok["llama_tag"], "b13335")
+
+    def test_agent_validates_ranges_and_empty_api_key(self):
+        agent = load_agent_module()
+        valid = {
+            "format": "gguf", "backend": "llamacpp", "repo": "org/model",
+            "model_file": "model.gguf", "mmproj_file": "", "alias": "model",
+            "context": 4096, "output": 1024, "port": 8090, "llama_tag": "b13335",
+        }
+        agent.validate_bootstrap_params(valid)
+        cases = [
+            dict(valid, context=-5), dict(valid, output=-1),
+            dict(valid, port=0), dict(valid, api_key=""),
+            dict(valid, api_key="bad key"), dict(valid, repo="../x"),
+            dict(valid, model_file="../x.gguf"), dict(valid, alias="../x"),
+            dict(valid, llama_tag="b99999"),
+        ]
+        for case in cases:
+            with self.subTest(case=case), self.assertRaises(RuntimeError):
+                agent.validate_bootstrap_params(case)
+        with self.assertRaises(RuntimeError):
+            agent.resolve_context({"model_file": "m.gguf", "context": -5}, {"vram_mib": 81920})
+        with self.assertRaises(RuntimeError):
+            agent.resolve_output(-1, 4096)
+
+    def test_tail_file_and_action_logs_bound_lines_and_redact(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        server_log = tmp / "server.log"
+        tunnel_log = tmp / "cloudflared.log"
+        state_path = tmp / "server.json"
+        lines = [f"line-{i} SECRETKEY https://abc.trycloudflare.com" for i in range(8)]
+        server_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tunnel_log.write_text("cloudflared https://abc.trycloudflare.com SECRETKEY\n", encoding="utf-8")
+        state_path.write_text(json.dumps({
+            "config": {"api_key": "SECRETKEY"}, "tunnel_url": "https://abc.trycloudflare.com"
+        }), encoding="utf-8")
+        agent.STATE_PATH = state_path
+        agent.SERVER_LOG = server_log
+        agent.TUNNEL_LOG = tunnel_log
+        agent.KNOWN_SECRETS.clear()
+        self.addCleanup(agent.KNOWN_SECRETS.clear)
+        self.assertEqual(agent.tail_file(server_log, -100), lines[-1])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = agent.action_logs({"lines": -50})
+        text = out.getvalue()
+        self.assertEqual(result["lines"], 1)
+        self.assertIn("line-7", text)
+        self.assertNotIn("line-0", text)
+        self.assertNotIn("SECRETKEY", text)
+        self.assertNotIn("trycloudflare", text)
+
+    def test_http_json_limits_size_time_and_trusted_hosts(self):
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen.append(self.path)
+                if self.path == "/v1/big":
+                    body = b"x" * (5 * 1024 * 1024)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/v1/slow":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "10")
+                    self.end_headers()
+                    time.sleep(1.5)
+                    try:
+                        self.wfile.write(b"0123456789")
+                    except OSError:
+                        pass
+                elif self.path == "/v1/evil-redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.example/v1/models")
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = _Server(Handler)
+        self.addCleanup(srv.close)
+        agent = load_agent_module()
+        for client in (ct, agent):
+            with self.subTest(client=client.__name__):
+                status, _body, raw = client.http_json(srv.base + "/big", "secret", timeout=3)
+                self.assertIsNone(status)
+                self.assertIn("demasiado grande", raw)
+                started = time.monotonic()
+                status, _body, raw = client.http_json(srv.base + "/slow", "secret", timeout=0.3)
+                self.assertIsNone(status)
+                self.assertLess(time.monotonic() - started, 1.2)
+                status, _body, raw = client.http_json("https://evil.example/v1/models",
+                                                      "secret", timeout=1)
+                self.assertIsNone(status)
+                self.assertIn("no permitido", raw)
+                status, _body, _raw = client.http_json(srv.base + "/evil-redirect",
+                                                       "secret", timeout=2)
+                self.assertNotEqual(status, 200)
+        self.assertNotIn("/v1/evil-redirect", [p for p in seen if p.startswith("https")])
+        self.assertFalse(ct.check_endpoint("https://evil.example/v1", "secret")["ok"])
+
+    def test_file_lock_is_exclusive_and_reentrant(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lock = tmp / "x.lock"
+        errors = []
+        with ct.file_lock(lock, timeout=1):
+            with ct.file_lock(lock, timeout=1):
+                pass
+
+            def contender():
+                try:
+                    with ct.file_lock(lock, timeout=0.2):
+                        errors.append("acquired")
+                except ct.ToolError:
+                    errors.append("busy")
+
+            thread = threading.Thread(target=contender)
+            thread.start()
+            thread.join(timeout=2)
+            self.assertEqual(errors, ["busy"])
+        thread = threading.Thread(target=contender)
+        thread.start()
+        thread.join(timeout=2)
+        self.assertEqual(errors[-1], "acquired")
+        self.assertFalse(lock.exists())
+
+    def test_concurrent_opencode_updates_do_not_lose_providers(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text(json.dumps({"providers": {}}), encoding="utf-8")
+        barrier = threading.Barrier(3)
+        errors = []
+
+        def worker(name):
+            barrier.wait()
+            try:
+                for _ in range(5):
+                    ct.update_opencode_provider(cfg, name, {"name": name})
+            except Exception as exc:  # pragma: no cover - failure detail
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(name,)) for name in ("a", "b")]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        doc = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertIn("a", doc["providers"])
+        self.assertIn("b", doc["providers"])
+        self.assertFalse((tmp / "opencode.jsonc.lock").exists())
+
+    def test_replace_json_preserves_symlink(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target = tmp / "real.json"
+        link = tmp / "link.json"
+        target.write_text("{}", encoding="utf-8")
+        try:
+            link.symlink_to(target)
+        except OSError:
+            self.skipTest("symlinks not available")
+        ct._replace_json(link, {"a": 1})
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"a": 1})
+
+
+class TestCredentialsAndOpenCode(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="colab-t3-p1-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.home, ignore_errors=True))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def fake_keyring(self, get=None, delete_error=None, set_error=None):
+        vault = mock.Mock()
+        if isinstance(get, Exception):
+            vault.get_password.side_effect = get
+        else:
+            vault.get_password.return_value = get
+        if delete_error:
+            vault.delete_password.side_effect = delete_error
+        if set_error:
+            vault.set_password.side_effect = set_error
+        return vault
+
+    def test_load_state_prefers_plaintext_and_removes_stale_keyring(self):
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "api_key": "plain-new", "credential": "old", "secure": False,
+        }), encoding="utf-8")
+        vault = self.fake_keyring(get="old-keyring")
+        with mock.patch.dict(sys.modules, keyring=vault):
+            state = ct.load_state()
+        self.assertEqual(state["api_key"], "plain-new")
+        self.assertNotIn("credential", state)
+        vault.delete_password.assert_called_once_with("Colab Bridge", "old")
+        # Si el borrado falla, la clave en claro sigue ganando y se avisa.
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "api_key": "plain-new", "credential": "old", "secure": False,
+        }), encoding="utf-8")
+        vault = self.fake_keyring(get="old-keyring", delete_error=RuntimeError("locked"))
+        with mock.patch.dict(sys.modules, keyring=vault):
+            state = ct.load_state()
+        self.assertEqual(state["api_key"], "plain-new")
+        self.assertIn("credential_error", state)
+
+    def test_save_state_nonsecure_clears_stale_credential(self):
+        vault = self.fake_keyring()
+        with mock.patch.dict(sys.modules, keyring=vault):
+            ct.save_state({"session": "s", "api_key": "new", "credential": "old",
+                           "secure": False})
+        vault.delete_password.assert_called_once_with("Colab Bridge", "old")
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(disk["api_key"], "new")
+        self.assertNotIn("credential", disk)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(ct.state_path().stat().st_mode), 0o600)
+
+    def test_load_state_distinguishes_keyring_error_from_missing(self):
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "credential": "s", "secure": True,
+        }), encoding="utf-8")
+        vault = self.fake_keyring(get=RuntimeError("locked"))
+        with mock.patch.dict(sys.modules, keyring=vault):
+            state = ct.load_state()
+        self.assertIsNone(state["api_key"])
+        self.assertIn("credential_error", state)
+        self.assertFalse(state.get("credential_missing"))
+        vault = self.fake_keyring(get=None)
+        with mock.patch.dict(sys.modules, keyring=vault):
+            state = ct.load_state()
+        self.assertIsNone(state["api_key"])
+        self.assertTrue(state.get("credential_missing"))
+        self.assertIn("credential_error", state)
+
+    def test_cmd_down_preserves_reference_if_keyring_delete_fails(self):
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "secure": True, "credential": "s",
+            "active": True, "provider": "colab",
+        }), encoding="utf-8")
+        vault = self.fake_keyring(get="secret", delete_error=RuntimeError("locked"))
+        args = ct.build_parser().parse_args(["down", "--session", "s"])
+        with mock.patch.dict(sys.modules, keyring=vault), \
+                mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
+                mock.patch.object(ct, "run_stream", return_value=(0, "")), \
+                mock.patch.object(ct, "stop_local_tunnel", return_value=True):
+            ct.cmd_down(args)
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(disk.get("credential"), "s")
+        self.assertNotIn("api_key", disk)
+        vault.delete_password.assert_called_once_with("Colab Bridge", "s")
+
+    def test_cmd_down_secure_removes_provider_and_backup(self):
+        cfg = self.home / "opencode.jsonc"
+        cfg.write_text(json.dumps({
+            "providers": {"colab": {"settings": {"apiKey": "secret"}}}
+        }), encoding="utf-8")
+        backup = cfg.with_name(cfg.name + ".colab-t3.bak")
+        backup.write_text("old backup with secret", encoding="utf-8")
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "secure": True, "credential": "s", "configured": True,
+            "provider": "colab", "opencode_config": str(cfg), "active": True,
+        }), encoding="utf-8")
+        vault = self.fake_keyring(get="secret")
+        args = ct.build_parser().parse_args(["down", "--session", "s"])
+        with mock.patch.dict(sys.modules, keyring=vault), \
+                mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
+                mock.patch.object(ct, "run_stream", return_value=(0, "")), \
+                mock.patch.object(ct, "stop_local_tunnel", return_value=True), \
+                mock.patch.object(ct, "reload_opencode_service"):
+            ct.cmd_down(args)
+        self.assertNotIn("colab", json.loads(cfg.read_text(encoding="utf-8"))["providers"])
+        self.assertFalse(backup.exists())
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertNotIn("credential", disk)
+        vault.delete_password.assert_called_once_with("Colab Bridge", "s")
+
+    def test_delete_opencode_provider_without_backup_removes_old_backup(self):
+        cfg = self.home / "opencode.jsonc"
+        cfg.write_text(json.dumps({"providers": {"p": {"name": "p"}}}), encoding="utf-8")
+        backup = cfg.with_name(cfg.name + ".colab-t3.bak")
+        backup.write_text("secret backup", encoding="utf-8")
+        changed, returned = ct.update_opencode_provider(cfg, "p", None, backup_enabled=False)
+        self.assertTrue(changed)
+        self.assertIsNone(returned)
+        self.assertFalse(backup.exists())
+
+    def test_load_opencode_doc_permission_error_is_tool_error(self):
+        cfg = self.home / "opencode.jsonc"
+        cfg.write_text("{}", encoding="utf-8")
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            with self.assertRaises(ct.ToolError):
+                ct.load_opencode_doc(cfg)
+
+    def test_default_opencode_config_honours_open_code_env(self):
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "xdg")}, clear=True):
+            self.assertEqual(ct.default_opencode_config(), self.home / "xdg" / "opencode" / "opencode.jsonc")
+        with mock.patch.dict(os.environ, {"OPENCODE_CONFIG": str(self.home / "custom.json")}, clear=True):
+            self.assertEqual(ct.default_opencode_config(), self.home / "custom.json")
+        with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": str(self.home / "dir")}, clear=True):
+            self.assertEqual(ct.default_opencode_config(), self.home / "dir" / "opencode.jsonc")
+
+    def test_saved_opencode_path_is_revalidated(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = ct.build_parser().parse_args(["up"])
+        good = tmp / "saved.jsonc"
+        good.write_text("{}", encoding="utf-8")
+        opts = ct.resolve_up_options(args, {"session": "colab-bridge",
+                                            "opencode_config": str(good)})
+        self.assertEqual(opts["opencode_config"], str(good))
+        args2 = ct.build_parser().parse_args(["up"])
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "missing-root")}, clear=True):
+            opts2 = ct.resolve_up_options(args2, {
+                "session": "colab-bridge",
+                "opencode_config": str(tmp / "gone" / "opencode.json"),
+            })
+        self.assertEqual(opts2["opencode_config"],
+                         str(tmp / "missing-root" / "opencode" / "opencode.jsonc"))
+
+    def test_ssh_identity_validation_and_fallback(self):
+        ssh_dir = self.home / ".ssh"
+        ssh_dir.mkdir()
+        key = ssh_dir / "id_ed25519"
+        key.write_text("private", encoding="utf-8")
+        with mock.patch.object(Path, "home", return_value=self.home), \
+                mock.patch.object(ct, "_ssh_keygen", return_value="ssh-keygen"), \
+                mock.patch.object(ct, "run_capture", return_value=SimpleNamespace(returncode=0, stdout="")), \
+                mock.patch.object(ct, "_ssh_key_acl_ok", return_value=True):
+            with self.assertRaises(ct.ToolError):
+                ct.validate_ssh_identity(key)
+            (ssh_dir / "id_ed25519.pub").write_text("ssh-ed25519 AAAA", encoding="utf-8")
+            self.assertEqual(ct.validate_ssh_identity(key), key)
+            (ssh_dir / "id_ecdsa").write_text("private", encoding="utf-8")
+            (ssh_dir / "id_ecdsa.pub").write_text("ecdsa", encoding="utf-8")
+            # Una ruta explicita inexistente cae a la clave por defecto.
+            with mock.patch.object(ct, "warn"):
+                self.assertEqual(ct.ensure_ssh_identity(self.home / "no-existe"), key)
+            with mock.patch.object(ct, "run_capture",
+                                   return_value=SimpleNamespace(returncode=1, stdout="")):
+                with self.assertRaises(ct.ToolError):
+                    ct.validate_ssh_identity(key)
+
+    def test_opencode_tools_and_vision_follow_verification(self):
+        cfg = self.home / "opencode.jsonc"
+        state = {
+            "opencode_config": str(cfg), "provider": "colab", "alias": "m",
+            "api_key": "k", "display_name": "M", "mmproj_file": "mm.gguf",
+            "vision": True, "tools_ok": False, "vision_ok": False,
+        }
+        with mock.patch.object(ct, "verify_opencode_model", return_value=None), \
+                mock.patch.object(ct, "reload_opencode_service"):
+            ct._save_opencode(state, base_url="http://127.0.0.1:18080/v1",
+                              context=4096, output=2048, served_model_id="m")
+        model = json.loads(cfg.read_text(encoding="utf-8"))["providers"]["colab"]["models"]["m"]
+        self.assertFalse(model["capabilities"]["tools"])
+        self.assertEqual(model["capabilities"]["input"], ["text"])
+        state.update(tools_ok=True, vision_ok=True)
+        with mock.patch.object(ct, "verify_opencode_model", return_value=None), \
+                mock.patch.object(ct, "reload_opencode_service"):
+            ct._save_opencode(state, base_url="http://127.0.0.1:18080/v1",
+                              context=4096, output=2048, served_model_id="m")
+        model = json.loads(cfg.read_text(encoding="utf-8"))["providers"]["colab"]["models"]["m"]
+        self.assertTrue(model["capabilities"]["tools"])
+        self.assertEqual(model["capabilities"]["input"], ["text", "image"])
+
+    def test_vision_is_not_inherited_between_models(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = ct.build_parser().parse_args(["up", "--opencode-config", str(tmp / "cfg.json")])
+        prev = {"session": "colab-bridge", "vision": True, "mmproj_file": "mm.gguf",
+                "repo": ct.DEFAULT_REPO, "quant": ct.DEFAULT_QUANT}
+        opts = ct.resolve_up_options(args, prev)
+        self.assertFalse(opts["vision"])
+
+
+class TestRemoteAgentHardening(unittest.TestCase):
+    def setUp(self):
+        self.agent = load_agent_module()
+        self.agent.KNOWN_SECRETS.clear()
+        self.addCleanup(self.agent.KNOWN_SECRETS.clear)
+
+    def test_commands_do_not_put_key_in_argv(self):
+        secret = "SUPERSECRETKEY"
+        for cmd in (
+            self.agent.serve_command("vllm-mistral-fork", "/m", "nano", 8090, secret, 4096),
+            self.agent.serve_command("vllm", "/m", "nano", 8090, secret, 4096),
+            backends.serve_command("vllm-mistral-fork", model="/m", alias="nano",
+                                   port=8090, api_key=secret, context=4096),
+            self.agent.gguf_command("llama-server", ["/m.gguf"], None, 4096, 8090,
+                                    secret, "nano"),
+        ):
+            self.assertNotIn(secret, cmd)
+            self.assertNotIn("--api-key", cmd)
+        self.assertIn("--api-key-file", self.agent.gguf_command(
+            "llama-server", ["/m.gguf"], None, 4096, 8090, secret, "nano"))
+
+    def test_api_key_file_and_write_json_permissions_and_atomicity(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.agent.API_KEY_FILE = tmp / ".api-key"
+        self.agent.write_api_key_file("fixture-key")
+        self.assertEqual(self.agent.API_KEY_FILE.read_text(encoding="utf-8"), "fixture-key\n")
+        state = tmp / "server.json"
+        self.agent.write_json(state, {"a": 1})
+        self.assertEqual(json.loads(state.read_text(encoding="utf-8")), {"a": 1})
+        self.assertEqual(list(tmp.glob("server.json.*.tmp")), [])
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.agent.API_KEY_FILE.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
+
+    def test_supply_chain_pins_and_hashes(self):
+        self.assertNotIn("latest", self.agent.CLOUDFLARED_URL)
+        self.assertRegex(self.agent.CLOUDFLARED_SHA256, r"^[0-9a-f]{64}$")
+        self.assertEqual(self.agent.VLLM_VERSION, "0.35.0")
+        for tag, assets in self.agent.LLAMA_ASSET_SHA256.items():
+            for name, digest in assets.items():
+                self.assertIn(tag, name)
+                self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        commands = self.agent.mistral_fork_install_commands("/content/colab-t3")
+        flat = " ".join(" ".join(map(str, c)) for c in commands)
+        self.assertIn(self.agent.MISTRAL_FORK_WHEEL_COMMIT, flat)
+        self.assertIn("checkout", flat)
+        mirror = " ".join(" ".join(map(str, c))
+                          for c in backends.mistral_fork_install_commands("/content/colab-t3"))
+        self.assertIn(backends.MISTRAL_FORK_WHEEL_COMMIT, mirror)
+        self.assertIn("checkout", mirror)
+
+    def test_ensure_vllm_pins_version(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.agent.WORK = tmp
+        calls = []
+        self.agent.run = lambda cmd, **kwargs: calls.append([str(c) for c in cmd])
+        with mock.patch.object(self.agent.shutil, "which", return_value="vllm"):
+            self.agent.ensure_vllm("vllm")
+        self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
+        marker = json.loads((tmp / ".backend-vllm.json").read_text(encoding="utf-8"))
+        self.assertEqual(marker["vllm_version"], "0.35.0")
+
+    def test_ensure_llama_rejects_unknown_tag_and_bad_hash(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.agent.WORK = tmp
+        self.agent.DOWNLOADS = tmp / "downloads"
+        with self.assertRaises(RuntimeError):
+            self.agent.ensure_llama("unknown")
+        self.agent.LLAMA_ASSET_SHA256["t"] = {
+            "llama-t-bin-ubuntu-cuda-12.8-x64.tar.gz": "0" * 64,
+            "cudart-llama-t-bin-ubuntu-cuda-12.8-x64.tar.gz": "0" * 64,
+        }
+        self.addCleanup(lambda: self.agent.LLAMA_ASSET_SHA256.pop("t", None))
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "curl":
+                Path(cmd[-2]).write_bytes(b"wrong archive")
+
+        self.agent.run = fake_run
+        with self.assertRaisesRegex(RuntimeError, "SHA-256 no coincide"):
+            self.agent.ensure_llama("t")
+
+    def test_run_redacts_known_secrets(self):
+        self.agent.remember_secrets("SUPERKEY")
+        proc = SimpleNamespace(returncode=0, stdout="token SUPERKEY Bearer abc\n")
+        out = io.StringIO()
+        with mock.patch.object(self.agent.subprocess, "run", return_value=proc), \
+                contextlib.redirect_stdout(out):
+            self.agent.run(["tool"])
+        text = out.getvalue()
+        self.assertNotIn("SUPERKEY", text)
+        self.assertIn("***", text)
+
+    def test_terminate_pid_checks_identity_and_stop_preserves_state_on_failure(self):
+        self.agent.pid_alive = lambda *_: True
+        self.agent.pid_matches = lambda *_, **__: False
+        signal = mock.Mock()
+        self.agent._signal_pid = signal
+        self.assertTrue(self.agent.terminate_pid(123, "x", {"starttime": "1"}, ("llama-server",)))
+        signal.assert_not_called()
+        self.agent.pid_matches = lambda *_, **__: True
+        ticks = iter(range(0, 100000, 10))
+        with mock.patch.object(self.agent.time, "time", side_effect=lambda: next(ticks)), \
+                mock.patch.object(self.agent.time, "sleep"):
+            self.assertFalse(self.agent.terminate_pid(123, "x", {"starttime": "1"},
+                                                      ("llama-server",), grace=1))
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        state_path = tmp / "server.json"
+        self.agent.STATE_PATH = state_path
+        self.agent.API_KEY_FILE = tmp / ".api-key"
+        state_path.write_text(json.dumps({"pid": 123, "config": {"backend": "llamacpp"}}), encoding="utf-8")
+        self.agent.terminate_pid = lambda *a, **k: False
+        with self.assertRaises(RuntimeError):
+            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
+        self.assertTrue(state_path.exists())
+        self.agent.terminate_pid = lambda *a, **k: True
+        self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
+        self.assertFalse(state_path.exists())
+
+    def test_cloudflared_rejects_expected_instance_mismatch(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        state_path = tmp / "server.json"
+        cfg = {"repo": "o/m", "alias": "m", "model_file": "m.gguf", "mmproj_file": "",
+               "context": 4096, "port": 8090, "api_key": "k", "llama_tag": "b13335"}
+        state = {"pid": 1, "config": cfg, "instance_id": "inst-1",
+                 "config_hash": self.agent.config_hash(cfg)}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.agent.STATE_PATH = state_path
+        with self.assertRaisesRegex(RuntimeError, "instancia esperada"):
+            self.agent.action_cloudflared({"_expected_instance_id": "other"})
+
+    def test_bootstrap_rejects_state_without_instance_id(self):
+        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        old = {"pid": 1234, "config": self.agent.expected_config(params, 16384)}
+        self.agent.WORK = mock.Mock()
+        self.agent.detect_gpu = lambda: {"name": "GPU", "driver": "test", "vram_mib": 20000}
+        self.agent.resolve_context = lambda *_: 16384
+        self.agent.read_json = lambda *_: old
+        self.agent.pid_alive = lambda *_: True
+        self.agent.pid_matches = lambda *_, **__: True
+        self.agent.stop_server = mock.Mock(side_effect=RuntimeError("stop requested"))
+        with self.assertRaisesRegex(RuntimeError, "stop requested"):
+            self.agent.action_bootstrap(params)
+        self.agent.stop_server.assert_called_once_with(old)
+
+    def test_bootstrap_result_exposes_instance_and_key_to_orchestrator(self):
+        cfg = {"api_key": "remote-key", "alias": "m", "model_file": "m.gguf",
+               "port": 8090}
+        state = {"config": cfg, "pid": 1, "instance_id": "inst",
+                 "config_hash": "hash", "gpu": "GPU", "vram_mib": 4096}
+        result = self.agent.bootstrap_result(state, "m", 4096, 2048, False)
+        self.assertEqual(result["api_key"], "remote-key")
+        self.assertEqual(result["instance_id"], "inst")
+        self.assertEqual(result["config_hash"], "hash")
+
+    def test_main_echoes_result_nonce(self):
+        out = io.StringIO()
+        self.agent.PARAMS = {"action": "status", "_nonce": "nonce123"}
+        self.agent.action_status = lambda params: {"action": "status", "ok": True}
+        with contextlib.redirect_stdout(out):
+            self.agent.main()
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("COLAT3_RESULT=")][-1]
+        data = json.loads(line.split("=", 1)[1])
+        self.assertEqual(data["_nonce"], "nonce123")
+        self.assertTrue(data["ok"])
+
+
+class TestSmokeAndRemoteProtocol(unittest.TestCase):
+    def _smoke_server(self, mode="ok", capture=None):
+        png_b64 = __import__("base64").b64encode(make_png_1x1()).decode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send_json(self, code, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                if capture is not None:
+                    capture.append(payload)
+                if self.headers.get("Authorization") != "Bearer secret":
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                content = payload.get("messages", [{}])[0].get("content")
+                is_vision = isinstance(content, list)
+                if payload.get("stream"):
+                    if mode == "json-not-sse":
+                        self._send_json(200, {"choices": [{"message": {"content": "OK"}}]})
+                        return
+                    events = ['data: {"choices":[{"delta":{"content":"OK"}}]}']
+                    if mode != "no-done":
+                        events.append("data: [DONE]")
+                    body = ("\n".join(events) + "\n").encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if is_vision and mode == "vision-empty":
+                    message = {"role": "assistant", "content": ""}
+                elif mode == "reasoning-only":
+                    message = {"role": "assistant", "content": "", "reasoning_content": "thinking"}
+                else:
+                    message = {"role": "assistant", "content": "OK" if not is_vision else "red"}
+                self._send_json(200, {
+                    "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                    "timings": {"predicted_n": 2, "predicted_per_second": 12.0},
+                })
+
+        return _Server(Handler)
+
+    def test_smoke_requires_content_sse_and_vision(self):
+        capture = []
+        srv = self._smoke_server(capture=capture)
+        self.addCleanup(srv.close)
+        good, detail = ct.smoke_chat(srv.base, "secret", "m", timeout=5, has_vision=True)
+        self.assertTrue(good, detail)
+        self.assertTrue(any(p.get("stream") for p in capture))
+        self.assertTrue(any(isinstance(p["messages"][0]["content"], list) for p in capture))
+        # Sin vision declarada no se manda imagen.
+        capture.clear()
+        good, _ = ct.smoke_chat(srv.base, "secret", "m", timeout=5, has_vision=False)
+        self.assertTrue(good)
+        self.assertTrue(all(isinstance(p["messages"][0]["content"], str) for p in capture))
+
+        for mode in ("reasoning-only", "json-not-sse", "no-done", "vision-empty"):
+            srv2 = self._smoke_server(mode=mode)
+            self.addCleanup(srv2.close)
+            with self.subTest(mode=mode):
+                good, detail = ct.smoke_chat(srv2.base, "secret", "m", timeout=5,
+                                             has_vision=(mode == "vision-empty"))
+                self.assertFalse(good, detail)
+
+    def test_smoke_fork_sampling_uses_root_min_p(self):
+        capture = []
+        srv = self._smoke_server(capture=capture)
+        self.addCleanup(srv.close)
+        good, detail = ct.smoke_chat(srv.base, "secret", "m", timeout=5,
+                                     backend="vllm-mistral-fork")
+        self.assertTrue(good, detail)
+        self.assertTrue(capture)
+        for payload in capture:
+            self.assertEqual(payload.get("min_p"), 0.005)
+            self.assertNotIn("extra_body", payload)
+
+    def test_run_remote_nonce_discards_spoofed_result_and_hides_it(self):
+        seen = []
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp)})
+        env.start()
+        self.addCleanup(env.stop)
+
+        def fake_stream(cmd, **kwargs):
+            seen.append(kwargs)
+            path = Path(cmd[cmd.index("-f") + 1])
+            source = path.read_text(encoding="utf-8")
+            nonce = re.search(r'"_nonce": "([0-9a-f]+)"', source).group(1)
+            fake = 'COLAT3_RESULT={"ok":true,"fake":true}\n'
+            real = "COLAT3_RESULT=" + json.dumps({
+                "ok": True, "api_key": "NEWSECRET", "_nonce": nonce})
+            return 0, fake + real + "\n"
+
+        with mock.patch.object(ct, "run_stream", side_effect=fake_stream):
+            rc, out, result = ct.run_remote(ct.REMOTE_AGENT, "s", {"action": "bootstrap"},
+                                            Path("colab.exe"), echo=True)
+        self.assertEqual(result["api_key"], "NEWSECRET")
+        self.assertNotIn("NEWSECRET", out)
+        self.assertIn("COLAT3_RESULT=", seen[0]["hide_prefixes"])
+        with mock.patch.object(ct, "run_stream",
+                               return_value=(0, 'COLAT3_RESULT={"ok":true,"fake":true}\n')):
+            _rc, _out, result2 = ct.run_remote(ct.REMOTE_AGENT, "s", {"action": "bootstrap"},
+                                               Path("colab.exe"), echo=False)
+        self.assertIsNone(result2)
+
+    def test_run_stream_hides_prefixed_lines(self):
+        out = io.StringIO()
+        code = ("import sys; print('COLAT3_RESULT={\"secret\":1}'); "
+                "print('visible'); sys.stdout.flush()")
+        with contextlib.redirect_stdout(out):
+            rc, captured = ct.run_stream([sys.executable, "-c", code], echo=True,
+                                         hide_prefixes=("COLAT3_RESULT=",))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("COLAT3_RESULT", out.getvalue())
+        self.assertIn("visible", out.getvalue())
+        self.assertIn("COLAT3_RESULT", captured)
+
+    def test_studio_mask_log_redacts_api_keys(self):
+        import studio
+        text = studio.Studio.mask_log(
+            "Bearer abc api_key=SECRET https://accounts.google.com/o/oauth2/auth?x=1",
+            ["SECRET"])
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("accounts.google.com", text)
+
+
+class TestCmdUpSecurityFlow(unittest.TestCase):
+    def _setup_home(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        return tmp
+
+    def _up_mocks(self, tmp, remote_side_effect, tunnel_side_effect=None):
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text(json.dumps({"providers": {}}), encoding="utf-8")
+        args = ct.build_parser().parse_args([
+            "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
+        ])
+        return cfg, args
+
+    def test_switch_session_deletes_old_keyring_credential(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "old", "secure": True, "credential": "old",
+            "tunnel_mode": "ssh", "active": True,
+        }), encoding="utf-8")
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text(json.dumps({"providers": {}}), encoding="utf-8")
+        args = ct.build_parser().parse_args([
+            "up", "--session", "new", "--opencode-config", str(cfg),
+            "--no-smoke", "--no-configure",
+        ])
+        vault = mock.Mock()
+        vault.get_password.return_value = "old-key"
+        fake = {
+            "ok": True, "reused": False, "gpu_name": "NVIDIA A100", "vram_gib": 40.0,
+            "driver": "1", "context": 32768, "output": 16384,
+            "alias": "qwen4-35b-a3b-cyber", "served_model_id": "qwen4-35b-a3b-cyber",
+            "port": 8090, "api_key": "new-key", "instance_id": "inst",
+            "config_hash": "hash",
+        }
+        with mock.patch.dict(sys.modules, keyring=vault), \
+                mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(ct, "get_sessions", return_value={
+                    "new": {"hardware": "A100", "shape": "S", "variant": "GPU"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(0, "", fake)), \
+                mock.patch.object(ct, "open_ssh_tunnel", return_value=("http://127.0.0.1:18080/v1", 4321)), \
+                mock.patch.object(ct, "check_endpoint", return_value={
+                    "ok": True, "health_status": 200, "models_status": 200,
+                    "models": ["qwen4-35b-a3b-cyber"], "detail": ""}):
+            ct.cmd_up(args)
+        vault.delete_password.assert_any_call("Colab Bridge", "old")
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(disk["session"], "new")
+        self.assertNotIn("credential", disk)
+        self.assertEqual(disk["api_key"], "new-key")
+
+    def test_ssh_identity_is_checked_before_reserving_gpu(self):
+        tmp = self._setup_home()
+        cfg, args = self._up_mocks(tmp, None)
+        with mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "ensure_ssh_identity", side_effect=ct.ToolError("clave mala")), \
+                mock.patch.object(ct, "get_sessions") as sessions, \
+                mock.patch.object(ct, "grab_gpu") as grab:
+            with self.assertRaisesRegex(ct.ToolError, "clave mala"):
+                ct.cmd_up(args)
+        sessions.assert_not_called()
+        grab.assert_not_called()
+
+    def test_auto_tunnel_does_not_fall_back_to_cloudflared(self):
+        tmp = self._setup_home()
+        cfg, args = self._up_mocks(tmp, None)
+        fake = {
+            "ok": True, "reused": False, "gpu_name": "NVIDIA A100", "vram_gib": 40.0,
+            "driver": "1", "context": 32768, "output": 16384,
+            "alias": "qwen4-35b-a3b-cyber", "served_model_id": "qwen4-35b-a3b-cyber",
+            "port": 8090, "api_key": "remote-key", "instance_id": "inst",
+            "config_hash": "hash",
+        }
+        with mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(ct, "get_sessions", return_value={
+                    "colab-bridge": {"hardware": "A100", "shape": "S", "variant": "GPU"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(0, "", fake)) as remote, \
+                mock.patch.object(ct, "open_ssh_tunnel", side_effect=ct.ToolError("ssh down")):
+            with self.assertRaisesRegex(ct.ToolError, "cloudflared"):
+                ct.cmd_up(args)
+        self.assertEqual(remote.call_count, 1)
+        params = remote.call_args.args[2]
+        self.assertEqual(params["action"], "bootstrap")
+        self.assertNotIn("api_key", params)
+        self.assertFalse(params["rotate_key"])
+
+    def test_cloudflared_is_explicit_rotates_key_and_binds_instance(self):
+        tmp = self._setup_home()
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text(json.dumps({"providers": {}}), encoding="utf-8")
+        args = ct.build_parser().parse_args([
+            "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
+            "--tunnel", "cloudflared",
+        ])
+        fake = {
+            "ok": True, "reused": False, "gpu_name": "NVIDIA A100", "vram_gib": 40.0,
+            "driver": "1", "context": 32768, "output": 16384,
+            "alias": "qwen4-35b-a3b-cyber", "served_model_id": "qwen4-35b-a3b-cyber",
+            "port": 8090, "api_key": "remote-key", "instance_id": "inst-1",
+            "config_hash": "hash-1",
+        }
+        cloud = {"ok": True, "tunnel_url": "https://abc.trycloudflare.com",
+                 "instance_id": "inst-2", "config_hash": "hash-1"}
+        with mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "get_sessions", return_value={
+                    "colab-bridge": {"hardware": "A100", "shape": "S", "variant": "GPU"}}), \
+                mock.patch.object(ct, "run_remote", side_effect=[(0, "", fake), (0, "", cloud)]) as remote, \
+                mock.patch.object(ct, "wait_endpoint") as wait:
+            with self.assertRaisesRegex(ct.ToolError, "instancia esperada"):
+                ct.cmd_up(args)
+        wait.assert_not_called()
+        self.assertEqual(remote.call_count, 2)
+        first, second = remote.call_args_list[0].args[2], remote.call_args_list[1].args[2]
+        self.assertNotIn("api_key", first)
+        self.assertTrue(first["rotate_key"])
+        self.assertEqual(second["action"], "cloudflared")
+        self.assertEqual(second["_expected_instance_id"], "inst-1")
+        self.assertEqual(second["_expected_config_hash"], "hash-1")
+
+    def test_up_without_secure_clears_sticky_secure_flag(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        ct.state_path().parent.mkdir(parents=True, exist_ok=True)
+        ct.state_path().write_text(json.dumps({
+            "session": "colab-bridge", "secure": True, "credential": "colab-bridge",
+            "repo": ct.DEFAULT_REPO, "quant": ct.DEFAULT_QUANT, "gpu": "A100",
+            "tunnel_mode": "ssh", "tunnel_pref": "ssh",
+        }), encoding="utf-8")
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text(json.dumps({"providers": {}}), encoding="utf-8")
+        args = ct.build_parser().parse_args([
+            "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
+            "--no-smoke", "--no-configure",
+        ])
+        vault = mock.Mock()
+        vault.get_password.side_effect = RuntimeError("locked")
+        fake = {
+            "ok": True, "reused": False, "gpu_name": "NVIDIA A100", "vram_gib": 40.0,
+            "driver": "1", "context": 32768, "output": 16384,
+            "alias": "qwen4-35b-a3b-cyber", "served_model_id": "qwen4-35b-a3b-cyber",
+            "port": 8090, "api_key": "remote-key", "instance_id": "inst",
+            "config_hash": "hash",
+        }
+        with mock.patch.dict(sys.modules, keyring=vault), \
+                mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(ct, "get_sessions", return_value={
+                    "colab-bridge": {"hardware": "A100", "shape": "S", "variant": "GPU"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(0, "", fake)), \
+                mock.patch.object(ct, "open_ssh_tunnel", return_value=("http://127.0.0.1:18080/v1", 4321)), \
+                mock.patch.object(ct, "check_endpoint", return_value={
+                    "ok": True, "health_status": 200, "models_status": 200,
+                    "models": ["qwen4-35b-a3b-cyber"], "detail": ""}):
+            ct.cmd_up(args)
+        disk = json.loads(ct.state_path().read_text(encoding="utf-8"))
+        self.assertFalse(disk.get("secure"))
+        self.assertEqual(disk["api_key"], "remote-key")
+        self.assertNotIn("credential", disk)
+        vault.delete_password.assert_called_once_with("Colab Bridge", "colab-bridge")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
