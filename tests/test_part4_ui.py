@@ -625,10 +625,26 @@ class Part4DesktopTests(unittest.TestCase):
                 patch.object(studio.cli, "run_capture") as run, \
                 patch.object(studio.time, "monotonic", side_effect=[0, 0, 10]), \
                 patch.object(studio.time, "sleep"):
+            run.return_value = Mock(returncode=0)
             studio.terminate_process_gracefully(123, poll=lambda: None, grace=1)
         commands = [call.args[0] for call in run.call_args_list]
         self.assertEqual(commands[0], ["taskkill", "/PID", "123", "/T"])
         self.assertEqual(commands[-1], ["taskkill", "/PID", "123", "/T", "/F"])
+
+    def test_terminate_process_skips_grace_when_soft_taskkill_fails(self):
+        with patch.object(studio.os, "name", "nt"), \
+                patch.object(studio.cli, "run_capture",
+                             side_effect=[Mock(returncode=1), Mock(returncode=0)]) as run, \
+                patch.object(studio.time, "monotonic") as monotonic, \
+                patch.object(studio.time, "sleep") as sleep:
+            studio.terminate_process_gracefully(123, poll=lambda: None, grace=5)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(commands, [
+            ["taskkill", "/PID", "123", "/T"],
+            ["taskkill", "/PID", "123", "/T", "/F"],
+        ])
+        monotonic.assert_not_called()
+        sleep.assert_not_called()
 
     def test_close_event_confirms_active_job_and_update(self):
         w = self.make()

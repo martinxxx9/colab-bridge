@@ -467,19 +467,23 @@ def terminate_process_gracefully(pid, poll=None, grace=5.0):
     if finished():
         return
     if os.name == "nt":
+        soft_ok = False
         try:
-            cli.run_capture(["taskkill", "/PID", str(pid), "/T"], timeout=15)
+            result = cli.run_capture(["taskkill", "/PID", str(pid), "/T"], timeout=15)
+            soft_ok = getattr(result, "returncode", 0) == 0
         except Exception:
             pass
-        deadline = time.monotonic() + max(0.0, grace)
-        while time.monotonic() < deadline:
-            if finished():
-                return
-            time.sleep(0.2)
-        try:
-            cli.run_capture(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15)
-        except Exception:
-            pass
+        if soft_ok and not finished():
+            deadline = time.monotonic() + max(0.0, grace)
+            while time.monotonic() < deadline:
+                if finished():
+                    return
+                time.sleep(0.2)
+        if not finished():
+            try:
+                cli.run_capture(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15)
+            except Exception:
+                pass
         return
     import signal
     try:
