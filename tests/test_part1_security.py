@@ -692,10 +692,31 @@ class TestRemoteAgentHardening(unittest.TestCase):
         flat = " ".join(" ".join(map(str, c)) for c in commands)
         self.assertIn(self.agent.MISTRAL_FORK_WHEEL_COMMIT, flat)
         self.assertIn("checkout", flat)
+        for pin in ("setuptools==80.9.0", "setuptools-rust==1.13.0",
+                    "mistral-common==2.0.0rc1", "torch==2.14.0",
+                    "flashinfer-python==0.7.6.post1", "huggingface_hub==2.8.0"):
+            self.assertIn(pin, flat)
+        self.assertNotIn(">=", flat)
+        self.assertNotIn("-U", flat)
+        for pins in (self.agent.HF_HUB_PINS, self.agent.VLLM_PINS):
+            self.assertTrue(pins)
+            for pin in pins:
+                self.assertIn("==", pin)
+                self.assertNotIn(">=", pin)
         mirror = " ".join(" ".join(map(str, c))
                           for c in backends.mistral_fork_install_commands("/content/colab-t3"))
         self.assertIn(backends.MISTRAL_FORK_WHEEL_COMMIT, mirror)
         self.assertIn("checkout", mirror)
+        self.assertEqual(self.agent.HF_HUB_VERSION, backends.HF_HUB_VERSION)
+        self.assertEqual(self.agent.VLLM_VERSION, backends.VLLM_VERSION)
+        self.assertEqual(self.agent.TORCH_VERSION, backends.TORCH_VERSION)
+        self.assertEqual(self.agent.MISTRAL_FORK_BUILD_PINS,
+                         backends.MISTRAL_FORK_BUILD_PINS)
+        self.assertEqual(self.agent.MISTRAL_FORK_RUNTIME_PINS,
+                         backends.MISTRAL_FORK_RUNTIME_PINS)
+        self.assertIn("==", ct.COLAB_CLI_SPEC)
+        self.assertNotIn(">=", ct.COLAB_CLI_SPEC)
+        self.assertNotIn("<", ct.COLAB_CLI_SPEC)
 
     def test_ensure_vllm_pins_version(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -704,9 +725,39 @@ class TestRemoteAgentHardening(unittest.TestCase):
         self.agent.run = lambda cmd, **kwargs: calls.append([str(c) for c in cmd])
         with mock.patch.object(self.agent.shutil, "which", return_value="vllm"):
             self.agent.ensure_vllm("vllm")
-        self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
+        command = next(cmd for cmd in calls if "vllm==0.35.0" in cmd)
+        self.assertIn("torch==2.14.0", command)
+        self.assertIn("flashinfer-python==0.7.6.post1", command)
+        self.assertIn("huggingface_hub==2.8.0", command)
+        self.assertNotIn("-U", command)
         marker = json.loads((tmp / ".backend-vllm.json").read_text(encoding="utf-8"))
         self.assertEqual(marker["vllm_version"], "0.35.0")
+
+    def test_ensure_hf_hub_uses_exact_pins_and_no_upgrade(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.agent.WORK = tmp
+        calls = []
+        self.agent.run = lambda cmd, **kwargs: calls.append([str(c) for c in cmd])
+        with mock.patch.dict(sys.modules, {"huggingface_hub": None, "hf_xet": None}):
+            with mock.patch("builtins.__import__", side_effect=ImportError):
+                with self.assertRaises(Exception):
+                    self.agent.ensure_hf_hub()
+        command = next(cmd for cmd in calls if "pip" in cmd)
+        self.assertIn("huggingface_hub[hf_xet]==2.8.0", command)
+        self.assertIn("hf-xet==1.8.2", command)
+        self.assertNotIn("-U", command)
+        self.assertFalse(any(">=" in part for part in command))
+
+    def test_colab_env_strips_hf_token_by_default(self):
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_secreto12345",
+                                          "HUGGING_FACE_HUB_TOKEN": "hf_otro12345",
+                                          "OTRA": "1"}):
+            clean = ct.colab_env()
+            kept = ct.colab_env(keep_hf_token=True)
+        self.assertNotIn("HF_TOKEN", clean)
+        self.assertNotIn("HUGGING_FACE_HUB_TOKEN", clean)
+        self.assertEqual(clean.get("OTRA"), "1")
+        self.assertEqual(kept.get("HF_TOKEN"), "hf_secreto12345")
 
     def test_ensure_vllm_rejects_modified_binary(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))

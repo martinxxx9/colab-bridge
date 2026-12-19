@@ -63,6 +63,24 @@ MISTRAL_FORK_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
 # vLLM 0.35.0: ultima version de PyPI que declara torch==2.14.0 y
 # flashinfer-python==0.7.6.post1 (consultado 2026-12-19).
 VLLM_VERSION = "0.35.0"
+TORCH_VERSION = "2.14.0"
+FLASHINFER_VERSION = "0.7.6.post1"
+HF_HUB_VERSION = "2.8.0"
+HF_XET_VERSION = "1.8.2"
+SETUPTOOLS_VERSION = "80.9.0"
+SETUPTOOLS_RUST_VERSION = "1.13.0"
+MISTRAL_COMMON_VERSION = "2.0.0rc1"
+HF_HUB_PINS = (f"huggingface_hub[hf_xet]=={HF_HUB_VERSION}",
+               f"hf-xet=={HF_XET_VERSION}")
+VLLM_PINS = (f"vllm=={VLLM_VERSION}", f"torch=={TORCH_VERSION}",
+             f"flashinfer-python=={FLASHINFER_VERSION}",
+             f"huggingface_hub=={HF_HUB_VERSION}")
+MISTRAL_FORK_BUILD_PINS = (f"setuptools=={SETUPTOOLS_VERSION}",
+                           f"setuptools-rust=={SETUPTOOLS_RUST_VERSION}",
+                           f"mistral-common=={MISTRAL_COMMON_VERSION}")
+MISTRAL_FORK_RUNTIME_PINS = (f"torch=={TORCH_VERSION}",
+                             f"flashinfer-python=={FLASHINFER_VERSION}",
+                             f"huggingface_hub=={HF_HUB_VERSION}")
 BACKEND_COMPUTE_CAPABILITIES = {"vllm-mistral-fork": ((9, 0), (10, 0), (10, 3))}
 BACKEND_MIN_VRAM_GIB = {"vllm-mistral-fork": 70.0}
 KNOWN_GPU_CC = {"T4": (7, 5), "L4": (8, 9), "A100": (8, 0), "H100": (9, 0),
@@ -592,7 +610,7 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
     stall_timeout = float(HF_STALL_TIMEOUT)
     deadline_seconds = float(HF_DOWNLOAD_DEADLINE)
     code = worker_code or HF_DOWNLOAD_WORKER
-    env = os.environ.copy()
+    env = _env_without_hf_token()
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     popen_kwargs = {}
@@ -752,10 +770,11 @@ def run(cmd, env=None, cwd=None, check=True, quiet=False, timeout=None, secrets=
     command = [str(c) for c in cmd]
     known = list(secrets)
     result = None
+    safe_env = _env_without_hf_token(env)
     try:
         proc = subprocess.Popen(
             command,
-            env=env,
+            env=safe_env,
             cwd=str(cwd) if cwd else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -769,7 +788,7 @@ def run(cmd, env=None, cwd=None, check=True, quiet=False, timeout=None, secrets=
         # se delega en subprocess.run conservando la misma salida/redaccion.
         result = subprocess.run(
             command,
-            env=env,
+            env=safe_env,
             cwd=str(cwd) if cwd else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1375,7 +1394,7 @@ def build_runtime_env(tag_dir):
         key = str(folder)
         if key not in lib_dirs:
             lib_dirs.append(key)
-    env = os.environ.copy()
+    env = _env_without_hf_token()
     previous = env.get("LD_LIBRARY_PATH", "")
     if previous:
         lib_dirs.append(previous)
@@ -1487,8 +1506,8 @@ def ensure_hf_hub():
         pass
     log("Instalando huggingface_hub[hf_xet] (para descargar el GGUF)...")
     with Heartbeat("Instalando huggingface_hub"):
-        run([sys.executable, "-m", "pip", "install", "-q", "-U",
-             "--disable-pip-version-check", "huggingface_hub[hf_xet]>=0.36"], timeout=600)
+        run([sys.executable, "-m", "pip", "install", "-q",
+             "--disable-pip-version-check", *HF_HUB_PINS], timeout=600)
     import importlib
     importlib.invalidate_caches()
     import huggingface_hub
@@ -1713,10 +1732,9 @@ def mistral_fork_install_commands(workdir):
          MISTRAL_FORK_WHEEL_COMMIT],
         ["git", "-C", target, "checkout", "--detach", MISTRAL_FORK_WHEEL_COMMIT],
         [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
-         "setuptools>=78.1.1,<81.0.0", "setuptools-rust>=1.9.0,<1.14",
-         "mistral-common>=2.0.0rc1"],
+         *MISTRAL_FORK_BUILD_PINS],
         [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
-         "-e", target, "--no-build-isolation"],
+         "-e", target, "--no-build-isolation", *MISTRAL_FORK_RUNTIME_PINS],
     ]
 
 
@@ -1753,6 +1771,7 @@ def _run_vllm_version_process(exe, timeout=30):
         popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         [str(exe), "--version"],
+        env=_env_without_hf_token(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -1861,7 +1880,7 @@ def ensure_vllm(backend):
         log(f"Instalando vLLM {VLLM_VERSION} en la VM (puede tardar varios minutos)...")
         with Heartbeat("Instalando vLLM"):
             run([sys.executable, "-m", "pip", "install", "-q",
-                 "--disable-pip-version-check", f"vllm=={VLLM_VERSION}"], timeout=3600)
+                 "--disable-pip-version-check", *VLLM_PINS], timeout=3600)
     else:
         raise RuntimeError(f"Motor Safetensors desconocido: {backend!r}")
     if not shutil.which("vllm"):
@@ -2283,12 +2302,17 @@ def disk_files_for(cfg):
     return files
 
 
+def _env_without_hf_token(env=None):
+    """Entorno de subproceso sin credenciales HF (no descargan de HF)."""
+    clean = dict(os.environ if env is None else env)
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        clean.pop(key, None)
+    return clean
+
+
 def engine_env():
     """Entorno del motor sin credenciales HF (solo hacen falta para descargar)."""
-    env = dict(os.environ)
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-        env.pop(key, None)
-    return env
+    return _env_without_hf_token()
 
 
 def bootstrap_result(state, served, context, output, reused):

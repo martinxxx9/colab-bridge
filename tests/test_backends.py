@@ -102,7 +102,11 @@ class BackendRegistryTests(unittest.TestCase):
         install = backends.mistral_fork_install_commands("/content/colab-t3")
         flat = " ".join(" ".join(c) for c in install)
         self.assertIn("Mistral5-NemoChonk-Preview", flat)
-        self.assertIn("mistral-common>=2.0.0rc1", flat)
+        self.assertIn("mistral-common==2.0.0rc1", flat)
+        self.assertIn("setuptools==80.9.0", flat)
+        self.assertIn("setuptools-rust==1.13.0", flat)
+        self.assertNotIn(">=", flat)
+        self.assertNotIn("<", flat)
         self.assertEqual(backends.mistral_fork_env()["VLLM_PRECOMPILED_WHEEL_COMMIT"],
                          "5443de9e975463966b139b7d0432f074b3f0cfc2")
 
@@ -548,6 +552,27 @@ class RemoteAgentTests(unittest.TestCase):
         self.assertNotIn("HUGGING_FACE_HUB_TOKEN", env)
         self.assertEqual(env.get("OTRA"), "1")
 
+    def test_run_strips_hf_token_from_child_environment(self):
+        captured = {}
+
+        class Proc:
+            returncode = 0
+            def communicate(self, timeout=None):
+                return "", None
+
+        def fake_popen(cmd, **kwargs):
+            captured.update(kwargs)
+            return Proc()
+
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_secreto12345",
+                                     "HUGGING_FACE_HUB_TOKEN": "hf_otro12345",
+                                     "OTRA": "1"}), \
+                patch.object(self.agent.subprocess, "Popen", side_effect=fake_popen):
+            self.agent.run(["pip", "install", "x==1"])
+        self.assertNotIn("HF_TOKEN", captured["env"])
+        self.assertNotIn("HUGGING_FACE_HUB_TOKEN", captured["env"])
+        self.assertEqual(captured["env"].get("OTRA"), "1")
+
     def test_expected_config_gguf_unchanged_safetensors_extended(self):
         gguf = {"repo": "o/m", "alias": "m", "model_file": "f.gguf",
                 "mmproj_file": "", "port": 8090, "api_key": "k"}
@@ -561,8 +586,16 @@ class RemoteAgentTests(unittest.TestCase):
         commands = self.agent.mistral_fork_install_commands("/content/colab-t3")
         flat = " ".join(" ".join(map(str, c)) for c in commands)
         self.assertIn("git clone", flat)
-        self.assertIn("setuptools>=78.1.1,<81.0.0", flat)
+        self.assertIn("setuptools==80.9.0", flat)
+        self.assertIn("setuptools-rust==1.13.0", flat)
+        self.assertIn("mistral-common==2.0.0rc1", flat)
+        self.assertIn("torch==2.14.0", flat)
+        self.assertIn("flashinfer-python==0.7.6.post1", flat)
+        self.assertIn("huggingface_hub==2.8.0", flat)
         self.assertIn("--no-build-isolation", flat)
+        self.assertNotIn(">=", flat)
+        self.assertNotIn("<", flat)
+        self.assertNotIn("-U", flat)
 
 
 if __name__ == "__main__":

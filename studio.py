@@ -3410,7 +3410,7 @@ class Studio(QWidget):
         def worker():
             code = 1
             try:
-                process_env = cli.colab_env()
+                process_env = cli.colab_env(keep_hf_token=True)
                 # EN conserva el diccionario EN parcial; ES/GL usan el log en espanol.
                 process_env["COLAB_T3_LANG"] = self.lang if self.lang in ("en", "es") else "es"
                 cancelled_before_start = False

@@ -84,7 +84,7 @@ DEFAULT_OUTPUT = 16384
 DEFAULT_LLAMA_TAG = "b13335"
 DEFAULT_OPENCODE_MODEL = "colab/qwen4-35b-a3b-cyber"
 
-COLAB_CLI_SPEC = "google-colab-cli>=0.8.1,<0.9"
+COLAB_CLI_SPEC = "google-colab-cli==0.8.1"
 KNOWN_LLAMA_TAGS = frozenset({"b13335"})
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
@@ -1977,11 +1977,16 @@ def _python312():
     )
 
 
-def colab_env():
+def colab_env(keep_hf_token=False):
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    if not keep_hf_token:
+        # Solo el orquestador que lanza la VM necesita leer el token para
+        # pasarlo en memoria; pip/colab/git no deben heredarlo.
+        for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+            env.pop(key, None)
     return env
 
 

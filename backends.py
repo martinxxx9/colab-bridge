@@ -29,12 +29,31 @@ MISTRAL_FORK_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
 # vLLM 0.35.0: ultima version de PyPI que declara torch==2.14.0 y
 # flashinfer-python==0.7.6.post1 (consultado 2026-12-19).
 VLLM_VERSION = "0.35.0"
+TORCH_VERSION = "2.14.0"
+FLASHINFER_VERSION = "0.7.6.post1"
+HF_HUB_VERSION = "2.8.0"
+HF_XET_VERSION = "1.8.2"
+SETUPTOOLS_VERSION = "80.9.0"
+SETUPTOOLS_RUST_VERSION = "1.13.0"
+MISTRAL_COMMON_VERSION = "2.0.0rc1"
+# Versiones exactas (sin rangos ni -U) para instaladores de la VM.
+HF_HUB_PINS = (f"huggingface_hub[hf_xet]=={HF_HUB_VERSION}",
+               f"hf-xet=={HF_XET_VERSION}")
+VLLM_PINS = (f"vllm=={VLLM_VERSION}", f"torch=={TORCH_VERSION}",
+             f"flashinfer-python=={FLASHINFER_VERSION}",
+             f"huggingface_hub=={HF_HUB_VERSION}")
+MISTRAL_FORK_BUILD_PINS = (f"setuptools=={SETUPTOOLS_VERSION}",
+                           f"setuptools-rust=={SETUPTOOLS_RUST_VERSION}",
+                           f"mistral-common=={MISTRAL_COMMON_VERSION}")
+MISTRAL_FORK_RUNTIME_PINS = (f"torch=={TORCH_VERSION}",
+                             f"flashinfer-python=={FLASHINFER_VERSION}",
+                             f"huggingface_hub=={HF_HUB_VERSION}")
 MISTRAL_FORK_REQUIREMENTS = {
     "python": ">=3.11,<3.15",
     "cuda": "13.x",
-    "torch": "2.14.0",
-    "flashinfer": "0.7.6.post1",
-    "mistral-common": ">=2.0.0rc1",
+    "torch": TORCH_VERSION,
+    "flashinfer": FLASHINFER_VERSION,
+    "mistral-common": MISTRAL_COMMON_VERSION,
 }
 NEMOCHONK_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 # 4 shards consolidated-*.safetensors (bytes exactos de la tree API de HF).
@@ -212,10 +231,9 @@ def mistral_fork_install_commands(workdir):
          MISTRAL_FORK_WHEEL_COMMIT],
         ["git", "-C", target, "checkout", "--detach", MISTRAL_FORK_WHEEL_COMMIT],
         ["python3", "-m", "pip", "install", "-q", "--disable-pip-version-check",
-         "setuptools>=78.1.1,<81.0.0", "setuptools-rust>=1.9.0,<1.14",
-         "mistral-common>=2.0.0rc1"],
+         *MISTRAL_FORK_BUILD_PINS],
         ["python3", "-m", "pip", "install", "-q", "--disable-pip-version-check",
-         "-e", target, "--no-build-isolation"],
+         "-e", target, "--no-build-isolation", *MISTRAL_FORK_RUNTIME_PINS],
     ]
 
 
