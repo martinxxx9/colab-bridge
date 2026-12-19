@@ -358,6 +358,21 @@ class TerminationTests(unittest.TestCase):
             agent.stop_server(state)
         self.assertIn((123, "servidor del modelo", 8090), calls)
 
+    def test_stop_server_keeps_state_when_pid_missing_and_port_busy(self):
+        agent = self.agent
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.STATE_PATH = tmp / "server.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        agent.STATE_PATH.write_text("{}", encoding="utf-8")
+        agent.API_KEY_FILE.write_text("k\n", encoding="utf-8")
+        state = {"pid": None, "cloudflared_pid": None,
+                 "config": {"port": 8090, "backend": "llamacpp"}}
+        with mock.patch.object(agent, "port_in_use", return_value=True):
+            with self.assertRaises(RuntimeError):
+                agent.stop_server(state)
+        self.assertTrue(agent.STATE_PATH.exists())
+        self.assertTrue(agent.API_KEY_FILE.exists())
+
     def test_stop_server_keeps_state_when_cloudflared_not_ours(self):
         agent = self.agent
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -649,6 +664,26 @@ class ReconnectAndCloudflaredTests(unittest.TestCase):
         save_opencode.assert_called_once_with(
             state, base_url="https://new.trycloudflare.com/v1",
             context=4096, output=2048, served_model_id="m")
+
+    def test_reconnect_legacy_state_without_configured_flag_rewrites_opencode(self):
+        state = {
+            "active": True, "api_key": "k", "session": "s", "alias": "m",
+            "resolved_model_id": "m", "provider": "colab", "display_name": "M",
+            "context": 4096, "output": 2048,
+            "opencode_config": "C:/tmp/opencode.jsonc",
+            "tunnel_mode": "cloudflared", "tunnel_url": "https://old.trycloudflare.com/v1",
+        }
+        with mock.patch.object(ct, "load_state", return_value=state), \
+                mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab")), \
+                mock.patch.object(ct, "get_sessions", return_value={"s": {"hardware": "A100"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(
+                    0, "", {"ok": True, "tunnel_url": "https://legacy.trycloudflare.com"})), \
+                mock.patch.object(ct, "wait_endpoint", return_value={"ok": True}), \
+                mock.patch.object(ct, "save_state"), \
+                mock.patch.object(ct, "_save_opencode") as save_opencode:
+            rc = ct.cmd_reconnect(type("Args", (), {})())
+        self.assertEqual(rc, 0)
+        save_opencode.assert_called_once()
 
     def test_reconnect_same_cloudflared_url_does_not_rewrite_opencode(self):
         state = {

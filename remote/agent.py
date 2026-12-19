@@ -2351,6 +2351,8 @@ def stop_server(state=None):
                                    state.get("pid_identity"), markers, port=port)
             if not terminate_succeeded(result):
                 problems.append(("servidor del modelo", result))
+        elif port is not None and port_in_use(port):
+            problems.append(("servidor del modelo", TERMINATE_FAILED))
     if problems:
         labels = ", ".join(label for label, _ in problems)
         if any(result == TERMINATE_NOT_OURS for _, result in problems):
@@ -3118,17 +3120,32 @@ def action_cloudflared(params):
     if not ready:
         # Si habia un cloudflared nuestro apuntando a este puerto, no dejar la
         # URL publica viva cuando el motor no valida (p. ej. sin auth).
+        cleanup_error = None
         if (cf_pid and pid_alive(cf_pid) and cf_identity
                 and pid_matches(cf_pid, cf_identity, ("cloudflared",))):
             result = terminate_pid(cf_pid, "cloudflared", cf_identity, ("cloudflared",))
             if not terminate_succeeded(result):
-                raise RuntimeError(
-                    f"El servidor remoto no valida ({ready_detail}) y no se pudo detener "
-                    "el cloudflared anterior; se conserva el estado.")
-            state["cloudflared_pid"] = None
-            state["cloudflared_identity"] = None
-            state["tunnel_url"] = None
-            write_json(STATE_PATH, state)
+                cleanup_error = "no se pudo detener el cloudflared anterior"
+            else:
+                state["cloudflared_pid"] = None
+                state["cloudflared_identity"] = None
+                state["tunnel_url"] = None
+                write_json(STATE_PATH, state)
+        if cleanup_error is None:
+            try:
+                stopped_orphan = stop_orphan_cloudflared(port)
+            except RuntimeError as exc:
+                cleanup_error = str(exc)
+            else:
+                if stopped_orphan:
+                    state["cloudflared_pid"] = None
+                    state["cloudflared_identity"] = None
+                    state["tunnel_url"] = None
+                    write_json(STATE_PATH, state)
+        if cleanup_error:
+            raise RuntimeError(
+                f"El servidor remoto no valida ({ready_detail}) y {cleanup_error}; "
+                "se conserva el estado.")
         raise RuntimeError(
             f"El servidor remoto no esta sano o no exige la API key ({ready_detail}); "
             "no se abre ni reutiliza cloudflared.")

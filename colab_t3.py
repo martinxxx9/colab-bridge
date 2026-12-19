@@ -3813,8 +3813,14 @@ def cmd_logs(args):
 
 def _refresh_opencode_after_reconnect(state, base_url):
     """Re-guarda OpenCode tras reconnect si cambio la URL del tunel."""
-    if state.get("configured") is not True:
+    configured = state.get("configured")
+    if configured is False:
         return
+    if configured is not True:
+        # Estados de versiones anteriores: solo si tienen datos completos de OpenCode.
+        required = ("opencode_config", "provider", "display_name", "alias", "api_key")
+        if not all(state.get(key) for key in required) or state.get("context") is None:
+            return
     context = _state_int(state.get("context"), 0) or 0
     output = _state_int(state.get("output"), DEFAULT_OUTPUT) or DEFAULT_OUTPUT
     try:
@@ -3928,7 +3934,7 @@ def cmd_down(args):
         session = args.session or state.get("session") or DEFAULT_SESSION
         emit(f"== colab-t3 down  (sesion: {session}) ==")
         colab = colab_exe()
-        if session == state.get("session"):
+        if colab.exists():
             step(f"Deteniendo la sesion '{session}' en Colab (libera la GPU)...")
         stop_status, stop_detail = _classify_colab_stop(colab, session)
 
