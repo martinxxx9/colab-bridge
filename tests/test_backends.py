@@ -282,13 +282,21 @@ class RemoteAgentTests(unittest.TestCase):
             hub.snapshot_download.side_effect = fake_snapshot
             agent.ensure_hf_hub = lambda: hub
             files = ["a.safetensors", "config.json", "tokenizer.json"]
-            folder = agent.ensure_safetensors("org/model", files, 0.01)
+            seen_payloads = []
+            def fake_worker(label, payload, bytes_fn, progress=None, interval=5.0, worker_code=None):
+                seen_payloads.append(payload)
+                fake_snapshot(repo_id=payload["repo_id"], local_dir=payload["local_dir"],
+                              allow_patterns=payload["allow_patterns"])
+                return ""
+            with patch.object(agent, "_run_hf_download_worker", side_effect=fake_worker):
+                folder = agent.ensure_safetensors("org/model", files, 0.01)
             self.assertTrue((folder / "a.safetensors").is_file())
-            hub.snapshot_download.assert_called_once()
-            self.assertEqual(hub.snapshot_download.call_args.kwargs["allow_patterns"], files)
+            self.assertEqual(len(seen_payloads), 1)
+            self.assertEqual(seen_payloads[0]["allow_patterns"], files)
             # Segunda vez: cache completa, sin duplicados.
-            agent.ensure_safetensors("org/model", files, 0.01)
-            hub.snapshot_download.assert_called_once()
+            with patch.object(agent, "_run_hf_download_worker", side_effect=fake_worker):
+                agent.ensure_safetensors("org/model", files, 0.01)
+            self.assertEqual(len(seen_payloads), 1)
             with self.assertRaises(RuntimeError):
                 agent.ensure_safetensors("org/model", ["evil.py"], 0)
 
@@ -299,8 +307,9 @@ class RemoteAgentTests(unittest.TestCase):
             hub = Mock()
             hub.snapshot_download.side_effect = ConnectionError("red caida")
             agent.ensure_hf_hub = lambda: hub
-            with self.assertRaises(ConnectionError):
-                agent.ensure_safetensors("org/model", ["a.safetensors"], 1)
+            with patch.object(agent, "_run_hf_download_worker", side_effect=ConnectionError("red caida")):
+                with self.assertRaises(ConnectionError):
+                    agent.ensure_safetensors("org/model", ["a.safetensors"], 1)
 
     def test_gguf_command_passes_additional_shards(self):
         cmd = self.agent.gguf_command(

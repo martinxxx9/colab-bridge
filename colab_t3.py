@@ -35,6 +35,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 try:
@@ -88,6 +89,15 @@ SESSION_RE = re.compile(
     r"(?:\s+\|\s+Status:\s*(?P<status>.*?))?\s*$"
 )
 RESULT_RE = re.compile(r"COLAT3_RESULT=(\{.*\})\s*$")
+SESSION_TIMEOUT = 60
+BOOTSTRAP_IDLE_TIMEOUT = 300
+DRIVE_TIMEOUT = 600
+STOP_TIMEOUT = 60
+STREAM_OUTPUT_LIMIT = 256 * 1024
+LOCAL_TIMEOUT_GRACE = 30
+TUNNEL_RETRY_ATTEMPTS = 3
+GRAB_COMMAND_TIMEOUT = 180
+OAUTH_WINDOW = 600.0
 
 
 class ToolError(RuntimeError):
@@ -172,9 +182,22 @@ def _tail(text, lines=12):
     return "\n".join(rows[-lines:])
 
 
+def _child_process_flags(new_group=False):
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if PORTABLE else 0
+        if new_group:
+            flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return flags
+    return 0
+
+
 def run_capture(cmd, timeout=None, env=None, cwd=None):
-    """Ejecuta un comando sin mostrar salida; devuelve CompletedProcess (texto)."""
-    return subprocess.run(
+    """Ejecuta un comando sin mostrar salida; devuelve CompletedProcess (texto).
+
+    El proceso tiene su propio grupo/sesion para poder matar tambien a sus
+    descendientes (pip, git, etc.) cuando vence el timeout.
+    """
+    proc = subprocess.Popen(
         [str(c) for c in cmd],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -182,19 +205,31 @@ def run_capture(cmd, timeout=None, env=None, cwd=None):
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
         env=env,
         cwd=str(cwd) if cwd else None,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if PORTABLE else 0,
+        creationflags=_child_process_flags(new_group=True),
+        start_new_session=(os.name != "nt"),
     )
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc.pid)
+        try:
+            proc.communicate(timeout=10)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode, stdout or "", None)
 
 
-def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None):
+def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=None):
     """Ejecuta un comando mostrando su salida en vivo (stdin heredado).
 
     Se lee en bruto para poder mostrar tambien prompts sin salto de linea
     (por ejemplo el prompt de autenticacion OAuth de `colab`).
-    Devuelve (returncode, salida_completa).
+    `timeout` limita el tiempo total y `idle_timeout` el tiempo sin salida.
+    La salida devuelta se conserva acotada para no crecer sin limite en memoria.
+    Devuelve (returncode, salida_reciente).
     """
     proc = subprocess.Popen(
         [str(c) for c in cmd],
@@ -203,11 +238,38 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None):
         stderr=subprocess.STDOUT,
         env=env,
         cwd=str(cwd) if cwd else None,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if PORTABLE else 0,
+        creationflags=_child_process_flags(new_group=True),
+        start_new_session=(os.name != "nt"),
         bufsize=0,
     )
-    chunks = []
+    chunks = deque()
+    total = [0]
+    output_lock = threading.Lock()
+    last_activity = [time.monotonic()]
+    interactive = [False]
+    interactive_until = [0.0]
+    prompt_window = [""]
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    auth_prompts = ("Enter the authorization code:", "Press Enter after you have granted access",
+                    "https://accounts.google.com/")
+
+    def remember(text):
+        if not text:
+            return
+        with output_lock:
+            chunks.append(text)
+            total[0] += len(text)
+            while total[0] > STREAM_OUTPUT_LIMIT and len(chunks) > 1:
+                total[0] -= len(chunks.popleft())
+            while total[0] > STREAM_OUTPUT_LIMIT and chunks:
+                excess = total[0] - STREAM_OUTPUT_LIMIT
+                head = chunks[0]
+                if len(head) <= excess:
+                    total[0] -= len(head)
+                    chunks.popleft()
+                else:
+                    chunks[0] = head[excess:]
+                    total[0] -= excess
 
     def reader():
         try:
@@ -217,13 +279,19 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None):
                     break
                 text = decoder.decode(data)
                 if text:
-                    chunks.append(text)
+                    last_activity[0] = time.monotonic()
+                    prompt_window[0] = (prompt_window[0] + text)[-128:]
+                    if not interactive[0] and any(marker in prompt_window[0] for marker in auth_prompts):
+                        interactive[0] = True
+                        interactive_until[0] = time.monotonic() + OAUTH_WINDOW
+                    remember(text)
                     if echo:
                         sys.stdout.write(_clean(text))
                         sys.stdout.flush()
             tail = decoder.decode(b"", final=True)
             if tail:
-                chunks.append(tail)
+                last_activity[0] = time.monotonic()
+                remember(tail)
                 if echo:
                     sys.stdout.write(_clean(tail))
                     sys.stdout.flush()
@@ -232,11 +300,27 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None):
 
     thread = threading.Thread(target=reader, daemon=True)
     thread.start()
+    started = time.monotonic()
     timed_out = False
-    try:
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    rc = None
+    while True:
+        try:
+            rc = proc.wait(timeout=0.25)
+            break
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            if interactive[0]:
+                if now >= interactive_until[0]:
+                    timed_out = True
+                    break
+                continue
+            if timeout is not None and now - started >= timeout:
+                timed_out = True
+                break
+            if idle_timeout is not None and now - last_activity[0] >= idle_timeout:
+                timed_out = True
+                break
+    if timed_out:
         kill_process_tree(proc.pid)
         try:
             rc = proc.wait(timeout=10)
@@ -246,9 +330,16 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None):
             emit()
             warn("Tiempo de espera agotado; comando terminado.")
     thread.join(timeout=5)
-    if timed_out and rc == 0:
+    try:
+        if proc.stdout is not None:
+            proc.stdout.close()
+    except OSError:
+        pass
+    if timed_out:
         rc = 124
-    return rc, "".join(chunks)
+    with output_lock:
+        output = "".join(chunks)
+    return rc, output
 
 
 def pid_alive(pid):
@@ -266,30 +357,97 @@ def pid_alive(pid):
         return f'"{pid}"' in (res.stdout or "")
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            stat = stat_path.read_text(encoding="utf-8", errors="replace")
+            if stat.rsplit(")", 1)[1].split()[0] == "Z":
+                return False
+        except (OSError, IndexError):
+            pass
+    return True
+
+
+def _process_cmdline(pid):
+    """Linea de comandos del proceso (mejor esfuerzo, stdlib)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return ""
+    if os.name == "nt":
+        script = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
+        try:
+            res = run_capture(["powershell", "-NoProfile", "-Command", script], timeout=15)
+            return (res.stdout or "").strip()
+        except Exception:
+            return ""
+    try:
+        if sys.platform == "darwin":
+            return run_capture(["ps", "-p", str(pid), "-o", "command="], timeout=5).stdout or ""
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return b" ".join(part for part in raw.split(b"\x00") if part).decode("utf-8", "replace")
+    except OSError:
+        return ""
 
 
 def _is_ssh_pid(pid):
     """Comprueba que el PID sea realmente un proceso ssh antes de matarlo."""
     if not pid_alive(pid):
         return False
-    if os.name == "nt":
-        try:
-            res = run_capture(["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"], timeout=15)
-        except Exception:
-            return False
-        first = (res.stdout or "").splitlines()[0] if (res.stdout or "").strip() else ""
-        return "ssh" in first.lower()
-    try:
-        if sys.platform=="darwin":
-            cmdline=run_capture(["ps","-p",str(int(pid)),"-o","command="],timeout=5).stdout
-        else:
-            cmdline = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode("utf-8", "replace")
-    except OSError:
+    cmdline = _process_cmdline(pid)
+    if not cmdline:
         return False
-    return "ssh" in cmdline and "colab-runtime" in cmdline
+    return "ssh" in cmdline.lower() and "colab-runtime" in cmdline
+
+
+def _ssh_tunnel_matches(pid, local_port=None, session=None):
+    """True solo si el PID es un tunel SSH del bridge para ese puerto/sesion."""
+    if not pid or not pid_alive(pid):
+        return False
+    cmdline = _process_cmdline(pid)
+    if not cmdline:
+        return False
+    low = cmdline.lower()
+    if "ssh" not in low or "colab-runtime" not in low:
+        return False
+    if local_port is not None:
+        pattern = rf"-L\s+127\.0\.0\.1:{int(local_port)}:"
+        if not re.search(pattern, cmdline):
+            return False
+    if session:
+        pattern = rf"--proxy-mode\s+-s\s+{re.escape(str(session))}(?:\s|$)"
+        if not re.search(pattern, cmdline):
+            return False
+    return True
+
+
+def _descendant_pids(pid):
+    """Descendientes vivos de `pid` en POSIX (/proc; mejor esfuerzo)."""
+    children = {}
+    proc = Path("/proc")
+    try:
+        entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return set()
+    for entry in entries:
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            after = stat.rsplit(")", 1)[1].split()
+            parent = int(after[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        children.setdefault(parent, []).append(int(entry.name))
+    found = set()
+    stack = [int(pid)]
+    while stack:
+        current = stack.pop()
+        for child in children.get(current, []):
+            if child not in found:
+                found.add(child)
+                stack.append(child)
+    return found
 
 
 def kill_process_tree(pid, grace=4.0):
@@ -305,25 +463,36 @@ def kill_process_tree(pid, grace=4.0):
         except Exception:
             pass
         return
+    pgid = None
     try:
-        os.killpg(pid, signal.SIGTERM)
+        pgid = os.getpgid(pid)
     except OSError:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
+        pass
+    own_group = pgid == pid
+    targets = _descendant_pids(pid) | {pid}
+
+    def signal_targets(sig):
+        if own_group:
+            try:
+                os.killpg(pid, sig)
+                return
+            except OSError:
+                pass
+        for target in targets:
+            try:
+                os.kill(target, sig)
+            except OSError:
+                pass
+
+    signal_targets(signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        alive = {target for target in targets if pid_alive(target)}
+        if not alive:
             return
-    deadline = time.time() + grace
-    while time.time() < deadline:
-        if not pid_alive(pid):
-            return
+        targets |= alive
         time.sleep(0.2)
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except OSError:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    signal_targets(signal.SIGKILL)
 
 
 # ---------------------------------------------------------------------------
@@ -373,18 +542,29 @@ def _replace_json(path, data):
             tmp.unlink(missing_ok=True)
 
 
-def save_state(state):
+def save_state(state, *, persist_secret=True):
     directory = state_dir()
     directory.mkdir(parents=True, exist_ok=True)
     disk = dict(state)
     if disk.get("secure") and disk.get("api_key"):
-        try:
-            import keyring
-            keyring.set_password("Colab Bridge",disk["session"],disk.pop("api_key"))
-            disk["credential"] = disk["session"]
-        except Exception as exc:
-            raise ToolError("Desbloquea el llavero del sistema o instala keyring.") from exc
+        secret = disk.pop("api_key")
+        if persist_secret:
+            try:
+                import keyring
+                keyring.set_password("Colab Bridge", disk["session"], secret)
+                disk["credential"] = disk["session"]
+            except Exception as exc:
+                raise ToolError("Desbloquea el llavero del sistema o instala keyring.") from exc
     _replace_json(state_path(), disk)
+
+
+def check_keyring(session):
+    """Comprueba el llavero antes de reservar una GPU si se usara --secure."""
+    try:
+        import keyring
+        keyring.get_password("Colab Bridge", session)
+    except Exception as exc:
+        raise ToolError("Desbloquea el llavero del sistema o instala keyring.") from exc
 
 
 def venv_dir():
@@ -707,13 +887,13 @@ def check_endpoint(base_url, api_key, model_id=None, timeout=6):
 
 
 def wait_endpoint(base_url, api_key, model_id, timeout=45, interval=2.0):
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     last = None
     while True:
         last = check_endpoint(base_url, api_key, model_id, timeout=5)
         if last["ok"]:
             return last
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return last
         time.sleep(interval)
 
@@ -986,7 +1166,8 @@ def ensure_ssh_identity(explicit=None):
 
 def get_sessions(colab, echo=True):
     """Lista sesiones activas. Si no hay sesion OAuth, `colab` pide el codigo."""
-    rc, out = run_stream(colab_command(colab, "sessions"), env=colab_env(), echo=echo)
+    rc, out = run_stream(colab_command(colab, "sessions"), env=colab_env(), echo=echo,
+                         timeout=SESSION_TIMEOUT)
     if rc != 0:
         raise ToolError(
             "No se pudo consultar Colab (`colab sessions`). "
@@ -1041,16 +1222,28 @@ def _gpu_failure_kind(out):
             "ReadTimeout", "ConnectTimeout", "timed out", "Timeout", "ConnectionError",
             "Connection refused", "Connection aborted", "ConnectionReset",
             "RemoteDisconnected", "Max retries exceeded", "Temporary failure",
-            "NameResolutionError", "SSLError")):
+            "NameResolutionError", "SSLError", "Tiempo de espera agotado")):
         return "capacity"
     return "other"
+
+
+# Adapted from GodGMN/colab-grab (MIT, (c) 2026 Sergio) -- see licenses/colab-grab.txt
+def _gpu_failure_ambiguous(out):
+    """Timeout o corte de conexion: `colab new` pudo crear la sesion igualmente."""
+    text = ANSI_RE.sub("", str(out or ""))
+    return any(marker in text for marker in (
+        "ReadTimeout", "ConnectTimeout", "timed out", "Timeout", "ConnectionError",
+        "Connection refused", "Connection aborted", "ConnectionReset",
+        "RemoteDisconnected", "Max retries exceeded", "Temporary failure",
+        "NameResolutionError", "SSLError", "Tiempo de espera agotado"))
 
 
 # Adapted from GodGMN/colab-grab (MIT, (c) 2026 Sergio) -- see licenses/colab-grab.txt
 def portable_grab(session, gpus, every, max_wait, high_mem):
     """Reserva integrada (adaptacion de GodGMN/colab-grab; ver THIRD_PARTY.md)."""
     unit = {"h": 3600, "m": 60, "s": 1}.get(max_wait[-1], 1)
-    deadline = time.monotonic() + int(max_wait.rstrip("hms")) * unit
+    now = time.monotonic()
+    deadline = now + int(max_wait.rstrip("hms")) * unit
     candidates = gpus.split(",")
     # Sin reintentos internos del CLI (cada ronda la marca el backoff) y con
     # un timeout acotado para que una peticion colgada no bloquee la busqueda.
@@ -1059,19 +1252,39 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
     fail_streak = 0
     while candidates:
         for gpu in candidates.copy():
+            if now >= deadline:
+                break
             step(f"Solicitando {gpu}...")
             cmd = colab_command(colab_exe(), "new", "-s", session, "--gpu", gpu)
             if high_mem:
                 cmd.append("--high-mem")
-            rc, out = run_stream(cmd, env=env, echo=False)
+            rc, out = run_stream(cmd, env=env, echo=False, timeout=GRAB_COMMAND_TIMEOUT)
             if rc == 0:
                 return gpu
+            local_timeout = rc == 124 or "Tiempo de espera agotado" in str(out or "")
             kind = _gpu_failure_kind(out)
+            if local_timeout:
+                # El watchdog local pudo matar `colab new` cuando la VM ya se
+                # estaba creando en servidor: es un fallo ambiguo.
+                kind = "capacity"
+                ambiguous = True
+            else:
+                ambiguous = kind == "capacity" and _gpu_failure_ambiguous(out)
             if kind == "auth":
                 raise ToolError(
                     "Sesion de Colab caducada o sin permisos (HTTP 401/403). "
                     "Ejecuta `colab-t3 login`."
                 )
+            if ambiguous:
+                # La peticion pudo completarse en servidor aunque el cliente
+                # agotase el timeout: consultar antes de pedir otra GPU.
+                try:
+                    sessions = get_sessions(colab_exe(), echo=False)
+                except Exception:
+                    sessions = {}
+                if session in sessions:
+                    step(f"{gpu} asignada tras un timeout; se adopta la sesion existente.")
+                    return gpu
             if kind == "quota":
                 candidates.remove(gpu)
                 warn(f"{gpu} no disponible para esta cuenta.")
@@ -1081,7 +1294,8 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
                 step(f"{gpu} sin capacidad.")
             else:
                 raise ToolError(_tail(out))
-        remaining = deadline - time.monotonic()
+            now = time.monotonic()
+        remaining = deadline - now
         if not candidates:
             raise ToolError("Ninguna GPU de la lista tiene cuota.")
         if remaining <= 0:
@@ -1093,7 +1307,8 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
         event = "GPU_RETRY" if delay < remaining else "GPU_TIMEOUT"
         step(f"Esperando disponibilidad en Colab... {event}={delay:.2f}")
         time.sleep(delay)
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now >= deadline:
             break
     raise ToolError("Se ha agotado la espera de GPU.")
 
@@ -1105,7 +1320,7 @@ def grab_gpu(session, gpus, every, max_wait, high_mem):
     return portable_grab(session, gpus, every, max_wait, high_mem)
 
 
-def run_remote(agent_path, session, params, colab, timeout=0, echo=True):
+def run_remote(agent_path, session, params, colab, timeout=0, echo=True, idle_timeout=None):
     """Ejecuta remote/agent.py en el kernel de Colab. Devuelve (rc, salida, resultado)."""
     source = "import json as _colat3_json\nPARAMS = _colat3_json.loads(" + repr(json.dumps(params, ensure_ascii=True)) + ")\n"
     source += agent_path.read_text(encoding="utf-8")
@@ -1116,7 +1331,11 @@ def run_remote(agent_path, session, params, colab, timeout=0, echo=True):
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(source)
         cmd = colab_command(colab, "exec", "-s", session, "--timeout", str(timeout), "-f", tmp_name)
-        rc, out = run_stream(cmd, env=colab_env(), echo=echo)
+        local_timeout = (timeout + LOCAL_TIMEOUT_GRACE) if timeout and timeout > 0 else None
+        if timeout == 0 and idle_timeout is None:
+            idle_timeout = BOOTSTRAP_IDLE_TIMEOUT
+        rc, out = run_stream(cmd, env=colab_env(), echo=echo,
+                             timeout=local_timeout, idle_timeout=idle_timeout)
     finally:
         try:
             os.unlink(tmp_name)
@@ -1191,6 +1410,129 @@ def build_ssh_tunnel_args(ssh_exe, proxy_command, identity, local_port, remote_p
     return args
 
 
+def _local_listener_pid(port):
+    """PID del proceso local que escucha en `port` (mejor esfuerzo, sin psutil)."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    if os.name == "nt":
+        try:
+            res = run_capture(["netstat", "-ano"], timeout=10)
+        except Exception:
+            return None
+        for line in (res.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) < 5 or parts[0].upper() != "TCP":
+                continue
+            local = parts[1]
+            if local.rsplit(":", 1)[-1] != str(port):
+                continue
+            if "LISTEN" not in parts[3].upper():
+                continue
+            try:
+                return int(parts[4])
+            except ValueError:
+                continue
+        return None
+    inodes = set()
+    try:
+        for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                rows = Path(name).read_text(encoding="utf-8", errors="replace").splitlines()[1:]
+            except OSError:
+                continue
+            for row in rows:
+                parts = row.split()
+                if len(parts) < 10 or parts[3].upper() != "0A":
+                    continue
+                if parts[1].rsplit(":", 1)[-1].upper() == f"{port:04X}":
+                    inodes.add(parts[9])
+    except Exception:
+        return None
+    if not inodes:
+        return None
+    proc = Path("/proc")
+    try:
+        pids = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return None
+    for entry in pids:
+        try:
+            for fd in (entry / "fd").iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if any(target == f"socket:[{inode}]" for inode in inodes):
+                    return int(entry.name)
+        except OSError:
+            continue
+    return None
+
+
+def _orphan_proxy_pids(session):
+    """PIDs de ProxyCommand `colab_cli ... --proxy-mode -s <session>` huerfanos."""
+    if not session:
+        return []
+    session = str(session)
+    if os.name == "nt":
+        pattern = "(?<!\\S)-s\\s+" + re.escape(session).replace("'", "''") + "(?!\\S)"
+        script = (
+            "Get-CimInstance Win32_Process | Where-Object { "
+            "$_.ProcessId -ne $PID -and $_.Name -match '^(python|py)' -and "
+            "$_.CommandLine.Contains('colab_cli') -and "
+            "$_.CommandLine.Contains('--proxy-mode') -and "
+            f"$_.CommandLine -match '{pattern}' }} | "
+            "ForEach-Object { $_.ProcessId }"
+        )
+        try:
+            res = run_capture(["powershell", "-NoProfile", "-Command", script], timeout=15)
+            return [int(token) for token in (res.stdout or "").split() if token.isdigit()]
+        except Exception:
+            return []
+    pids = []
+    proc = Path("/proc")
+    try:
+        entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            if int(entry.name) == os.getpid():
+                continue
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        parts = [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
+        if not parts:
+            continue
+        joined = " ".join(parts)
+        if "colab_cli.cli" not in joined or "--proxy-mode" not in joined:
+            continue
+        if "-s" in parts and parts.index("-s") + 1 < len(parts) and parts[parts.index("-s") + 1] == session:
+            pids.append(int(entry.name))
+    return pids
+
+
+def _kill_orphan_proxies(session):
+    for pid in _orphan_proxy_pids(session):
+        kill_process_tree(pid, grace=1.0)
+
+
+def _owned_local_tunnel(port, state=None, session=None):
+    """True si el puerto local lo ocupa un tunel SSH nuestro (con o sin PID)."""
+    session = session or (state or {}).get("session")
+    pid = (state or {}).get("tunnel_pid")
+    if pid and _ssh_tunnel_matches(pid, port, session):
+        return True
+    if port_in_use(port):
+        candidate = _local_listener_pid(port)
+        if candidate and _ssh_tunnel_matches(candidate, port, session):
+            return True
+    return False
+
+
 def tunnel_log_path(session):
     return state_dir() / f"tunnel-{session}.log"
 
@@ -1199,16 +1541,26 @@ def open_ssh_tunnel(state, colab, session, identity, local_port, remote_port, ap
                     force_ssh=False):
     """Abre (o reutiliza) un tunel SSH local. Devuelve (base_url, pid|None)."""
     base_url = base_url_from_port(local_port)
-    existing = check_endpoint(base_url, api_key, model_id, timeout=4)
+    existing = {"ok": False}
+    for attempt in range(TUNNEL_RETRY_ATTEMPTS):
+        existing = check_endpoint(base_url, api_key, model_id, timeout=4)
+        if existing["ok"] or attempt == TUNNEL_RETRY_ATTEMPTS - 1:
+            break
+        time.sleep(1)
     if existing["ok"]:
         pid = state.get("tunnel_pid")
-        if pid and pid_alive(pid) and _is_ssh_pid(pid):
+        if not (pid and _ssh_tunnel_matches(pid, local_port, session)):
+            candidate = _local_listener_pid(local_port)
+            if candidate and _ssh_tunnel_matches(candidate, local_port, session):
+                pid = candidate
+        if pid and _ssh_tunnel_matches(pid, local_port, session):
+            state["tunnel_pid"] = pid
             ok(f"Tunel SSH ya activo en {base_url} (PID {pid}).")
             return base_url, pid
         ok(f"Ya hay un tunel sano en {base_url}; se reutiliza.")
         return base_url, None
     old_pid = state.get("tunnel_pid")
-    if old_pid and _is_ssh_pid(old_pid):
+    if old_pid and _ssh_tunnel_matches(old_pid, local_port, session):
         kill_process_tree(old_pid)
         time.sleep(0.5)
     if port_in_use(local_port):
@@ -1221,13 +1573,15 @@ def open_ssh_tunnel(state, colab, session, identity, local_port, remote_port, ap
         raise ToolError("No se encontro el cliente `ssh` (OpenSSH).")
     if not colab.exists():
         raise ToolError("El CLI de Colab no esta instalado en el entorno aislado.")
+    _kill_orphan_proxies(session)
     proxy = make_proxy_command(venv_python(), session, identity, force=force_ssh)
     args = build_ssh_tunnel_args(ssh_exe, proxy, identity, local_port, remote_port)
     log_path = tunnel_log_path(session)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     creationflags = 0
     if os.name == "nt":
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        creationflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     with open(log_path, "wb") as log_file:
         proc = subprocess.Popen(
             args,
@@ -1237,12 +1591,22 @@ def open_ssh_tunnel(state, colab, session, identity, local_port, remote_port, ap
             creationflags=creationflags if os.name == "nt" else 0,
             start_new_session=(os.name != "nt"),
         )
-    state["tunnel_pid"] = proc.pid
-    save_state(state)
+    try:
+        state["tunnel_pid"] = proc.pid
+        save_state(state)
+    except BaseException:
+        try:
+            kill_process_tree(proc.pid)
+        finally:
+            state["tunnel_pid"] = None
+        raise
     step(f"Abriendo tunel SSH local 127.0.0.1:{local_port} -> Colab:127.0.0.1:{remote_port} ...")
-    deadline = time.time() + 35
-    while time.time() < deadline:
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
         if proc.poll() is not None:
+            # Matar el grupo completo limpia tambien un ProxyCommand huerfano.
+            kill_process_tree(proc.pid)
+            _kill_orphan_proxies(session)
             tail = ""
             try:
                 tail = log_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -1266,6 +1630,7 @@ def open_ssh_tunnel(state, colab, session, identity, local_port, remote_port, ap
             return base_url, proc.pid
         time.sleep(1.5)
     kill_process_tree(proc.pid)
+    _kill_orphan_proxies(session)
     state["tunnel_pid"] = None
     save_state(state)
     tail = ""
@@ -1281,9 +1646,18 @@ def open_ssh_tunnel(state, colab, session, identity, local_port, remote_port, ap
 
 def stop_local_tunnel(state):
     pid = state.get("tunnel_pid")
-    if pid and _is_ssh_pid(pid):
+    local_port = state.get("local_port")
+    session = state.get("session")
+    if not (pid and _ssh_tunnel_matches(pid, local_port, session)):
+        pid = None
+        if local_port and port_in_use(local_port):
+            candidate = _local_listener_pid(local_port)
+            if candidate and _ssh_tunnel_matches(candidate, local_port, session):
+                pid = candidate
+    if pid and _ssh_tunnel_matches(pid, local_port, session):
         step(f"Cerrando tunel SSH local (PID {pid})...")
         kill_process_tree(pid)
+    _kill_orphan_proxies(session)
     state["tunnel_pid"] = None
 
 
@@ -1692,6 +2066,16 @@ def test_tools(base_url, key, model):
         return False
 
 
+def _mark_up_failed(state):
+    state["active"] = False
+    state["tunnel_url"] = None
+    state["updated_at"] = _utc_now()
+    try:
+        save_state(state)
+    except Exception:
+        pass
+
+
 def cmd_up(args):
     previous = load_state()
     opts = resolve_up_options(args, previous)
@@ -1704,13 +2088,52 @@ def cmd_up(args):
              "antes de descargarlo; se recomienda --gpu H100.")
     colab = ensure_colab_cli()
 
-    # 1) Sesion de Colab: reutilizar si existe; si no, captarla con colab-grab.
+    # Invalidar cuanto antes el estado activo anterior: si falla la reserva o
+    # el montaje de Drive no debe quedar active=True con una URL muerta.
+    if args.command != "reserve":
+        prev_same_early = isinstance(previous, dict) and previous.get("session") == session
+        if prev_same_early and (previous.get("active") or previous.get("tunnel_url")):
+            early = dict(previous)
+            early.update(active=False, tunnel_url=None, updated_at=_utc_now())
+            try:
+                if early.get("secure"):
+                    save_state(early, persist_secret=False)
+                else:
+                    save_state(early)
+            except Exception as exc:
+                warn(str(exc))
+
+    # 1) Sesion de Colab: comprobar primero (no captura GPU); despues validar
+    # identidad, llavero y puerto local ANTES de capturar una GPU o facturar.
     sessions = get_sessions(colab, echo=True)
+    if session not in sessions and getattr(args, "existing", False):
+        raise ToolError("La VM ya no existe. Vuelve a buscar GPU.")
+    identity = None
+    force_cloudflared = False
+    if args.command != "reserve":
+        if opts["tunnel"] in ("auto", "ssh"):
+            previous_same = previous if isinstance(previous, dict) and previous.get("session") == session else None
+            busy = port_in_use(opts["local_port"])
+            owned = busy and _owned_local_tunnel(opts["local_port"], previous_same, session)
+            if busy and not owned:
+                if opts["tunnel"] == "auto":
+                    warn(f"El puerto local {opts['local_port']} esta ocupado por otro proceso; "
+                         "se usara cloudflared.")
+                    force_cloudflared = True
+                else:
+                    raise ToolError(
+                        f"El puerto local {opts['local_port']} esta ocupado por otro proceso. "
+                        "Elige otro con --local-port."
+                    )
+            if not force_cloudflared:
+                identity = ensure_ssh_identity(opts["identity"] or None)
+        if getattr(args, "secure", False):
+            check_keyring(session)
+    opts["force_cloudflared"] = force_cloudflared
+    new_vm = session not in sessions
     if session in sessions:
         info = sessions[session]
         ok(f"Sesion '{session}' ya activa en Colab (GPU: {info['hardware']}); se reutiliza.")
-    elif getattr(args, "existing", False):
-        raise ToolError("La VM ya no existe. Vuelve a buscar GPU.")
     else:
         grab_gpu(session, opts["gpu"], opts["every"], opts["max_wait"], opts["high_mem"])
         sessions = get_sessions(colab, echo=False)
@@ -1728,26 +2151,54 @@ def cmd_up(args):
 
     if getattr(args,"drive",False):
         step("Montando Google Drive. Autoriza el acceso solo si confías en esta VM.")
-        rc,_=run_stream(colab_command(colab,"drivemount","-s",session),env=colab_env())
+        rc,_=run_stream(colab_command(colab,"drivemount","-s",session),env=colab_env(),timeout=DRIVE_TIMEOUT)
         if rc:
             raise ToolError("No se pudo montar Drive. Desactiva la caché y vuelve a instalar.")
-    # 2) Clave SSH (solo si el tunel puede necesitarla).
-    identity = None
-    if opts["tunnel"] in ("auto", "ssh"):
-        identity = ensure_ssh_identity(opts["identity"] or None)
 
     state = _provisional_state(opts, previous)
-    if getattr(args,"secure",False):
-        state.update(secure=True,active=False,tunnel_url=None,client=args.client,configured=opts["configure"],chat_ok=False,tools_ok=False)
+    secure = bool(getattr(args, "secure", False))
+    prev_same = isinstance(previous, dict) and previous.get("session") == session
+    exposure_changed = False
+    if prev_same:
+        prev_pref = previous.get("tunnel_pref") or previous.get("tunnel_mode") or "auto"
+        prev_mode = previous.get("tunnel_mode")
+        if prev_pref != opts["tunnel"]:
+            exposure_changed = True
+        if opts["tunnel"] in ("ssh", "cloudflared") and prev_mode and prev_mode != opts["tunnel"]:
+            exposure_changed = True
+    # --secure rota la clave solo con VM nueva, sin credencial previa o cambio
+    # de exposicion; un reintento sobre la misma VM conserva la clave y permite
+    # reutilizar el servidor ya cargado.
+    rotate = secure and (new_vm or not (prev_same and previous.get("api_key")) or exposure_changed)
+    if rotate:
         opts["api_key"] = state["api_key"] = secrets.token_urlsafe(32)
+    if secure:
+        state.update(secure=True, active=False, tunnel_url=None, client=args.client,
+                     configured=opts["configure"], chat_ok=False, tools_ok=False)
+    else:
+        state.update(active=False, tunnel_url=None, chat_ok=False, tools_ok=False)
+    if new_vm or not prev_same or not previous.get("session_started_at"):
+        state["session_started_at"] = time.time()
+    had_started = bool(prev_same and previous.get("session_started_at"))
     if identity:
         state["identity"] = str(identity)
     state["gpu_grabbed"] = sessions.get(session, {}).get("hardware") or opts["gpu"]
-    save_state(state)
+    # La credencial nueva de --secure no sustituye a la del llavero hasta que
+    # el bootstrap remoto confirme que el servidor usa realmente esa clave.
+    # Si solo se migra una clave existente de estado local a --secure, se
+    # conserva la clave anterior sin perderla.
+    keep_existing = (secure and not rotate and prev_same
+                     and not previous.get("secure") and bool(previous.get("api_key")))
+    if secure and not keep_existing:
+        save_state(state, persist_secret=False)
+    else:
+        save_state(state)
 
     # 3) Bootstrap remoto (llama.cpp + GGUF + llama-server).
     tunnel_param = opts["tunnel"]
-    if tunnel_param == "auto":
+    if force_cloudflared:
+        tunnel_param = "cloudflared"
+    elif tunnel_param == "auto":
         tunnel_param = "ssh"  # el bootstrap no levanta cloudflared; se decide despues
     params = {
         "action": "bootstrap",
@@ -1793,6 +2244,11 @@ def cmd_up(args):
     if output >= context and context > 0:
         output = max(1024, context // 2)
     served_id = str(res.get("served_model_id") or opts["alias"])
+    if not had_started and not new_vm and res.get("uptime_seconds"):
+        try:
+            state["session_started_at"] = time.time() - float(res["uptime_seconds"])
+        except (TypeError, ValueError):
+            pass
     state.update({
         "gpu_name": res.get("gpu_name") or state.get("gpu_grabbed"),
         "vram_gib": res.get("vram_gib"),
@@ -1801,11 +2257,11 @@ def cmd_up(args):
         "output": output,
         "resolved_model_id": served_id,
         "remote_vram_mib": res.get("vram_gib"),
-        "active": True,
         "updated_at": _utc_now(),
     })
     if res.get("reused"):
         ok("El servidor remoto ya estaba levantado con esta configuracion; se reutiliza.")
+    # Bootstrap confirmado: aqui (y no antes) se guarda la credencial segura.
     save_state(state)
 
     # 4) Tunel local (SSH) o publico con API key (cloudflared).
@@ -1813,7 +2269,7 @@ def cmd_up(args):
     base_url = None
     tunnel_mode = None
     tunnel_error = None
-    if opts["tunnel"] in ("auto", "ssh"):
+    if not force_cloudflared and opts["tunnel"] in ("auto", "ssh"):
         try:
             base_url, tunnel_pid = open_ssh_tunnel(
                 state, colab, session, identity, opts["local_port"], opts["remote_port"],
@@ -1843,10 +2299,10 @@ def cmd_up(args):
             warn("El tunel SSH no esta disponible; se usara cloudflared (URL publica protegida con API key).")
             emit("     Detalle: " + str(tunnel_error).splitlines()[0])
         step("Abriendo tunel Cloudflare hacia el servidor del modelo...")
-        if res.get("tunnel_url") and opts["tunnel"] == "cloudflared":
+        if res.get("tunnel_url") and opts["tunnel"] == "cloudflared" and not force_cloudflared:
             tunnel_root = res["tunnel_url"]
         else:
-            rc2, out2, res2 = run_remote(REMOTE_AGENT, session, {"action": "cloudflared"}, colab, timeout=300, echo=True)
+            rc2, out2, res2 = run_remote(REMOTE_AGENT, session, {"action": "cloudflared"}, colab, timeout=660, echo=True)
             if not isinstance(res2, dict) or not res2.get("ok"):
                 save_state(state)
                 raise ToolError(
@@ -1877,6 +2333,7 @@ def cmd_up(args):
     emit("")
     check = check_endpoint(base_url, opts["api_key"], served_id, timeout=10)
     if not check["ok"]:
+        _mark_up_failed(state)
         raise ToolError(
             f"El endpoint {base_url} no paso la comprobacion final "
             f"(health={check['health_status']}, models={check['models_status']}): {check['detail']}"
@@ -1887,6 +2344,7 @@ def cmd_up(args):
         good, detail = smoke_chat(base_url, opts["api_key"], served_id,
                                   backend=opts.get("backend", "llamacpp"))
         if not good:
+            _mark_up_failed(state)
             raise ToolError(
                 "El modelo aparece en /v1/models pero fallo la peticion de chat: "
                 + detail
@@ -1906,11 +2364,16 @@ def cmd_up(args):
     # 6) Configurar OpenCode.
     if opts["configure"]:
         emit("")
-        _save_opencode(state, base_url=base_url, context=context, output=output, served_model_id=served_id)
+        try:
+            _save_opencode(state, base_url=base_url, context=context, output=output, served_model_id=served_id)
+        except BaseException:
+            _mark_up_failed(state)
+            raise
     else:
         emit("[--] Configuracion de OpenCode omitida (--no-configure).")
 
     state["updated_at"] = _utc_now()
+    state["active"] = True
     save_state(state)
     if opts["configure"] and state.get("client")=="OpenCode":
         ok("OpenCode: opencode run -m "+state["provider"]+"/"+state["alias"]+' "Calcula 17 por 3"')
@@ -2011,74 +2474,102 @@ def cmd_logs(args):
 
 def cmd_reconnect(args):
     state = load_state()
-    if not state.get("active") or not state.get("api_key") or state.get("tunnel_mode") != "ssh":
-        raise ToolError("Sin conexión SSH recuperable. Vuelve a seleccionar la GPU y el modelo.")
+    mode = state.get("tunnel_mode")
+    if not state.get("active") or not state.get("api_key") or mode not in ("ssh", "cloudflared"):
+        raise ToolError("Sin conexión recuperable. Vuelve a seleccionar la GPU y el modelo.")
     colab = ensure_colab_cli()
     session = state["session"]
     if session not in get_sessions(colab):
         raise ToolError("La VM ya no está disponible.")
-    url, pid = open_ssh_tunnel(state,colab,session,Path(state["identity"]),
-        state["local_port"],state["remote_port"],state["api_key"],state["resolved_model_id"])
-    state.update(tunnel_url=url,tunnel_pid=pid)
+    model_id = state.get("resolved_model_id") or state.get("alias")
+    if mode == "ssh":
+        identity = Path(state["identity"]) if state.get("identity") else ensure_ssh_identity(None)
+        url, pid = open_ssh_tunnel(state, colab, session, identity,
+            state["local_port"], state["remote_port"], state["api_key"], model_id)
+        state.update(tunnel_url=url, tunnel_mode="ssh", tunnel_pid=pid, updated_at=_utc_now())
+        save_state(state)
+        ok("Túnel SSH comprobado.")
+        return 0
+    rc, out, res = run_remote(REMOTE_AGENT, session, {"action": "cloudflared"}, colab,
+                              timeout=660, echo=False)
+    if not isinstance(res, dict) or not res.get("ok") or not res.get("tunnel_url"):
+        raise ToolError("No se pudo recuperar el túnel Cloudflare: " + remote_failure(res, out, rc))
+    base_url = str(res["tunnel_url"]).rstrip("/") + "/v1"
+    check = wait_endpoint(base_url, state["api_key"], model_id, timeout=60, interval=3)
+    if not check["ok"]:
+        raise ToolError(
+            f"El túnel Cloudflare no respondió correctamente ({check['detail'] or check['models_status']})."
+        )
+    state.update(tunnel_url=base_url, tunnel_mode="cloudflared", tunnel_pid=None,
+                 updated_at=_utc_now())
     save_state(state)
-    ok("Túnel SSH comprobado.")
+    ok(f"Túnel Cloudflare comprobado: {base_url}")
+    return 0
 
 
 def cmd_down(args):
     state = load_state()
     session = args.session or state.get("session") or DEFAULT_SESSION
     emit(f"== colab-t3 down  (sesion: {session}) ==")
-
+    error = None
     colab = colab_exe()
-    if colab.exists():
-        step(f"Deteniendo la sesion '{session}' en Colab (libera la GPU)...")
-        rc, out = run_stream(colab_command(colab, "stop", "-s", session), env=colab_env(), echo=True)
-        if rc != 0:
-            raise ToolError(
-                "`colab stop` no confirmo la parada (puede que la sesion ya no existiera). "
-                "Verifica con `colab sessions`."
-            )
+    try:
+        if colab.exists():
+            step(f"Deteniendo la sesion '{session}' en Colab (libera la GPU)...")
+            rc, out = run_stream(colab_command(colab, "stop", "-s", session), env=colab_env(),
+                                 echo=True, timeout=STOP_TIMEOUT)
+            if rc != 0:
+                error = ToolError(
+                    "`colab stop` no confirmo la parada (puede que la sesion ya no existiera). "
+                    "Verifica con `colab sessions`."
+                )
+            else:
+                ok("Sesion de Colab detenida.")
         else:
-            ok("Sesion de Colab detenida.")
-    else:
-        raise ToolError("Sin cliente de Colab. No se pudo confirmar la parada.")
+            error = ToolError("Sin cliente de Colab. No se pudo confirmar la parada.")
+    finally:
+        # A different named VM has no ownership of the current local connection.
+        # La limpieza local se hace siempre (aunque falle colab stop) para no
+        # dejar tuneles, configuracion o credenciales obsoletas.
+        if session == state.get("session"):
+            stop_local_tunnel(state)
+            if args.remove_config and state.get("provider"):
+                cfg_path = Path(state.get("opencode_config") or default_opencode_config()).expanduser()
+                try:
+                    changed, backup = update_opencode_provider(cfg_path, state["provider"], None)
+                    if changed:
+                        ok(f"Proveedor '{state['provider']}' eliminado de {cfg_path}")
+                        if backup:
+                            emit(f"     Copia de seguridad: {backup}")
+                    else:
+                        emit("[--] El proveedor no estaba en la configuracion de OpenCode.")
+                except ToolError as exc:
+                    warn(str(exc))
 
-    # A different named VM has no ownership of the current local connection.
+            if state.get("secure"):
+                if state.get("configured"):
+                    try:
+                        path = Path(state["opencode_config"])
+                        entry = load_opencode_doc(path).get("providers",{}).get(state["provider"],{})
+                        if state.get("api_key") and entry.get("settings",{}).get("apiKey")==state["api_key"]:
+                            update_opencode_provider(path,state["provider"],None,backup_enabled=False)
+                            reload_opencode_service()
+                    except (OSError,ToolError) as exc:
+                        warn(str(exc))
+                try:
+                    import keyring
+                    keyring.delete_password("Colab Bridge",session)
+                except Exception:
+                    warn("Comprueba el llavero del sistema.")
+                state.pop("credential",None)
+                state.pop("api_key",None)
+            state.update({"tunnel_pid": None, "tunnel_url": None, "active": False,
+                          "updated_at": _utc_now()})
+            save_state(state)
+    if error is not None:
+        raise error
     if session != state.get("session"):
         return 0
-    stop_local_tunnel(state)
-    if args.remove_config and state.get("provider"):
-        cfg_path = Path(state.get("opencode_config") or default_opencode_config()).expanduser()
-        try:
-            changed, backup = update_opencode_provider(cfg_path, state["provider"], None)
-            if changed:
-                ok(f"Proveedor '{state['provider']}' eliminado de {cfg_path}")
-                if backup:
-                    emit(f"     Copia de seguridad: {backup}")
-            else:
-                emit("[--] El proveedor no estaba en la configuracion de OpenCode.")
-        except ToolError as exc:
-            warn(str(exc))
-
-    if state.get("secure"):
-        if state.get("configured"):
-            try:
-                path = Path(state["opencode_config"])
-                entry = load_opencode_doc(path).get("providers",{}).get(state["provider"],{})
-                if state.get("api_key") and entry.get("settings",{}).get("apiKey")==state["api_key"]:
-                    update_opencode_provider(path,state["provider"],None,backup_enabled=False)
-                    reload_opencode_service()
-            except (OSError,ToolError) as exc:
-                warn(str(exc))
-        try:
-            import keyring
-            keyring.delete_password("Colab Bridge",session)
-        except Exception:
-            warn("Comprueba el llavero del sistema.")
-        state.pop("credential",None)
-        state.pop("api_key",None)
-    state.update({"tunnel_pid": None, "tunnel_url": None, "active": False, "updated_at": _utc_now()})
-    save_state(state)
     emit("")
     ok("Listo. La GPU ya no deberia estar consumiendo unidades.")
     emit("Si T3 Code tiene un hilo usando este modelo, cambia el hilo a otro modelo o actualiza proveedores.")
