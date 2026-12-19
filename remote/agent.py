@@ -167,51 +167,73 @@ def tail_file(path, lines=40):
     return "\n".join(text.splitlines()[-lines:])
 
 
-def trim_log_file(path, max_bytes=LOG_MAX_BYTES):
-    """Recorta un log en su sitio conservando la mitad final si supera el limite."""
-    try:
-        size = Path(path).stat().st_size
-    except OSError:
-        return False
-    if size <= max_bytes:
-        return False
-    keep = min(size, max(1, max_bytes // 2))
-    try:
-        with open(path, "r+b") as stream:
-            stream.seek(size - keep)
-            data = stream.read(keep)
-            stream.seek(0)
-            stream.write(data)
-            stream.truncate()
-        return True
-    except OSError:
-        return False
-
-
-_LOGS_ROTATOR = {"started": False}
-
-
-def ensure_log_rotator():
-    """Hilo daemon unico en el kernel que poda server.log y cloudflared.log."""
-    if _LOGS_ROTATOR.get("started"):
-        return
-    _LOGS_ROTATOR["started"] = True
-
-    def loop():
-        while True:
-            time.sleep(LOG_ROTATE_INTERVAL)
-            trim_log_file(SERVER_LOG)
-            trim_log_file(TUNNEL_LOG)
-
-    threading.Thread(target=loop, daemon=True).start()
-
-
 def prepare_log(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "wb"):
         pass
     return path
+
+
+def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
+    """Lee la salida del hijo y la escribe en un log acotado con rotacion propia.
+
+    Al ser este hilo el unico escritor del archivo, la rotacion no compite con
+    el proceso servidor (que escribe en su pipe, no en el log).
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def pump():
+        stream = getattr(proc, "stdout", None)
+        current = None
+        size = 0
+        try:
+            current = open(path, "wb")
+            while stream is not None:
+                try:
+                    chunk = stream.read(4096)
+                except Exception:
+                    break
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", "replace")
+                if size + len(chunk) > max_bytes:
+                    try:
+                        current.close()
+                        backup = Path(str(path) + ".1")
+                        try:
+                            os.replace(str(path), str(backup))
+                        except OSError:
+                            pass
+                        current = open(path, "wb")
+                        size = 0
+                    except OSError:
+                        pass
+                if len(chunk) > max_bytes:
+                    chunk = chunk[-max_bytes:]
+                try:
+                    current.write(chunk)
+                    current.flush()
+                    size += len(chunk)
+                except OSError:
+                    break
+        except Exception:
+            pass
+        finally:
+            try:
+                if current is not None:
+                    current.close()
+            except Exception:
+                pass
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=pump, daemon=True).start()
 
 
 def reap_async(proc):
@@ -228,58 +250,137 @@ def reap_async(proc):
         pass
 
 
-def _run_download_watchdog(label, call, bytes_fn, progress=None,
-                            stall_timeout=None, deadline_seconds=None, interval=5.0):
-    """Ejecuta una descarga bloqueante vigilando bytes y plazo maximo.
+HF_DOWNLOAD_WORKER = r"""
+import json, sys
+import huggingface_hub as hub
+try:
+    hub.utils.disable_progress_bars()
+except Exception:
+    pass
+params = json.loads(sys.stdin.read())
+if params["mode"] == "snapshot":
+    hub.snapshot_download(repo_id=params["repo_id"], local_dir=params["local_dir"],
+                          allow_patterns=params["allow_patterns"])
+else:
+    hub.hf_hub_download(repo_id=params["repo_id"], filename=params["filename"],
+                        local_dir=params["local_dir"])
+"""
 
-    Si los bytes no cambian durante `stall_timeout` o se supera el deadline,
-    lanza RuntimeError para que no se siga facturando GPU con la descarga colgada.
-    """
-    stall_timeout = HF_STALL_TIMEOUT if stall_timeout is None else float(stall_timeout)
-    deadline_seconds = HF_DOWNLOAD_DEADLINE if deadline_seconds is None else float(deadline_seconds)
-    result = {"value": None, "error": None}
-    done = threading.Event()
 
-    def worker():
+def _download_progress_bytes(folder):
+    """Bytes en destino y caches HF/Xet (incluye staging fuera de local_dir)."""
+    roots = [Path(folder)]
+    for var in ("HF_HOME", "HF_HUB_CACHE", "HF_XET_CACHE", "XDG_CACHE_HOME"):
+        value = os.environ.get(var)
+        if value:
+            roots.append(Path(value))
+            if var == "XDG_CACHE_HOME":
+                roots.append(Path(value) / "huggingface")
+    try:
+        roots.append(Path.home() / ".cache" / "huggingface")
+    except Exception:
+        pass
+    roots.append(Path("/root/.cache/huggingface"))
+    seen = set()
+    total = 0
+    for root in roots:
         try:
-            result["value"] = call()
-        except BaseException as exc:  # noqa: BLE001
-            result["error"] = exc
-        finally:
-            done.set()
+            key = str(root.resolve())
+        except Exception:
+            key = str(root)
+        if key in seen or not root.is_dir():
+            continue
+        seen.add(key)
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+    return total
 
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    started = time.monotonic()
-    last_change = started
-    last_bytes = bytes_fn()
-    last_report = started
-    while not done.is_set():
-        done.wait(min(1.0, max(0.05, interval)))
-        if done.is_set():
-            break
-        now = time.monotonic()
-        current = bytes_fn()
-        if current != last_bytes:
-            last_bytes = current
-            last_change = now
-        if now - started >= deadline_seconds:
+
+def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.0,
+                            worker_code=None):
+    """Descarga HF en un subproceso matable y lo vigila por bytes y deadline.
+
+    Al vencer el stall/deadline se mata el grupo del subproceso: no queda una
+    descarga en segundo plano compitiendo con el siguiente reintento.
+    """
+    stall_timeout = float(HF_STALL_TIMEOUT)
+    deadline_seconds = float(HF_DOWNLOAD_DEADLINE)
+    code = worker_code or HF_DOWNLOAD_WORKER
+    env = os.environ.copy()
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    popen_kwargs = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        **popen_kwargs,
+    )
+    try:
+        try:
+            proc.stdin.write(json.dumps(payload))
+            proc.stdin.close()
+        except Exception:
+            pass
+        started = time.monotonic()
+        last_change = started
+        last_bytes = bytes_fn()
+        last_report = started
+        failure = None
+        while True:
+            try:
+                proc.wait(timeout=min(0.25, max(0.05, interval)))
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            now = time.monotonic()
+            current = bytes_fn()
+            if current != last_bytes:
+                last_bytes = current
+                last_change = now
+            if now - started >= deadline_seconds:
+                failure = (f"La descarga de {label} supero el plazo maximo de "
+                           f"{int(deadline_seconds)} s sin completarse.")
+                break
+            if now - last_change >= stall_timeout:
+                failure = (f"La descarga de {label} esta estancada sin progreso durante "
+                           f"{int(stall_timeout)} s.")
+                break
+            if progress is not None and now - last_report >= interval:
+                last_report = now
+                progress(now, current, started)
+        if failure is not None:
+            _terminate_process_tree(proc)
+        try:
+            out, _ = proc.communicate(timeout=5)
+        except Exception:
+            out = ""
+        if failure is not None:
+            raise RuntimeError(failure)
+        if proc.returncode != 0:
+            detail = redact(tail_file_text(out, 12))
             raise RuntimeError(
-                f"La descarga de {label} supero el plazo maximo de "
-                f"{int(deadline_seconds)} s sin completarse."
+                f"La descarga de {label} fallo (codigo {proc.returncode})"
+                + (f":\n{detail}" if detail else "")
             )
-        if now - last_change >= stall_timeout:
-            raise RuntimeError(
-                f"La descarga de {label} esta estancada sin progreso durante "
-                f"{int(stall_timeout)} s."
-            )
-        if progress is not None and now - last_report >= interval:
-            last_report = now
-            progress(now, current, started)
-    thread.join(timeout=1)
-    if result["error"] is not None:
-        raise result["error"]
-    return result["value"]
+        return out
+    finally:
+        if proc.poll() is None:
+            _terminate_process_tree(proc)
 
 
 def _terminate_process_tree(proc, grace=4.0):
@@ -412,7 +513,7 @@ def served_model_ids(port, api_key, timeout=8):
     return ids
 
 
-def served_context(port, api_key, fallback, timeout=8):
+def _served_context_value(port, api_key, timeout=8):
     status, body, _raw = http_json(f"http://127.0.0.1:{port}/props", api_key, timeout=timeout)
     if status == 200 and isinstance(body, dict):
         dgs = body.get("default_generation_settings")
@@ -420,7 +521,12 @@ def served_context(port, api_key, fallback, timeout=8):
             return dgs["n_ctx"]
         if isinstance(body.get("n_ctx"), int) and body["n_ctx"] > 0:
             return body["n_ctx"]
-    return fallback
+    return None
+
+
+def served_context(port, api_key, fallback, timeout=8):
+    value = _served_context_value(port, api_key, timeout=timeout)
+    return fallback if value is None else value
 
 
 def pid_alive(pid):
@@ -761,22 +867,18 @@ def ensure_model(repo, filename):
                 return cached
     folder.mkdir(parents=True, exist_ok=True)
 
-    def partial_bytes():
-        try:
-            return sum(f.stat().st_size for f in folder.rglob("*.incomplete"))
-        except OSError:
-            return 0
-
     def progress(now, current, started):
         log(f"TRANSFER_GIB={current / 1024**3:.2f}")
         log(f"Descargando {filename}... ({int(now - started)} s)")
 
     log(f"Descargando {repo} :: {filename} (se reanuda si ya existe)...")
-    path = Path(_run_download_watchdog(
-        filename,
-        lambda: hub.hf_hub_download(repo_id=str(repo), filename=filename, local_dir=str(folder)),
-        partial_bytes, progress=progress, interval=2.0,
-    ))
+    payload = {"mode": "gguf", "repo_id": str(repo), "filename": filename,
+               "local_dir": str(folder)}
+    _run_hf_download_worker(
+        filename, payload, lambda: _download_progress_bytes(folder),
+        progress=progress, interval=2.0,
+    )
+    path = folder / filename
     if not path.is_file() or path.stat().st_size < 1024 * 1024:
         raise RuntimeError(f"La descarga de {filename} no produjo un archivo valido.")
     log(f"Listo: {filename} ({path.stat().st_size / 1024**3:.2f} GiB)")
@@ -852,11 +954,11 @@ def ensure_safetensors(repo, files, download_gib=0):
     last[1] = started_at
     log(f"Descargando {repo} directamente de Hugging Face a la VM "
         f"({len(files)} archivos, se reanuda si ya existe)...")
-    _run_download_watchdog(
-        repo,
-        lambda: hub.snapshot_download(repo_id=str(repo), local_dir=str(folder),
-                                      allow_patterns=files),
-        downloaded_bytes, progress=progress, interval=5.0,
+    payload = {"mode": "snapshot", "repo_id": str(repo), "local_dir": str(folder),
+               "allow_patterns": files}
+    _run_hf_download_worker(
+        repo, payload, lambda: _download_progress_bytes(folder),
+        progress=progress, interval=5.0,
     )
     if not safetensors_cached(folder, files):
         raise RuntimeError("La descarga Safetensors no produjo todos los archivos "
@@ -907,25 +1009,42 @@ def _git_clone_valid(target):
     try:
         head = run(["git", "-C", str(target), "rev-parse", "--verify", "HEAD"],
                    quiet=True, check=False, timeout=30)
-        if head.returncode != 0:
+        if head.returncode != 0 or (head.stdout or "").strip() != MISTRAL_FORK_WHEEL_COMMIT:
             return False
         remote = run(["git", "-C", str(target), "remote", "get-url", "origin"],
                      quiet=True, check=False, timeout=30)
         url = (remote.stdout or "").strip().rstrip("/")
-        return remote.returncode == 0 and url == MISTRAL_FORK_REPO.rstrip("/")
+        if remote.returncode != 0 or url != MISTRAL_FORK_REPO.rstrip("/"):
+            return False
+        files = run(["git", "-C", str(target), "ls-files"],
+                    quiet=True, check=False, timeout=30)
+        if files.returncode != 0 or not (files.stdout or "").strip():
+            return False
+        clean = run(["git", "-C", str(target), "diff-index", "--quiet", "HEAD", "--"],
+                    quiet=True, check=False, timeout=30)
+        return clean.returncode == 0
     except Exception:
         return False
+
+
+def _vllm_version_status(timeout=30):
+    """('ok'|'error'|'timeout'|'missing', salida de vllm --version)."""
+    exe = shutil.which("vllm")
+    if not exe:
+        return "missing", ""
+    try:
+        proc = run([exe, "--version"], quiet=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "timeout", ""
+    except Exception:
+        return "error", ""
+    output = (proc.stdout or "").strip()
+    return ("ok" if proc.returncode == 0 else "error"), output
 
 
 def _vllm_works():
-    exe = shutil.which("vllm")
-    if not exe:
-        return False
-    try:
-        proc = run([exe, "--version"], quiet=True, check=False, timeout=60)
-    except Exception:
-        return False
-    return proc.returncode == 0
+    status, _ = _vllm_version_status(timeout=30)
+    return status == "ok"
 
 
 def ensure_vllm(backend):
@@ -933,9 +1052,24 @@ def ensure_vllm(backend):
     marker = WORK / f".backend-{backend}.json"
     marker_data = read_json(marker)
     if (shutil.which("vllm") and isinstance(marker_data, dict)
-            and marker_data.get("backend") == backend and _vllm_works()):
-        log(f"Motor {backend} ya instalado en la VM; se reutiliza.")
-        return
+            and marker_data.get("backend") == backend):
+        status, current = _vllm_version_status(timeout=30)
+        stored = marker_data.get("version_output")
+        if status == "ok" and (not stored or stored == current):
+            log(f"Motor {backend} ya instalado en la VM; se reutiliza.")
+            return
+        if status == "timeout":
+            # Un timeout de --version no demuestra que la instalacion este rota;
+            # no reinstalar en bucle ni duplicar el trabajo pesado.
+            log(f"Aviso: `vllm --version` no respondio a tiempo; se conserva {backend}.")
+            return
+    # Cualquier instalacion previa de otro backend comparte el binario `vllm`:
+    # se invalidan todos los markers antes de reinstalar.
+    for old_marker in Path(WORK).glob(".backend-*.json"):
+        try:
+            old_marker.unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
         marker.unlink(missing_ok=True)
     except OSError:
@@ -949,8 +1083,10 @@ def ensure_vllm(backend):
                    VLLM_PRECOMPILED_WHEEL_COMMIT=MISTRAL_FORK_WHEEL_COMMIT)
         target = Path(commands[0][-1])
         if not _git_clone_valid(target):
-            if target.exists():
+            if target.is_dir():
                 shutil.rmtree(target, ignore_errors=True)
+            elif target.exists():
+                target.unlink(missing_ok=True)
             tmp = target.with_name(target.name + f".tmp-{os.getpid()}")
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
@@ -959,6 +1095,12 @@ def ensure_vllm(backend):
             try:
                 with Heartbeat("Instalando vLLM (fork Mistral)"):
                     run(clone_cmd, env=env, timeout=3600)
+                if not _git_clone_valid(tmp):
+                    run(["git", "-C", str(tmp), "fetch", "--depth", "1", "origin",
+                         MISTRAL_FORK_WHEEL_COMMIT], env=env, check=False,
+                        quiet=True, timeout=600)
+                    run(["git", "-C", str(tmp), "checkout", "--detach",
+                         MISTRAL_FORK_WHEEL_COMMIT], env=env, timeout=300)
                 if not _git_clone_valid(tmp):
                     raise RuntimeError("El clon del fork de Mistral quedo incompleto; se reintentara.")
                 if target.exists():
@@ -977,9 +1119,11 @@ def ensure_vllm(backend):
                  "--disable-pip-version-check", "vllm"], timeout=3600)
     else:
         raise RuntimeError(f"Motor Safetensors desconocido: {backend!r}")
-    if not _vllm_works():
+    status, version_output = _vllm_version_status(timeout=120)
+    if status != "ok":
         raise RuntimeError(f"La instalacion de {backend} no dejo un comando vllm funcional.")
     write_json(marker, {"backend": backend,
+                        "version_output": version_output,
                         "wheel_commit": MISTRAL_FORK_WHEEL_COMMIT
                         if backend == "vllm-mistral-fork" else "",
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
@@ -1069,6 +1213,7 @@ def bootstrap_result(state, served, context, output, reused):
         "compute_capability": state.get("compute_capability", ""),
         "model_path": state.get("model_path"),
         "model_size_gb": state.get("model_size_gb"),
+        "uptime_seconds": state.get("uptime_seconds"),
     }
 
 
@@ -1152,27 +1297,70 @@ def find_listener_pid(port):
     return None
 
 
-def _server_cmdline(pid):
+def _server_cmdline_tokens(pid):
     try:
         raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
     except (OSError, TypeError, ValueError):
-        return ""
-    return raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
 
 
-def _looks_like_expected_server(pid, cfg):
+def _server_cmdline(pid):
+    return " ".join(_server_cmdline_tokens(pid))
+
+
+def _flag_value(tokens, flag):
+    for index, token in enumerate(tokens):
+        if token == flag and index + 1 < len(tokens):
+            return tokens[index + 1]
+        if token.startswith(flag + "="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def _looks_like_expected_server(pid, cfg, any_port=False):
     if not pid:
         return False
-    cmdline = _server_cmdline(pid)
-    if not cmdline:
+    tokens = _server_cmdline_tokens(pid)
+    if not tokens:
         return False
-    port_ok = (f"--port {cfg['port']}" in cmdline
-               or f"--port={cfg['port']}" in cmdline)
-    identity = str(cfg.get("alias") or "") in cmdline
+    first = Path(tokens[0]).name.lower()
+    joined = " ".join(tokens[:4]).lower()
+    if not ("llama-server" in first or "vllm" in first or "vllm" in joined):
+        return False
+    port_value = _flag_value(tokens, "--port")
+    port_ok = port_value is not None if any_port else port_value == str(cfg["port"])
+    if not port_ok:
+        return False
+    alias = str(cfg.get("alias") or "")
+    identity = False
+    for flag in ("--alias", "--served-model-name"):
+        if alias and _flag_value(tokens, flag) == alias:
+            identity = True
     model_file = str(cfg.get("model_file") or "")
-    if model_file and model_file in cmdline:
+    if model_file and any(Path(token).name == model_file for token in tokens):
         identity = True
-    return port_ok and identity
+    return bool(identity)
+
+
+def find_other_bridge_server_pids(cfg):
+    """PIDs de servidores del bridge con la misma identidad/config en otro puerto."""
+    pids = []
+    proc = Path("/proc")
+    try:
+        entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            pid = int(entry.name)
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        if _looks_like_expected_server(pid, cfg, any_port=True):
+            pids.append(pid)
+    return pids
 
 
 def adopt_running_server(cfg, context, output, gpu):
@@ -1189,13 +1377,17 @@ def adopt_running_server(cfg, context, output, gpu):
     served = alias if alias in ids else ids[0]
     if served != alias:
         return None
-    ctx_now = served_context(port, api_key, context, timeout=STATUS_PROPS_TIMEOUT)
+    ctx_now = _served_context_value(port, api_key, timeout=STATUS_PROPS_TIMEOUT)
+    if ctx_now is None:
+        log(f"No se pudo verificar el contexto del servidor en {port} (/props fallo); no se adopta.")
+        return None
     if context and ctx_now != context:
         log(f"El servidor escuchando en {port} tiene contexto {ctx_now} y se pidio {context}; no se adopta.")
         return None
     pid = find_listener_pid(port)
     state = {
         "pid": pid,
+        "ready": True,
         "config": cfg,
         "gpu": gpu.get("name", "?"),
         "vram_mib": int(gpu.get("vram_mib") or 0),
@@ -1210,7 +1402,7 @@ def adopt_running_server(cfg, context, output, gpu):
     }
     write_json(STATE_PATH, state)
     out_now = resolve_output(output, ctx_now)
-    log(f"Servidor sano ya en marcha en 127.0.0.1:{port}; se adopta tras verificar clave y modelo.")
+    log(f"Servidor sano ya en marcha en 127.0.0.1:{port}; se adopta tras verificar clave, modelo y contexto.")
     return bootstrap_result(state, served, ctx_now, out_now, reused=True)
 
 
@@ -1233,6 +1425,10 @@ def action_bootstrap(params):
         MODELS.mkdir(parents=True,exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     gpu = detect_gpu()
+    try:
+        uptime_seconds = vm_resources().get("uptime_seconds")
+    except Exception:
+        uptime_seconds = None
     log(f"GPU: {gpu['name']} | VRAM: {gpu['vram_mib'] / 1024:.1f} GiB "
         f"(libre {gpu.get('vram_free_mib', 0) / 1024:.1f}) | driver {gpu['driver']} "
         f"| CC {gpu.get('compute_capability') or '?'}")
@@ -1253,11 +1449,23 @@ def action_bootstrap(params):
     if not params.get("restart") and isinstance(old, dict) and old.get("config") == cfg and old_alive:
         log("El servidor ya esta configurado con estos parametros; comprobando salud...")
         try:
-            reuse_timeout = min(int(params.get("load_timeout") or REUSE_READY_TIMEOUT),
-                                REUSE_READY_TIMEOUT)
+            if old.get("ready") is True:
+                # Ya estaba listo: si ahora esta colgado, reiniciar pronto.
+                reuse_timeout = min(int(params.get("load_timeout") or REUSE_READY_TIMEOUT),
+                                    REUSE_READY_TIMEOUT)
+            else:
+                # Estado de version anterior o servidor aun cargando el modelo.
+                reuse_timeout = int(params.get("load_timeout") or 900)
             served = wait_ready(old["pid"], port, api_key, alias, timeout=reuse_timeout)
             ctx_now = served_context(port, api_key, context)
             out_now = resolve_output(output, ctx_now)
+            if old.get("ready") is not True:
+                try:
+                    old["ready"] = True
+                    if Path(STATE_PATH).parent.is_dir():
+                        write_json(STATE_PATH, old)
+                except Exception:
+                    pass
             log("Servidor reutilizado; no hace falta descargar ni reiniciar nada.")
             return bootstrap_result(old, served, ctx_now, out_now, reused=True)
         except RuntimeError as exc:
@@ -1293,6 +1501,11 @@ def action_bootstrap(params):
             raise RuntimeError(
                 f"El puerto remoto {port} sigue ocupado tras parar el servidor anterior. Usa --remote-port."
             )
+    # Si server.json faltaba o estaba corrupto, puede quedar un servidor del
+    # bridge consumiendo GPU en otro puerto: pararlo solo si coincide identidad.
+    for other_pid in find_other_bridge_server_pids(cfg):
+        log(f"Parando servidor previo del bridge en otro puerto (PID {other_pid})...")
+        terminate_pid(other_pid, "servidor del modelo anterior")
 
     # 4) Espacio en disco antes de descargar nada.
     free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
@@ -1342,22 +1555,22 @@ def action_bootstrap(params):
     WORK.mkdir(parents=True, exist_ok=True)
     log(start_label)
     prepare_log(SERVER_LOG)
-    with open(SERVER_LOG, "ab") as log_file:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(tag_dir),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(tag_dir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+    start_log_pump(proc, SERVER_LOG)
     reap_async(proc)
-    ensure_log_rotator()
     try:
         state = {
             "pid": proc.pid,
+            "ready": False,
             "config": cfg,
             "gpu": gpu["name"],
             "vram_mib": int(gpu["vram_mib"]),
@@ -1370,6 +1583,7 @@ def action_bootstrap(params):
                  if Path(model_path).is_dir() else Path(model_path).stat().st_size)
                 / 1024**3, 2),
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "uptime_seconds": uptime_seconds,
             "cloudflared_pid": None,
             "tunnel_url": None,
         }
@@ -1395,6 +1609,12 @@ def action_bootstrap(params):
     if ctx_now != context:
         log(f"Aviso: el servidor reporta contexto real {ctx_now} (se pidio {context}).")
     out_now = resolve_output(output, ctx_now)
+    state["ready"] = True
+    state["ready_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        write_json(STATE_PATH, state)
+    except Exception:
+        pass
     log(f"Servidor listo en 127.0.0.1:{port} (modelo: {served}, contexto: {ctx_now}, salida: {out_now})")
     return bootstrap_result(state, served, ctx_now, out_now, reused=False)
 
@@ -1414,15 +1634,25 @@ def _url_works(root_url, api_key):
     return status == 200
 
 
+def _cloudflared_runs(path):
+    try:
+        proc = run([str(path), "--version"], quiet=True, check=False, timeout=30)
+    except Exception:
+        return False
+    return proc.returncode == 0 and "cloudflared" in (proc.stdout or "").lower()
+
+
 def _cloudflared_valid(path):
     try:
         path = Path(path)
         if not path.is_file() or path.stat().st_size < 1024 * 1024:
             return False
         with path.open("rb") as stream:
-            return stream.read(4) == b"\x7fELF"
+            if stream.read(4) != b"\x7fELF":
+                return False
     except OSError:
         return False
+    return _cloudflared_runs(path)
 
 
 def ensure_cloudflared_bin():
@@ -1446,12 +1676,12 @@ def ensure_cloudflared_bin():
             run(["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3",
                  "--connect-timeout", "20", "-sS", "-o", str(tmp), CLOUDFLARED_URL],
                 quiet=True, timeout=600)
-        if not _cloudflared_valid(tmp):
-            raise RuntimeError("La descarga de cloudflared no produjo un binario valido.")
         try:
             tmp.chmod(tmp.stat().st_mode | 0o111)
         except OSError:
             pass
+        if not _cloudflared_valid(tmp):
+            raise RuntimeError("La descarga de cloudflared no produjo un binario valido.")
         os.replace(str(tmp), str(CLOUDFLARED_BIN))
     finally:
         try:
@@ -1490,18 +1720,17 @@ def action_cloudflared(params):
 
     log(f"Abriendo tunel Cloudflare hacia http://127.0.0.1:{port} ...")
     prepare_log(TUNNEL_LOG)
-    with open(TUNNEL_LOG, "ab") as tunnel_file:
-        proc = subprocess.Popen(
-            [str(CLOUDFLARED_BIN), "tunnel", "--no-autoupdate", "--protocol", "http2",
-             "--http-host-header", f"localhost:{port}", "--url", f"http://127.0.0.1:{port}"],
-            stdin=subprocess.DEVNULL,
-            stdout=tunnel_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
+    proc = subprocess.Popen(
+        [str(CLOUDFLARED_BIN), "tunnel", "--no-autoupdate", "--protocol", "http2",
+         "--http-host-header", f"localhost:{port}", "--url", f"http://127.0.0.1:{port}"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+    start_log_pump(proc, TUNNEL_LOG)
     reap_async(proc)
-    ensure_log_rotator()
     try:
         deadline = time.monotonic() + 60
         tunnel_url = None
@@ -1559,6 +1788,11 @@ def vm_resources():
         resources.update(disk_total=disk.total, disk_used=disk.used)
     except OSError:
         pass
+    try:
+        uptime = Path("/proc/uptime").read_text(encoding="utf-8").split()[0]
+        resources["uptime_seconds"] = int(float(uptime))
+    except (OSError, ValueError, IndexError):
+        pass
     return resources
 
 
@@ -1600,15 +1834,26 @@ def action_status(params):
     }
 
 
+def tail_log_rotated(path, lines=40):
+    """Ultimas lineas juntando el log actual y su copia rotada .1."""
+    current = read_text(path).splitlines()
+    if len(current) < lines:
+        previous = read_text(str(path) + ".1").splitlines()
+        rows = (previous + current)[-lines:]
+    else:
+        rows = current[-lines:]
+    return "\n".join(rows) or "(sin salida)"
+
+
 def action_logs(params):
     lines = int(params.get("lines") or 80)
     log(f"===== server.log (ultimas {lines} lineas) =====")
     state = read_json(STATE_PATH) or {}
     secret = (state.get("config") or {}).get("api_key", "")
-    print(redact(tail_file(SERVER_LOG, lines), [secret]), flush=True)
-    if Path(TUNNEL_LOG).exists():
+    print(redact(tail_log_rotated(SERVER_LOG, lines), [secret]), flush=True)
+    if Path(TUNNEL_LOG).exists() or Path(str(TUNNEL_LOG) + ".1").exists():
         log("===== cloudflared.log (ultimas 40 lineas) =====")
-        print(tail_file(TUNNEL_LOG, 40), flush=True)
+        print(tail_log_rotated(TUNNEL_LOG, 40), flush=True)
     return {"action": "logs", "lines": lines}
 
 

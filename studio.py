@@ -48,7 +48,7 @@ GPU_NAME_MATCHERS = (
 OFFLINE_RECONNECT_THRESHOLD = 3
 STATUS_FAILURE_THRESHOLD = 3
 POLL_INTERVAL = 60
-POLL_DEADLINE = 90
+POLL_DEADLINE = 150
 TASK_DEADLINE = 300
 SESSION_WARNING_SECONDS = 11 * 3600
 CATALOG_HEALTH_INTERVAL = 6 * 3600
@@ -72,13 +72,25 @@ def _catalog_head_status(url, timeout=CATALOG_HEAD_TIMEOUT):
         return None
 
 
-def catalog_missing_files(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
-    """Comprueba con HEAD los archivos GGUF del catalogo local; devuelve los que fallan."""
-    source = Path(path) if path else Path(__file__).with_name("catalog.json")
-    try:
-        rows = json.loads(source.read_text("utf-8-sig"))
-    except (OSError, ValueError):
-        return []
+def catalog_head_check(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
+    """Comprueba con HEAD el catalogo GGUF; separa 404 confirmados de no verificables."""
+    sources = []
+    if path:
+        sources.append(Path(path))
+    bundled = ROOT / "catalog.json"
+    if bundled not in sources:
+        sources.append(bundled)
+    rows = None
+    source = bundled
+    for candidate in sources:
+        try:
+            rows = json.loads(candidate.read_text(encoding="utf-8-sig"))
+            source = candidate
+            break
+        except (OSError, ValueError):
+            continue
+    if rows is None:
+        return {"missing": [], "unverified": [], "checked": False, "source": str(source)}
     checks = []
     for row in rows if isinstance(rows, list) else []:
         try:
@@ -100,11 +112,18 @@ def catalog_missing_files(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
         except Exception:
             status = None
         return (repo, filename, status)
-    if not checks:
-        return []
-    with ThreadPoolExecutor(max_workers=min(8, len(checks))) as pool:
-        results = list(pool.map(one, checks))
-    return [item for item in results if item[2] != 200]
+    results = []
+    if checks:
+        with ThreadPoolExecutor(max_workers=min(8, len(checks))) as pool:
+            results = list(pool.map(one, checks))
+    missing = [item for item in results if item[2] in (404, 410)]
+    unverified = [item for item in results if item[2] not in (200, 404, 410)]
+    return {"missing": missing, "unverified": unverified, "checked": True, "source": str(source)}
+
+
+def catalog_missing_files(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
+    """Atajo: solo filas con 404/410 confirmado (no incluye errores de red/auth)."""
+    return catalog_head_check(path, head=head, timeout=timeout)["missing"]
 
 
 def gpu_index_for_name(name):
@@ -616,17 +635,19 @@ class Studio(QWidget):
         self.transcript = []
         self.tasks = set()
         self.task_started = {}
+        self.task_finished = {}
         self.completed.connect(self.result)
         self.catalog_path = cli.state_dir() / "catalog.json"
         self.remote, self.serial, self.polling = None, 0, False
         self.poll_generation = 0
+        self.poll_serial = 0
         self.poll_started = 0.0
         self.poll_delay = POLL_INTERVAL
         self.status_failures = 0
         self.offline_streak = 0
         self._catalog_manual = False
         self._version_manual = False
-        self.catalog_health = []
+        self.catalog_health = {}
         self.next_catalog_check = time.monotonic() + CATALOG_HEALTH_INTERVAL
         self.session_started_at = None
         previous = cli.load_state()
@@ -1063,6 +1084,7 @@ class Studio(QWidget):
             return False
         self.tasks.add(kind)
         self.task_started[kind] = time.monotonic()
+        self.task_finished.pop(kind, None)
         def worker():
             data = None
             try:
@@ -1070,6 +1092,7 @@ class Studio(QWidget):
             except Exception as exc:
                 data = exc
             finally:
+                self.task_finished[kind] = True
                 self.completed.emit(kind, data)
         threading.Thread(target=worker, daemon=True).start()
         return True
@@ -1087,7 +1110,7 @@ class Studio(QWidget):
     def check_catalog_health(self):
         if os.getenv("BRIDGE_OFFLINE"):
             return
-        self.background("catalog-health", lambda: catalog_missing_files(self.catalog_path))
+        self.background("catalog-health", lambda: catalog_head_check(self.catalog_path))
 
     def _restart_blocked(self):
         active_server = isinstance(self.info, dict) and self.info.get("server_running")
@@ -1212,6 +1235,7 @@ class Studio(QWidget):
     def result(self, kind, data):
         self.tasks.discard(kind)
         self.task_started.pop(kind, None)
+        self.task_finished.pop(kind, None)
         if kind == "recover":
             if self.recovery_superseded or self.job or self.page != 0:
                 return
@@ -1238,9 +1262,13 @@ class Studio(QWidget):
         if isinstance(data, Exception):
             if kind in ("catalog", "version"):
                 if kind == "catalog":
+                    manual = self._catalog_manual
                     self._catalog_manual = False
                 else:
+                    manual = self._version_manual
                     self._version_manual = False
+                if manual:
+                    self.error(str(data))
                 return
             self.error(str(data))
             return
@@ -1251,6 +1279,12 @@ class Studio(QWidget):
                 self.client = "T3 Code"
             self.api_only = self.client not in ("OpenCode", "T3 Code")
             self.session_started_at = st.get("session_started_at")
+            info_for_age = self.info or {}
+            if not self.session_started_at and info_for_age.get("uptime_seconds") is not None:
+                try:
+                    self.session_started_at = time.time() - max(0.0, float(info_for_age["uptime_seconds"]))
+                except (TypeError, ValueError):
+                    self.session_started_at = None
             age = 0.0
             if self.session_started_at:
                 try:
@@ -1279,11 +1313,17 @@ class Studio(QWidget):
                     self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
             self.check_catalog_health()
         elif kind == "catalog-health":
-            self.catalog_health = data if isinstance(data, list) else []
-            if self.catalog_health and not self.job and self.page == 1:
-                self.hint.setText(self.t(
-                    "Some catalog files could not be verified. Check your connection or refresh the catalog.",
-                    "No se pudieron verificar algunos archivos del catálogo. Comprueba la conexión o actualiza el catálogo."))
+            report = data if isinstance(data, dict) else {"missing": [], "unverified": []}
+            self.catalog_health = report
+            if not self.job and self.page == 1:
+                if report.get("missing"):
+                    self.hint.setText(self.t(
+                        "Some catalog files returned 404. Refresh the catalog or pick another model.",
+                        "Algunos archivos del catálogo devuelven 404. Actualiza el catálogo o elige otro modelo."))
+                elif report.get("unverified"):
+                    self.hint.setText(self.t(
+                        "Could not verify some catalog files (network or access). Try again later.",
+                        "No se pudieron verificar algunos archivos del catálogo (red o acceso). Inténtalo más tarde."))
         elif kind == "version":
             manual = self._version_manual
             self._version_manual = False
@@ -1305,12 +1345,28 @@ class Studio(QWidget):
 
     def _mark_vm_lost(self):
         """Limpia una sesion/VM muerta y vuelve a la pagina de busqueda de GPU."""
+        try:
+            st = cli.load_state()
+            if isinstance(st, dict) and st.get("session") == self.session:
+                if st.get("tunnel_mode") == "ssh":
+                    try:
+                        cli.stop_local_tunnel(st)
+                    except Exception:
+                        pass
+                st.update({"active": False, "tunnel_url": None, "tunnel_pid": None,
+                           "updated_at": cli._utc_now()})
+                cli.save_state(st)
+        except Exception:
+            pass
         self.info = None
         self.pending = False
+        self.connection = {}
         self.set_reserved(False)
         self.status_failures = 0
         self.offline_streak = 0
         self.poll_generation += 1
+        self.poll_serial += 1
+        self.polling = False
         self.next_poll = 0
         if self.page != 0:
             self.show_page(0)
@@ -1945,10 +2001,12 @@ class Studio(QWidget):
             self.polling = False
             return
         self.polling = True
+        self.poll_serial += 1
+        serial = self.poll_serial
         self.poll_started = time.monotonic()
         page, generation, session = self.page, self.poll_generation, self.session
         def read():
-            data = {"generation": generation, "page": page}
+            data = {"generation": generation, "page": page, "poll_serial": serial}
             try:
                 try:
                     exe = cli.colab_exe()
@@ -1974,14 +2032,17 @@ class Studio(QWidget):
                         data["info"] = {}
                         data["status_error"] = str(exc)
                     data["status_ok"] = status_ok
-                    try:
-                        exe = cli.colab_exe()
-                        sessions = cli.run_capture(cli.colab_command(exe, "sessions"), timeout=30,
-                                                   env=cli.colab_env())
-                        if sessions.returncode == 0:
-                            data["session_exists"] = session in cli.parse_sessions(sessions.stdout)
-                    except Exception:
-                        pass
+                    # La consulta de sesiones solo se hace cuando status falla,
+                    # para no alargar cada poll normal.
+                    if not status_ok:
+                        try:
+                            exe = cli.colab_exe()
+                            sessions = cli.run_capture(cli.colab_command(exe, "sessions"), timeout=30,
+                                                       env=cli.colab_env())
+                            if sessions.returncode == 0:
+                                data["session_exists"] = session in cli.parse_sessions(sessions.stdout)
+                        except Exception:
+                            pass
                 if page == 2:
                     try:
                         st = cli.load_state()
@@ -2005,8 +2066,13 @@ class Studio(QWidget):
         self.next_poll = time.monotonic() + delay
 
     def metrics(self, data):
+        serial = data.get("poll_serial") if isinstance(data, dict) else None
+        stale_serial = serial is not None and serial != self.poll_serial
         try:
-            self.polling = False
+            if stale_serial:
+                return
+            if serial is None or serial == self.poll_serial:
+                self.polling = False
             if not isinstance(data, dict):
                 return
             if (data.get("generation", self.poll_generation) != self.poll_generation
@@ -2068,7 +2134,8 @@ class Studio(QWidget):
                     self.gauge.setValue(round(100 * used / total))
             self._schedule_next_poll(ok=bool(status_ok) if "status_ok" in data else True)
         finally:
-            self.polling = False
+            if not stale_serial and (serial is None or serial == self.poll_serial):
+                self.polling = False
 
     def set_speed(self, number, kind):
         self.speed_num, self.speed_kind = str(number), kind
@@ -2084,12 +2151,17 @@ class Studio(QWidget):
         now = time.monotonic()
         if self.task_started:
             for kind, started in list(self.task_started.items()):
-                if now - started >= TASK_DEADLINE:
+                # Solo caducan tareas cuyo hilo ya termino pero cuyo resultado
+                # se perdio; una tarea aun viva no se borra ni permite duplicados.
+                if self.task_finished.get(kind) and now - started >= TASK_DEADLINE:
                     self.tasks.discard(kind)
                     self.task_started.pop(kind, None)
+                    self.task_finished.pop(kind, None)
         if self.polling and self.poll_started and now - self.poll_started >= POLL_DEADLINE:
             # Un poll colgado no debe desactivar los siguientes para siempre.
+            # La generacion invalida el resultado viejo sin pisar el flag de uno nuevo.
             self.polling = False
+            self.poll_serial += 1
             self.poll_started = 0.0
             self.next_poll = now + 5
         if self.job:
@@ -2255,6 +2327,9 @@ class Studio(QWidget):
         if self.job:
             return
         self.poll_generation += 1
+        self.poll_serial += 1
+        self.polling = False
+        self.poll_started = 0.0
         self.job = args[0]
         if self.job in ("reserve", "up", "down"):
             self.recovery_superseded = True
@@ -2452,8 +2527,25 @@ class Studio(QWidget):
             self.info = json.loads(rows[-1])
             self.sync_gpu_from_info(self.info)
             self.update_vm(self.info)
-            self.started = time.monotonic()
-            self.session_started_at = time.time()
+            st = cli.load_state()
+            ts = st.get("session_started_at") if isinstance(st, dict) and st.get("session") == self.session else None
+            if not ts:
+                ts = self.session_started_at
+            if not ts and self.info.get("uptime_seconds") is not None:
+                try:
+                    ts = time.time() - max(0.0, float(self.info["uptime_seconds"]))
+                except (TypeError, ValueError):
+                    ts = None
+            if ts:
+                self.session_started_at = ts
+                try:
+                    age = max(0.0, time.time() - float(ts))
+                except (TypeError, ValueError):
+                    age = 0.0
+                self.started = time.monotonic() - age
+            else:
+                self.started = time.monotonic()
+                self.session_started_at = time.time()
             self.status_failures = 0
             self.offline_streak = 0
             self.show_page(1)
