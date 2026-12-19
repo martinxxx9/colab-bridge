@@ -1,6 +1,7 @@
 """Pruebas offline de la parte 3 de la auditoría 1.5.0 (API, visión y rendimiento)."""
 import importlib.util
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -126,6 +127,43 @@ class ToolParserAuditTests(unittest.TestCase):
             architecture="Qwen3ForCausalLM", model_type="qwen3", repo="org/Qwen3-8B")
         self.assertIn("--enable-auto-tool-choice", known)
         self.assertEqual(known[known.index("--tool-call-parser") + 1], "hermes")
+
+
+class DownloadProgressAuditTests(unittest.TestCase):
+    def test_download_watchdog_samples_destination_files_every_2_to_5_seconds(self):
+        agent = load_agent()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.MODELS = tmp / "models"
+        agent.WORK = tmp / "work"
+        folder = agent.MODELS / "org" / "model"
+        folder.mkdir(parents=True)
+        (folder / "old.bin").write_bytes(b"a" * (5 * 1024 * 1024))
+        hub = __import__("types").ModuleType("huggingface_hub")
+        agent.ensure_hf_hub = lambda: hub
+        intervals = []
+        seen = {}
+
+        def fake_worker(label, payload, bytes_fn, progress=None, interval=5.0, worker_code=None):
+            intervals.append(interval)
+            before = bytes_fn()
+            target = Path(payload["local_dir"]) / (
+                payload.get("filename") or payload["allow_patterns"][0])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if payload.get("mode") == "snapshot":
+                target.write_bytes(b"x" * (2 * 1024 * 1024))
+            else:
+                target.write_bytes(b"GGUF" + b"x" * (1024 * 1024))
+            seen[payload.get("mode")] = (before, bytes_fn())
+            return ""
+
+        with mock.patch.object(agent, "_run_hf_download_worker", side_effect=fake_worker):
+            agent.ensure_model("org/model", "model.gguf")
+            agent.ensure_safetensors("org/model", ["a.safetensors"], 0.01)
+        self.assertTrue(all(2.0 <= value <= 5.0 for value in intervals), intervals)
+        self.assertEqual(seen["gguf"][0], 0)
+        self.assertGreaterEqual(seen["gguf"][1], 1024 * 1024)
+        self.assertEqual(seen["snapshot"][0], 0)
+        self.assertEqual(seen["snapshot"][1], 2 * 1024 * 1024)
 
 
 if __name__ == "__main__":

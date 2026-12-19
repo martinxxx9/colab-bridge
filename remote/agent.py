@@ -624,48 +624,48 @@ else:
 """
 
 
-def _download_progress_bytes(folder):
-    """Bytes en destino y caches HF/Xet, deduplicando raices anidadas."""
-    raw_roots = [Path(folder)]
-    for var in ("HF_HOME", "HF_HUB_CACHE", "HF_XET_CACHE", "XDG_CACHE_HOME"):
-        value = os.environ.get(var)
-        if value:
-            raw_roots.append(Path(value))
-            if var == "XDG_CACHE_HOME":
-                raw_roots.append(Path(value) / "huggingface")
-    try:
-        raw_roots.append(Path.home() / ".cache" / "huggingface")
-    except Exception:
-        pass
-    raw_roots.append(Path("/root/.cache/huggingface"))
-    resolved = []
-    for root in raw_roots:
-        try:
-            p = root.resolve()
-        except Exception:
-            p = root
-        try:
-            if not p.is_dir():
-                continue
-        except OSError:
-            continue
-        if any(p == q or q in p.parents for q in resolved):
-            continue
-        resolved.append(p)
-    roots = []
-    for p in sorted(resolved, key=lambda item: len(str(item))):
-        # Un ancestro ya incluido cubre a sus descendientes.
-        if any(p == q or q in p.parents for q in roots):
-            continue
-        roots.append(p)
-    total = 0
-    for root in roots:
-        for dirpath, _dirnames, filenames in os.walk(root):
-            for name in filenames:
+def _download_progress_bytes(folder, files=None):
+    """Bytes de progreso de la descarga en curso.
+
+    Con `files` solo cuentan esos destinos y sus archivos incompletos conocidos
+    (en el destino o en .cache/huggingface/download). Nunca recorre las caches
+    globales HF/Xet: escrituras ajenas no deben simular progreso ni competir
+    con la descarga.
+    """
+    root = Path(folder)
+    names = [str(name) for name in (files or ()) if name]
+    if names:
+        total = 0
+        for name in names:
+            candidates = (
+                root / name,
+                root / (name + ".incomplete"),
+                root / ".cache" / "huggingface" / "download" / (name + ".incomplete"),
+            )
+            seen = set()
+            for candidate in candidates:
+                key = str(candidate)
+                if key in seen:
+                    continue
+                seen.add(key)
                 try:
-                    total += os.path.getsize(os.path.join(dirpath, name))
+                    if candidate.is_file():
+                        total += candidate.stat().st_size
                 except OSError:
                     pass
+        return total
+    try:
+        if not root.is_dir():
+            return 0
+    except OSError:
+        return 0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                pass
     return total
 
 
@@ -741,18 +741,26 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
         last_change = started
         last_bytes = bytes_fn()
         last_report = started
+        last_sample = started
+        sample_interval = max(0.05, float(interval))
         failure = None
         while True:
             try:
-                proc.wait(timeout=min(0.25, max(0.05, interval)))
+                proc.wait(timeout=min(0.25, max(0.05, sample_interval)))
                 break
             except subprocess.TimeoutExpired:
                 pass
             now = time.monotonic()
-            current = bytes_fn()
-            if current != last_bytes:
-                last_bytes = current
-                last_change = now
+            current = last_bytes
+            if now - last_sample >= sample_interval:
+                last_sample = now
+                current = bytes_fn()
+                if current != last_bytes:
+                    last_bytes = current
+                    last_change = now
+                if progress is not None and now - last_report >= sample_interval:
+                    last_report = now
+                    progress(now, current, started)
             if now - started >= deadline_seconds:
                 failure = (f"La descarga de {label} supero el plazo maximo de "
                            f"{int(deadline_seconds)} s sin completarse.")
@@ -761,9 +769,6 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
                 failure = (f"La descarga de {label} esta estancada sin progreso durante "
                            f"{int(stall_timeout)} s.")
                 break
-            if progress is not None and now - last_report >= interval:
-                last_report = now
-                progress(now, current, started)
         if failure is not None:
             _terminate_process_tree(proc)
         drain_thread.join(timeout=2)
@@ -1644,7 +1649,7 @@ def ensure_model(repo, filename):
                 return cached
     folder.mkdir(parents=True, exist_ok=True)
 
-    baseline_bytes = _download_progress_bytes(folder)
+    baseline_bytes = _download_progress_bytes(folder, [filename])
 
     def progress(now, current, started):
         log(f"TRANSFER_GIB={current / 1024**3:.2f}")
@@ -1659,8 +1664,8 @@ def ensure_model(repo, filename):
             payload["token"] = token
         _run_hf_download_worker(
             filename, payload,
-            lambda: max(0, _download_progress_bytes(folder) - baseline_bytes),
-            progress=progress, interval=2.0,
+            lambda: max(0, _download_progress_bytes(folder, [filename]) - baseline_bytes),
+            progress=progress, interval=3.0,
         )
         path = folder / filename
     else:
@@ -1773,10 +1778,15 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
     last = [0, 0.0]
 
     def downloaded_bytes():
-        try:
-            return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
-        except OSError:
-            return 0
+        total_done = 0
+        for name in files:
+            try:
+                path = folder / name
+                if path.is_file():
+                    total_done += path.stat().st_size
+            except OSError:
+                pass
+        return total_done
 
     def progress(now, done, started):
         speed = max(0.0, (done - last[0]) / max(1.0, now - last[1]))
@@ -1786,7 +1796,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
         log(f"Descargando {repo} en la VM: {done / 1024**3:.2f} GiB{percent} · "
             f"{speed / 1024**2:.1f} MiB/s · {int(now - started)} s")
 
-    baseline_bytes = _download_progress_bytes(folder)
+    baseline_bytes = _download_progress_bytes(folder, files)
     started_at = time.monotonic()
     last[1] = started_at
     log(f"Descargando {repo} directamente de Hugging Face a la VM "
@@ -1799,7 +1809,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
             payload["token"] = token
         _run_hf_download_worker(
             repo, payload,
-            lambda: max(0, _download_progress_bytes(folder) - baseline_bytes),
+            lambda: max(0, _download_progress_bytes(folder, files) - baseline_bytes),
             progress=progress, interval=5.0,
         )
     else:

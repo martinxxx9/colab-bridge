@@ -691,7 +691,7 @@ class TestRemoteCaches(unittest.TestCase):
             agent.ensure_vllm("vllm")
         self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
 
-    def test_progress_bytes_dedupes_nested_roots(self):
+    def test_progress_bytes_only_destination_and_known_incomplete(self):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         models = tmp / "models"
@@ -707,12 +707,17 @@ class TestRemoteCaches(unittest.TestCase):
                                            "HF_HUB_CACHE": str(cache)}, clear=False)
         env.start(); self.addCleanup(env.stop)
         with mock.patch.object(agent.Path, "home", return_value=home):
-            baseline = agent._download_progress_bytes(models)
-            (models / "part.bin").write_bytes(b"x" * 100)
-            (cache / "old.bin").write_bytes(b"y" * 500)
-            (child / "stage.bin").write_bytes(b"z" * 200)
-            total = agent._download_progress_bytes(models)
-        self.assertEqual(total - baseline, 100 + 500 + 200)
+            baseline = agent._download_progress_bytes(models, ["model.gguf"])
+            (models / "model.gguf").write_bytes(b"x" * 100)
+            (models / "unrelated.bin").write_bytes(b"u" * 1000)
+            incomplete = models / ".cache" / "huggingface" / "download" / "model.gguf.incomplete"
+            incomplete.parent.mkdir(parents=True)
+            incomplete.write_bytes(b"y" * 200)
+            (cache / "old.bin").write_bytes(b"z" * 500)
+            (child / "stage.bin").write_bytes(b"w" * 300)
+            total = agent._download_progress_bytes(models, ["model.gguf"])
+        self.assertEqual(baseline, 0)
+        self.assertEqual(total, 300)
 
     def test_ensure_model_progress_subtracts_baseline(self):
         agent = load_agent_module()
