@@ -815,7 +815,7 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "resolve_context", return_value=16384), \
                 mock.patch.object(agent, "port_in_use", return_value=False), \
                 mock.patch.object(agent, "find_other_bridge_server_pids", return_value=[555]), \
-                mock.patch.object(agent, "terminate_pid") as terminate, \
+                mock.patch.object(agent, "terminate_pid", return_value=agent.TERMINATE_STOPPED) as terminate, \
                 mock.patch.object(agent.shutil, "disk_usage", side_effect=RuntimeError("fin")), \
                 mock.patch.object(agent, "ensure_llama", side_effect=AssertionError("no descargar")):
             with self.assertRaisesRegex(RuntimeError, "fin"):
@@ -934,7 +934,7 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "start_log_pump"), \
                 mock.patch.object(agent, "reap_async"), \
                 mock.patch.object(agent, "write_json", side_effect=RuntimeError("disk full")), \
-                mock.patch.object(agent, "terminate_pid") as terminate:
+                mock.patch.object(agent, "terminate_pid", return_value=agent.TERMINATE_STOPPED) as terminate:
             with self.assertRaises(RuntimeError):
                 agent.action_bootstrap(params)
         terminate.assert_called_once()
@@ -959,7 +959,7 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent.subprocess, "Popen", return_value=fake_proc), \
                 mock.patch.object(agent, "start_log_pump"), \
                 mock.patch.object(agent, "reap_async"), \
-                mock.patch.object(agent, "terminate_pid") as terminate:
+                mock.patch.object(agent, "terminate_pid", return_value=agent.TERMINATE_STOPPED) as terminate:
             with self.assertRaises(RuntimeError):
                 agent.action_cloudflared({})
         terminate.assert_called_once()

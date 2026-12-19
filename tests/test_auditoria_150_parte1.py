@@ -1,6 +1,7 @@
 """Pruebas offline de la auditoria 1.5.0, parte 1 (seguridad y sesion)."""
 
 import importlib.util
+import itertools
 import json
 import sys
 import tempfile
@@ -268,6 +269,111 @@ class AdoptionSafetyTests(unittest.TestCase):
             result = agent.action_bootstrap(params)
         self.assertFalse(result["reused"])
         self.assertEqual(agent.API_KEY_FILE.read_text(encoding="utf-8"), "k\n")
+
+
+class TerminationTests(unittest.TestCase):
+    def setUp(self):
+        self.agent = load_agent_module()
+        self.agent.KNOWN_SECRETS.clear()
+        self.addCleanup(self.agent.KNOWN_SECRETS.clear)
+
+    def test_identity_mismatch_is_not_ours_and_does_not_signal(self):
+        agent = self.agent
+        with mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "pid_matches", return_value=False), \
+                mock.patch.object(agent, "_signal_pid") as signal:
+            result = agent.terminate_pid(123, "x", {"starttime": "1"}, ("llama-server",))
+        self.assertEqual(result, agent.TERMINATE_NOT_OURS)
+        signal.assert_not_called()
+
+    def test_dead_pid_with_busy_port_is_failed_not_stopped(self):
+        agent = self.agent
+        with mock.patch.object(agent, "pid_alive", return_value=False), \
+                mock.patch.object(agent, "port_in_use", return_value=True):
+            self.assertEqual(agent.terminate_pid(123, "server", port=8090),
+                             agent.TERMINATE_FAILED)
+        with mock.patch.object(agent, "pid_alive", return_value=False), \
+                mock.patch.object(agent, "port_in_use", return_value=False):
+            self.assertEqual(agent.terminate_pid(123, "server", port=8090),
+                             agent.TERMINATE_STOPPED)
+
+    def test_busy_port_after_sigkill_is_failed(self):
+        agent = self.agent
+        ticks = iter(range(0, 100000, 1))
+        with mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "pid_matches", return_value=True), \
+                mock.patch.object(agent, "_leader_pgid", return_value=None), \
+                mock.patch.object(agent, "_proc_group_alive", return_value=False), \
+                mock.patch.object(agent, "port_in_use", return_value=True), \
+                mock.patch.object(agent, "_signal_pid") as signal, \
+                mock.patch.object(agent.time, "monotonic",
+                                  side_effect=lambda: next(ticks, 100000.0)), \
+                mock.patch.object(agent.time, "sleep"):
+            result = agent.terminate_pid(123, "server", {"starttime": "1"},
+                                         ("llama-server",), grace=1, port=8090)
+        self.assertEqual(result, agent.TERMINATE_FAILED)
+        signals = [call.args[1] for call in signal.call_args_list]
+        self.assertEqual(signals[0], agent.signal.SIGTERM)
+        self.assertEqual(signals[-1], agent.SIGKILL)
+
+    def test_group_child_alive_after_leader_exit_is_not_stopped(self):
+        agent = self.agent
+        ticks = itertools.count(0.0, 0.1)
+        # 1a llamada: pid vivo al entrar; luego el lider muere y quedan hijos en el grupo.
+        alive = iter([True])
+        group = iter([True, True, True, True, True, False])
+        with mock.patch.object(agent, "pid_alive", side_effect=lambda *_: next(alive, False)), \
+                mock.patch.object(agent, "pid_matches", return_value=True), \
+                mock.patch.object(agent, "_leader_pgid", return_value=123), \
+                mock.patch.object(agent, "_proc_group_alive",
+                                  side_effect=lambda *_: next(group, False)), \
+                mock.patch.object(agent, "_signal_pid") as signal, \
+                mock.patch.object(agent.time, "monotonic",
+                                  side_effect=lambda: next(ticks)), \
+                mock.patch.object(agent.time, "sleep"):
+            result = agent.terminate_pid(123, "server", {"starttime": "1"},
+                                         ("llama-server",), grace=1)
+        self.assertEqual(result, agent.TERMINATE_STOPPED)
+        signals = [call.args[1] for call in signal.call_args_list]
+        self.assertEqual(signals, [agent.signal.SIGTERM])
+
+    def test_stop_server_passes_port_to_server_termination(self):
+        agent = self.agent
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.STATE_PATH = tmp / "server.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        calls = []
+
+        def fake_terminate(pid, label, identity=None, markers=(), grace=15, port=None):
+            calls.append((pid, label, port))
+            return agent.TERMINATE_STOPPED
+
+        state = {"pid": 123, "config": {"port": 8090, "backend": "llamacpp"}}
+        with mock.patch.object(agent, "terminate_pid", side_effect=fake_terminate):
+            agent.stop_server(state)
+        self.assertIn((123, "servidor del modelo", 8090), calls)
+
+    def test_stop_server_keeps_state_when_cloudflared_not_ours(self):
+        agent = self.agent
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.STATE_PATH = tmp / "server.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        agent.STATE_PATH.write_text("{}", encoding="utf-8")
+        agent.API_KEY_FILE.write_text("k\n", encoding="utf-8")
+        state = {"pid": 123, "pid_identity": {"starttime": "1"},
+                 "cloudflared_pid": 456, "cloudflared_identity": {"starttime": "2"},
+                 "config": {"port": 8090, "backend": "llamacpp"}}
+
+        def fake_terminate(pid, label, identity=None, markers=(), grace=15, port=None):
+            if label == "cloudflared":
+                return agent.TERMINATE_NOT_OURS
+            return agent.TERMINATE_STOPPED
+
+        with mock.patch.object(agent, "terminate_pid", side_effect=fake_terminate):
+            with self.assertRaisesRegex(RuntimeError, "identidad guardada|cloudflared"):
+                agent.stop_server(state)
+        self.assertTrue(agent.STATE_PATH.exists())
+        self.assertTrue(agent.API_KEY_FILE.exists())
 
 
 if __name__ == "__main__":

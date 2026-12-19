@@ -1022,47 +1022,121 @@ def pid_matches(pid, identity=None, markers=()):
     return False
 
 
-def _signal_pid(pid, sig):
+SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+TERMINATE_STOPPED = "stopped"
+TERMINATE_NOT_OURS = "not-ours"
+TERMINATE_FAILED = "failed"
+
+
+def terminate_succeeded(result):
+    """Acepta el tri-estado nuevo (y True de dobles de prueba antiguos)."""
+    return result == TERMINATE_STOPPED or result is True
+
+
+def _leader_pgid(pid):
+    getpgid = getattr(os, "getpgid", None)
+    if getpgid is None:
+        return None
     try:
-        same_group = os.getpgid(int(pid)) == int(pid)
+        pgid = getpgid(int(pid))
     except OSError:
-        same_group = False
-    if same_group:
+        return None
+    return int(pgid) if int(pgid) == int(pid) else None
+
+
+def _proc_group_alive(pgid):
+    if not pgid:
+        return False
+    proc = Path("/proc")
+    try:
+        entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError:
+        killpg = getattr(os, "killpg", None)
+        if killpg is None:
+            return False
         try:
-            os.killpg(int(pid), sig)
-            return
+            killpg(int(pgid), 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+    for entry in entries:
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            after = stat.rsplit(")", 1)[1].split()
+            if after[0] != "Z" and int(after[2]) == int(pgid):
+                return True
+        except (OSError, IndexError, ValueError):
+            continue
+    return False
+
+
+def _termination_target_alive(pid, pgid=None, port=None):
+    if pid_alive(pid):
+        return True
+    if pgid and _proc_group_alive(pgid):
+        return True
+    if port is not None:
+        try:
+            if port_in_use(port):
+                return True
         except OSError:
             pass
+    return False
+
+
+def _signal_pid(pid, sig, pgid=None):
+    if pgid is None:
+        pgid = _leader_pgid(pid)
+    if pgid and int(pgid) == int(pid):
+        killpg = getattr(os, "killpg", None)
+        if killpg is not None:
+            try:
+                killpg(int(pid), sig)
+                return
+            except OSError:
+                pass
     try:
         os.kill(int(pid), sig)
     except OSError:
         pass
 
 
-SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+def terminate_pid(pid, label, identity=None, markers=(), grace=15, port=None):
+    """Detiene solo el proceso verificado.
 
-
-def terminate_pid(pid, label, identity=None, markers=(), grace=15):
-    """Detiene solo el proceso verificado. True si ya no queda el proceso."""
+    Devuelve uno de tres estados:
+      TERMINATE_STOPPED  proceso/grupo/puerto ya libres.
+      TERMINATE_NOT_OURS el PID existe pero la identidad no coincide (no se toca).
+      TERMINATE_FAILED   era nuestro pero sigue vivo o el puerto no se libero.
+    """
     if not pid_alive(pid):
-        return True
+        if port is not None and port_in_use(port):
+            log(f"{label}: el PID {pid} ya no existe pero el puerto {port} sigue ocupado.")
+            return TERMINATE_FAILED
+        return TERMINATE_STOPPED
     if not pid_matches(pid, identity, markers):
         log(f"No se detiene {label} (PID {pid}): la identidad del proceso no coincide.")
-        return True
+        return TERMINATE_NOT_OURS
+    pgid = _leader_pgid(pid)
     log(f"Deteniendo {label} (PID {pid})...")
-    _signal_pid(pid, signal.SIGTERM)
+    _signal_pid(pid, signal.SIGTERM, pgid)
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
+        if not _termination_target_alive(pid, pgid, port):
+            return TERMINATE_STOPPED
         time.sleep(0.3)
-    _signal_pid(pid, SIGKILL)
+    _signal_pid(pid, SIGKILL, pgid)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
+        if not _termination_target_alive(pid, pgid, port):
+            return TERMINATE_STOPPED
         time.sleep(0.2)
-    return not pid_alive(pid)
+    if not _termination_target_alive(pid, pgid, port):
+        return TERMINATE_STOPPED
+    log(f"No se pudo detener {label} (PID {pid}) por completo.")
+    return TERMINATE_FAILED
 
 
 def port_in_use(port):
@@ -2195,27 +2269,41 @@ def wait_ready(pid, port, api_key, alias, timeout, describe=False):
 
 def stop_server(state=None):
     state = state if state is not None else read_json(STATE_PATH)
-    stopped = True
-    cloudflared_failed = False
+    problems = []
     if isinstance(state, dict):
+        cfg = state.get("config") if isinstance(state.get("config"), dict) else {}
+        port = cfg.get("port")
+        try:
+            port = int(port) if port not in (None, "") else None
+        except (TypeError, ValueError):
+            port = None
         cf_pid = state.get("cloudflared_pid")
-        if cf_pid and pid_alive(cf_pid):
-            if not terminate_pid(cf_pid, "cloudflared",
-                                 state.get("cloudflared_identity"),
-                                 ("cloudflared",)):
-                stopped = False
-                cloudflared_failed = True
+        if cf_pid:
+            result = terminate_pid(cf_pid, "cloudflared",
+                                   state.get("cloudflared_identity"),
+                                   ("cloudflared",))
+            if not terminate_succeeded(result):
+                problems.append(("cloudflared", result))
         pid = state.get("pid")
-        if pid and pid_alive(pid):
+        if pid:
             backend = str(((state.get("config") or {}).get("backend")
                            or "llamacpp"))
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
-            if not terminate_pid(pid, "servidor del modelo",
-                                 state.get("pid_identity"), markers):
-                stopped = False
-    if not stopped:
-        message = ("No se pudo detener el servidor o el tunel remoto; se conserva el estado.")
-        if cloudflared_failed:
+            result = terminate_pid(pid, "servidor del modelo",
+                                   state.get("pid_identity"), markers, port=port)
+            if not terminate_succeeded(result):
+                problems.append(("servidor del modelo", result))
+    if problems:
+        labels = ", ".join(label for label, _ in problems)
+        if any(result == TERMINATE_NOT_OURS for _, result in problems):
+            message = (
+                f"El proceso de {labels} no coincide con la identidad guardada; "
+                "no se ha detenido y se conserva el estado.")
+        else:
+            message = (
+                f"No se pudo detener por completo {labels} (proceso o puerto siguen ocupados); "
+                "se conserva el estado.")
+        if any(label == "cloudflared" for label, _ in problems):
             message += " El tunel publico de cloudflared puede seguir activo."
         raise RuntimeError(message)
     try:
@@ -2389,9 +2477,12 @@ def stop_orphan_cloudflared(port):
         if not identity:
             continue
         log(f"Deteniendo cloudflared existente hacia el puerto {port} (PID {pid})...")
-        if not terminate_pid(pid, "cloudflared existente", identity, ("cloudflared",)):
+        result = terminate_pid(pid, "cloudflared existente", identity, ("cloudflared",))
+        if not terminate_succeeded(result):
+            detail = ("no coincide con la identidad esperada"
+                      if result == TERMINATE_NOT_OURS else "no se pudo detener")
             raise RuntimeError(
-                f"No se pudo detener el cloudflared existente del puerto {port}; se conserva el estado.")
+                f"El cloudflared existente del puerto {port} {detail}; se conserva el estado.")
         stopped.append(pid)
     return stopped
 
@@ -2623,8 +2714,9 @@ def action_bootstrap(params):
         if params.get("restart") and pid and _looks_like_expected_server(pid, cfg_base):
             log(f"Parando servidor previo verificado en el puerto {port} (PID {pid})...")
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
-            if not terminate_pid(pid, "servidor del modelo anterior",
-                                 process_identity(pid), markers):
+            result = terminate_pid(pid, "servidor del modelo anterior",
+                                   process_identity(pid), markers, port=port)
+            if not terminate_succeeded(result):
                 raise RuntimeError("No se pudo detener el servidor previo verificado; se conserva el estado.")
             if not _wait_port_free(port):
                 raise RuntimeError(
@@ -2648,8 +2740,9 @@ def action_bootstrap(params):
     markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
     for other_pid in find_other_bridge_server_pids(cfg_base):
         log(f"Parando servidor previo del bridge en otro puerto (PID {other_pid})...")
-        if not terminate_pid(other_pid, "servidor del modelo anterior",
-                             process_identity(other_pid), markers):
+        result = terminate_pid(other_pid, "servidor del modelo anterior",
+                               process_identity(other_pid), markers)
+        if not terminate_succeeded(result):
             raise RuntimeError("No se pudo detener un servidor previo del bridge; se conserva el estado.")
 
     if requested_key:
@@ -2774,7 +2867,10 @@ def action_bootstrap(params):
     except BaseException:
         try:
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
-            terminate_pid(proc.pid, "servidor del modelo", process_identity(proc.pid), markers)
+            result = terminate_pid(proc.pid, "servidor del modelo",
+                                   process_identity(proc.pid), markers, port=port)
+            if not terminate_succeeded(result):
+                log("Aviso: el servidor recien creado no se pudo detener completo.")
         finally:
             try:
                 STATE_PATH.unlink(missing_ok=True)
@@ -2955,7 +3051,8 @@ def action_cloudflared(params):
         # URL publica viva cuando el motor no valida (p. ej. sin auth).
         if (cf_pid and pid_alive(cf_pid) and cf_identity
                 and pid_matches(cf_pid, cf_identity, ("cloudflared",))):
-            if not terminate_pid(cf_pid, "cloudflared", cf_identity, ("cloudflared",)):
+            result = terminate_pid(cf_pid, "cloudflared", cf_identity, ("cloudflared",))
+            if not terminate_succeeded(result):
                 raise RuntimeError(
                     f"El servidor remoto no valida ({ready_detail}) y no se pudo detener "
                     "el cloudflared anterior; se conserva el estado.")
@@ -2979,9 +3076,14 @@ def action_cloudflared(params):
             if attempt < 2:
                 time.sleep(0.5)
     if cf_pid and pid_alive(cf_pid):
-        if not terminate_pid(cf_pid, "cloudflared", cf_identity, ("cloudflared",)):
+        result = terminate_pid(cf_pid, "cloudflared", cf_identity, ("cloudflared",))
+        if not terminate_succeeded(result):
+            if result == TERMINATE_NOT_OURS:
+                detail = "no coincide con la identidad guardada"
+            else:
+                detail = "no se pudo detener"
             raise RuntimeError(
-                "No se pudo detener el cloudflared anterior; se conserva el estado.")
+                f"El cloudflared anterior {detail}; se conserva el estado.")
         state["cloudflared_pid"] = None
         state["cloudflared_identity"] = None
         state["tunnel_url"] = None
@@ -3002,9 +3104,9 @@ def action_cloudflared(params):
     )
     start_log_pump(proc, TUNNEL_LOG)
     reap_async(proc)
+    tunnel_url = None
     try:
         deadline = time.monotonic() + 60
-        tunnel_url = None
         last_note = 0.0
         while time.monotonic() < deadline:
             if not pid_alive(proc.pid):
@@ -3027,12 +3129,23 @@ def action_cloudflared(params):
         state["tunnel_url"] = tunnel_url
         write_json(STATE_PATH, state)
     except BaseException:
+        stopped_new = False
         try:
-            terminate_pid(proc.pid, "cloudflared", process_identity(proc.pid), ("cloudflared",))
+            result = terminate_pid(proc.pid, "cloudflared",
+                                   process_identity(proc.pid), ("cloudflared",))
+            stopped_new = terminate_succeeded(result)
         finally:
-            state["cloudflared_pid"] = None
-            state["cloudflared_identity"] = None
-            state["tunnel_url"] = None
+            if stopped_new:
+                state["cloudflared_pid"] = None
+                state["cloudflared_identity"] = None
+                state["tunnel_url"] = None
+            else:
+                # No se pudo parar el cloudflared recien creado: conservar su
+                # registro para que stop/down puedan reintentarlo.
+                state["cloudflared_pid"] = proc.pid
+                state["cloudflared_identity"] = process_identity(proc.pid)
+                state["tunnel_url"] = tunnel_url
+                log("Aviso: el cloudflared recien creado no se pudo detener; se conserva su registro.")
             try:
                 write_json(STATE_PATH, state)
             except Exception:
