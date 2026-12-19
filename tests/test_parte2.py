@@ -5,7 +5,6 @@ import hashlib
 import inspect
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -1117,6 +1116,8 @@ class TestStudioPart2(unittest.TestCase):
 
     def test_startup_recovers_cloudflared(self):
         w = self.window(active=True, mode="cloudflared")
+        w.startup()
+        w.result("state", self.state.return_value)
         self.assertEqual(w.background.call_args.args[0], "recover")
 
     def test_dead_vm_probe_clears_stale_info_on_page_two(self):
@@ -1222,6 +1223,8 @@ class TestStudioPart2(unittest.TestCase):
 
     def test_returning_to_gpu_page_clears_state_on_disk(self):
         w = self.window(active=True)
+        w.startup()
+        w.result("state", self.state.return_value)
         w.result("recover", (self.state.return_value, {"gpu_name": "T4"}, True))
         w.handle_probe({})
         self.save_state.assert_called_once()

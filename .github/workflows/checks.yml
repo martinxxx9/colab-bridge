@@ -11,31 +11,58 @@ permissions:
 
 jobs:
   verify:
-    runs-on: windows-latest
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ['3.12']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      BRIDGE_OFFLINE: '1'
+      QT_QPA_PLATFORM: offscreen
+      BRIDGE_REQUIRE_QT: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: requirements-win.txt
-      - run: python -m pip install -r requirements-win.txt
-      - run: python -m unittest discover -s tests
+      - name: Install Qt runtime libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libxcb-cursor0 libxcb-xinerama0 libxkbcommon-x11-0
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-win.txt
+          python -m pip install ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1 coverage==7.18.0
+      - name: Compile all Python files
+        run: python -m compileall -q studio.py colab_t3.py bridge.py models.py backends.py galician.py remote examples tests
+      - name: Lint (ruff)
+        run: python -m ruff check --select E9,F .
+      - name: Type check (mypy)
+        run: python -m mypy --ignore-missing-imports --explicit-package-bases bridge.py models.py backends.py colab_t3.py remote/agent.py
+      - name: Audit pinned dependencies
+        run: python -m pip_audit -r requirements-win.txt
+      - name: Run offline test suite with coverage
         env:
-          BRIDGE_OFFLINE: '1'
-          QT_QPA_PLATFORM: offscreen
           COLAB_T3_HOME: ${{ runner.temp }}/colab-bridge-test
+        run: |
+          python -m coverage run --include="studio.py,bridge.py,models.py,backends.py,colab_t3.py,galician.py,remote/agent.py" -m unittest discover -s tests -v
+          python -m coverage report --show-missing --fail-under=60
   build:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '3.12'
       - run: python build_windows.py

@@ -2,7 +2,6 @@
 
 import base64
 import contextlib
-import hashlib
 import importlib.util
 import io
 import json
@@ -905,8 +904,6 @@ class TestRemoteAgentHardening(unittest.TestCase):
 
 class TestSmokeAndRemoteProtocol(unittest.TestCase):
     def _smoke_server(self, mode="ok", capture=None):
-        png_b64 = __import__("base64").b64encode(make_png_1x1()).decode()
-
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass

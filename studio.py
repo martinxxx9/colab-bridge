@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,7 @@ from string import Template
 
 from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile, QProcess
 from PySide6.QtGui import (QColor, QDesktopServices, QPainter, QPen, QPolygonF, QTextCursor, QIcon,
-                           QImage, QPixmap, QTextCharFormat, QActionGroup)
+                           QImage, QPixmap, QTextCharFormat, QActionGroup, QAccessible, QAccessibleEvent)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFrame, QGridLayout,
     QVBoxLayout, QHBoxLayout, QComboBox, QCheckBox, QLineEdit, QPlainTextEdit, QTextEdit, QProgressBar,
     QScrollArea, QMessageBox, QFileDialog, QSizePolicy, QDialog, QTextBrowser, QMenu, QWidgetAction)
@@ -145,33 +146,379 @@ def notification_sound():
         except Exception:
             pass
     QApplication.beep()
+WAIT_OPTIONS = ("30m", "1h", "2h", "3h", "6h", "12h")
 CATEGORIES = [
-    ("All", "Todos", "Todos"),
-    ("Coding", "Programación", "Programación"),
-    ("Reasoning", "Razonamiento", "Razonamiento"),
+    ("All", "Todos", "All"),
+    ("Coding", "Programación", "Coding"),
+    ("Reasoning", "Razonamiento", "Reasoning"),
     ("General", "General", "General"),
-    ("Vision", "Visión", "Visión"),
+    ("Vision", "Visión", "Vision"),
 ]
-CATEGORY_EN = {"Programación": "Coding", "Razonamiento": "Reasoning", "General": "General",
-               "Visión": "Vision", "Externo": "External", "Todos": "All"}
+CATEGORY_LABELS = {
+    "All": ("All", "Todos", "Todos"),
+    "Coding": ("Coding", "Programación", "Programación"),
+    "Reasoning": ("Reasoning", "Razonamiento", "Razoamento"),
+    "General": ("General", "General", "Xeral"),
+    "Vision": ("Vision", "Visión", "Visión"),
+    "External": ("External", "Externo", "Externo"),
+}
+REASON_TEXT = {
+    "unknown-architecture": ("Unknown architecture for vLLM", "Arquitectura desconocida para vLLM", "Arquitectura descoñecida para vLLM"),
+    "remote-code": ("Requires remote code (rejected)", "Exige código remoto (rechazado)", "Exixe código remoto (rexeitado)"),
+    "unknown-backend": ("Unknown engine", "Motor desconocido", "Motor descoñecido"),
+    "backend-unavailable": ("Engine unavailable", "Motor no disponible", "Motor non dispoñible"),
+    "gpu-architecture": ("Unsupported GPU architecture", "Arquitectura de GPU no soportada", "Arquitectura de GPU non soportada"),
+    "gpu-unverified": ("Unverified GPU architecture", "Arquitectura de GPU sin verificar", "Arquitectura de GPU sen verificar"),
+    "vram": ("Not enough VRAM", "VRAM insuficiente", "VRAM insuficiente"),
+    "reduce-context": ("Reduce the context", "Reduce el contexto", "Reduce o contexto"),
+    "tight-vram": ("Tight VRAM", "VRAM ajustada", "VRAM axustada"),
+    "unknown-format": ("Unknown format", "Formato desconocido", "Formato descoñecido"),
+}
+NOTE_TEXT = {
+    "Fork oficial de vLLM de Mistral. A100/L4/T4 incompatibles; G4 (SM120) no validada. En H100 de 80 GB el contexto se reduce para dejar memoria a la KV cache.": (
+        "Official Mistral vLLM fork. A100/L4/T4 incompatible; G4 (SM120) not validated. On an 80 GB H100 the context is reduced to leave room for the KV cache.",
+        "Fork oficial de vLLM de Mistral. A100/L4/T4 incompatibles; G4 (SM120) no validada. En H100 de 80 GB el contexto se reduce para dejar memoria a la KV cache.",
+        "Fork oficial de vLLM de Mistral. A100/L4/T4 incompatibles; G4 (SM120) non validada. Nun H100 de 80 GB o contexto redúcese para deixar memoria á KV cache."),
+    "El shard ngram se carga en RAM; se pasa como shard adicional.": (
+        "The ngram shard is loaded into RAM and passed as an additional shard.",
+        "El shard ngram se carga en RAM; se pasa como shard adicional.",
+        "O shard ngram cárgase na RAM; pásase como shard adicional."),
+    "Arquitectura no verificada para vLLM; no se simula soporte.": (
+        "Architecture not verified for vLLM; support is not simulated.",
+        "Arquitectura no verificada para vLLM; no se simula soporte.",
+        "Arquitectura non verificada para vLLM; non se simula soporte."),
+    "Exige codigo remoto (auto_map/trust_remote_code); rechazado por seguridad.": (
+        "Requires remote code (auto_map/trust_remote_code); rejected for security.",
+        "Exige código remoto (auto_map/trust_remote_code); rechazado por seguridad.",
+        "Exixe código remoto (auto_map/trust_remote_code); rexeitado por seguridade."),
+    "Sin motor compatible conocido; no se simula soporte.": (
+        "No known compatible engine; support is not simulated.",
+        "Sin motor compatible conocido; no se simula soporte.",
+        "Sen motor compatible coñecido; non se simula soporte."),
+    "H100/H200 (SM90) o Blackwell SM100/103": (
+        "H100/H200 (SM90) or Blackwell SM100/103",
+        "H100/H200 (SM90) o Blackwell SM100/103",
+        "H100/H200 (SM90) ou Blackwell SM100/103"),
+    "MXFP8 + MXFP4 (expertos)": (
+        "MXFP8 + MXFP4 (experts)",
+        "MXFP8 + MXFP4 (expertos)",
+        "MXFP8 + MXFP4 (expertos)"),
+}
+
+
+def pref_bool(prefs, key, default=False):
+    """QSettings convierte 'no'/'off' en True con type=bool; lo interpretamos bien."""
+    value = prefs.value(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip().casefold()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return bool(default)
+
+
+@lru_cache(maxsize=1)
+def _reduce_motion_registry():
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop\WindowMetrics") as key:
+                return str(winreg.QueryValueEx(key, "MinAnimate")[0]).strip() == "0"
+        except OSError:
+            pass
+    return False
+
+
+def reduce_motion_enabled():
+    env = str(os.environ.get("BRIDGE_REDUCE_MOTION", "") or "").strip().casefold()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return _reduce_motion_registry()
+
+
+def announce(widget, text, kind=None):
+    """Anuncia un cambio de estado/error a lectores de pantalla."""
+    text = str(text or "").strip()
+    if not text or widget is None:
+        return
+    try:
+        widget.setAccessibleName(text)
+        widget.setAccessibleDescription(text)
+        event_type = kind if kind is not None else QAccessible.Event.Alert
+        QAccessible.updateAccessibility(QAccessibleEvent(widget, event_type))
+    except Exception:
+        pass
+
+
+def job_pid_path():
+    return cli.state_dir() / "studio-job.json"
+
+
+def job_script_path():
+    return str((ROOT / "colab_t3.py").resolve())
+
+
+def job_exe_path():
+    return str(PY)
+
+
+def write_job_pid(pid, job, exe=None, script=None, created_at=None):
+    try:
+        path = job_pid_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        data = {
+            "pid": int(pid),
+            "job": str(job),
+            "exe": str(exe or job_exe_path()),
+            "script": str(script or job_script_path()),
+            "created_at": float(created_at if created_at is not None else time.time()),
+        }
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def clear_job_pid():
+    try:
+        job_pid_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _normalize_proc_path(value):
+    if not value:
+        return ""
+    text = str(value)
+    if os.name == "nt":
+        try:
+            text = os.path.abspath(text)
+        except (OSError, ValueError):
+            pass
+        return os.path.normcase(text).replace("\\", "/")
+    return text.replace("\\", "/")
+
+
+def _cmdline_contains(cmdline, path):
+    if not cmdline or not path:
+        return False
+    text = str(cmdline).replace("\\", "/")
+    target = _normalize_proc_path(path)
+    if not target:
+        return False
+    if os.name == "nt":
+        text = text.lower()
+    pattern = r"(?<![\w./:-])" + re.escape(target) + r"(?![\w./-])"
+    return re.search(pattern, text) is not None
+
+
+def _process_info(pid):
+    """Cmdline/argv y hora de arranque del proceso (None si no se puede leer)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if os.name == "nt":
+        script = (
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; "
+            "if ($p) { Write-Output ([DateTimeOffset]$p.CreationDate).ToUnixTimeSeconds(); "
+            "Write-Output $p.CommandLine }"
+        )
+        try:
+            res = cli.run_capture(["powershell.exe", "-NoProfile", "-Command", script], timeout=10)
+            lines = [line for line in (res.stdout or "").splitlines() if line.strip()]
+            if not lines:
+                return None
+            try:
+                created = float(lines[0].strip())
+            except ValueError:
+                created = None
+            cmdline = "\n".join(lines[1:]).strip()
+            if not cmdline:
+                return None
+            return {"cmdline": cmdline, "args": None, "created": created}
+        except Exception:
+            return None
+    try:
+        cmdline_file = Path(f"/proc/{pid}/cmdline")
+        if cmdline_file.exists():
+            args = [part.decode("utf-8", "replace")
+                    for part in cmdline_file.read_bytes().split(b"\0") if part]
+            created = None
+            try:
+                stat_fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+                start_ticks = int(stat_fields[19])  # campo 22 de /proc/pid/stat
+                btime = 0
+                for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("btime "):
+                        btime = int(line.split()[1])
+                        break
+                ticks = os.sysconf("SC_CLK_TCK")
+                if btime and ticks:
+                    created = btime + start_ticks / float(ticks)
+            except (OSError, ValueError, IndexError):
+                created = None
+            return {"cmdline": " ".join(args), "args": args, "created": created}
+    except OSError:
+        pass
+    # macOS y POSIX sin /proc: misma rama ps que _is_ssh_pid.
+    try:
+        import datetime
+        env = dict(os.environ, LC_ALL="C")
+        res = cli.run_capture(["ps", "-p", str(pid), "-o", "lstart=", "-o", "command="],
+                              timeout=5, env=env)
+        lines = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+        if not lines:
+            return None
+        parts = lines[0].split(None, 5)
+        if len(parts) < 6:
+            return None
+        created = None
+        try:
+            stamp = datetime.datetime.strptime(" ".join(parts[:5]), "%a %b %d %H:%M:%S %Y")
+            created = time.mktime(stamp.timetuple())
+        except ValueError:
+            created = None
+        return {"cmdline": parts[5], "args": None, "created": created}
+    except Exception:
+        return None
+
+
+def is_colab_job_pid(pid, job_data=None):
+    """PID + ejecutable + ruta exacta del script + hora de arranque."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    info = _process_info(pid)
+    if not info:
+        return False
+    data = job_data if isinstance(job_data, dict) else {}
+    exe = data.get("exe") or job_exe_path()
+    script = data.get("script") or job_script_path()
+    args = info.get("args")
+    if args is not None:
+        normalized = {_normalize_proc_path(arg) for arg in args}
+        if _normalize_proc_path(exe) not in normalized or _normalize_proc_path(script) not in normalized:
+            return False
+    else:
+        cmdline = info.get("cmdline", "")
+        if not (_cmdline_contains(cmdline, exe) and _cmdline_contains(cmdline, script)):
+            return False
+    if job_data is not None:
+        stored_created = data.get("created_at")
+        actual_created = info.get("created")
+        if stored_created is None or actual_created is None:
+            return False
+        try:
+            if abs(float(actual_created) - float(stored_created)) > 20.0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def reap_orphan_job():
+    """Mata un CLI huerfano de una UI que murio sin cerrar su trabajo."""
+    path = job_pid_path()
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        pid = int(data.get("pid"))
+        job = str(data.get("job") or "")
+    except (OSError, ValueError, TypeError, AttributeError):
+        clear_job_pid()
+        return False
+    killed = False
+    if job and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", job) and is_colab_job_pid(pid, data):
+        cli.kill_process_tree(pid)
+        killed = True
+    clear_job_pid()
+    return killed
+
+
+def terminate_process_gracefully(pid, poll=None, grace=5.0):
+    """SIGTERM/taskkill suave y, si ignora la senal, kill forzado tras la gracia."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return
+    if pid <= 1:
+        return
+
+    def finished():
+        if callable(poll):
+            try:
+                return poll() is not None
+            except Exception:
+                return True
+        return not cli.pid_alive(pid)
+
+    if finished():
+        return
+    if os.name == "nt":
+        try:
+            cli.run_capture(["taskkill", "/PID", str(pid), "/T"], timeout=15)
+        except Exception:
+            pass
+        deadline = time.monotonic() + max(0.0, grace)
+        while time.monotonic() < deadline:
+            if finished():
+                return
+            time.sleep(0.2)
+        try:
+            cli.run_capture(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15)
+        except Exception:
+            pass
+        return
+    import signal
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+    deadline = time.monotonic() + max(0.0, grace)
+    while time.monotonic() < deadline:
+        if finished():
+            return
+        time.sleep(0.2)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 PALETTES = {
     "dark": dict(
         window="#0a1220", panel="#121e32", panel2="#0f1a2b", header="#0d1829", footer="#0f1a2b",
         border="#24395a", divider="#223655", text="#e9f1ff", muted="#9db2d4", strong="#ffffff",
-        tag="#8fb4ff", pill_bg="#1a3157", pill_text="#c3d8ff", pill_hi_bg="#4d82ff", pill_hi_text="#ffffff",
-        accent="#5b8cff", on_accent="#ffffff",
+        tag="#8fb4ff", pill_bg="#1a3157", pill_text="#c3d8ff", pill_hi_bg="#2f5fe6", pill_hi_text="#ffffff",
+        accent="#5b8cff", on_accent="#ffffff", focus="#9ec1ff",
         input_bg="#0c1729", input_border="#2e466b", input_hover="#152744",
         btn_bg="#1b2d4a", btn_border="#36527d", btn_text="#e7efff", btn_hover="#25406a",
-        primary="#3f6ff0", primary_hover="#2f5fdc", primary_border="#5b8cff",
+        primary="#2f5ad0", primary_hover="#2549b5", primary_border="#7ea1ff",
         danger_bg="#3b1a24", danger_border="#853a4d", danger_text="#ffb9b2", danger_hover="#54232f",
         stop_bg="#e03131", stop_hover="#c92a2a", stop_border="#ff6b6b", stop_text="#ffffff",
         flat="#a9c3ea", flat_hover_bg="#1a3053", flat_hover="#ffffff",
         alert_bg="#3b1d1d", alert_border="#7d3c3c", alert_text="#ffd0c8",
-        disabled_bg="#182438", disabled_text="#64758f", disabled_border="#22334c",
+        disabled_bg="#182438", disabled_text="#8fa3c4", disabled_border="#2b405f",
         tile_bg="#14233c", tile_hover="#192b48", tile_border="#2a4166", tile_checked="#1b3763",
         tile_checked_border="#5b8cff", tile_title="#eef4ff", tile_detail="#a9bfe0", tile_badge="#8fb4ff",
-        tile_disabled="#697b98", tile_bar_on="#4d82ff", tile_bar_off="#3c5a8f", tile_bar_empty="#20314d",
+        tile_disabled="#8fa3c4", tile_bar_on="#4d82ff", tile_bar_off="#3c5a8f", tile_bar_empty="#20314d",
         ring="#7388ab", ring_checked="#5b8cff",
         chip=("#b9cdff", "#7ea1ff", "#3b6cf0"), chip_pen="#ffffff", chip_lines="#dce8ff",
         console_bg="#060c17", console_border="#243c62", console_text="#d5e4ff", console_title="#8fb4ff",
@@ -184,7 +531,7 @@ PALETTES = {
         window="#e9eef7", panel="#ffffff", panel2="#f6f8fd", header="#ffffff", footer="#ffffff",
         border="#cfdaea", divider="#d5dfee", text="#14233c", muted="#516585", strong="#0f1c33",
         tag="#2f5fe6", pill_bg="#e1eafb", pill_text="#274fae", pill_hi_bg="#2f5fe6", pill_hi_text="#ffffff",
-        accent="#2f5fe6", on_accent="#ffffff",
+        accent="#2f5fe6", on_accent="#ffffff", focus="#1d4ed8",
         input_bg="#ffffff", input_border="#b9c8de", input_hover="#f1f5fd",
         btn_bg="#e8effc", btn_border="#b6c8e6", btn_text="#1b3763", btn_hover="#d8e6ff",
         primary="#2f5fe6", primary_hover="#244dc4", primary_border="#2f5fe6",
@@ -192,13 +539,13 @@ PALETTES = {
         stop_bg="#dc2626", stop_hover="#b91c1c", stop_border="#dc2626", stop_text="#ffffff",
         flat="#2f5596", flat_hover_bg="#e1eafb", flat_hover="#1f4699",
         alert_bg="#fdece8", alert_border="#efb6aa", alert_text="#8f2b1c",
-        disabled_bg="#e7ebf2", disabled_text="#8b99ad", disabled_border="#d5dce8",
+        disabled_bg="#e7ebf2", disabled_text="#5d6b80", disabled_border="#c3cedf",
         tile_bg="#f8fafe", tile_hover="#f1f5fd", tile_border="#c9d6ea", tile_checked="#e3edff",
         tile_checked_border="#2f5fe6", tile_title="#14233c", tile_detail="#516585", tile_badge="#2f5fe6",
-        tile_disabled="#93a1b5", tile_bar_on="#2f5fe6", tile_bar_off="#9db8ef", tile_bar_empty="#dfe6f2",
+        tile_disabled="#5d6b80", tile_bar_on="#2f5fe6", tile_bar_off="#9db8ef", tile_bar_empty="#dfe6f2",
         ring="#8a9bb5", ring_checked="#2f5fe6",
         chip=("#b1c7ff", "#7198ff", "#2f5fe6"), chip_pen="#ffffff", chip_lines="#dce8ff",
-        console_bg="#0b1322", console_border="#24395a", console_text="#d5e4ff", console_title="#8fb4ff",
+        console_bg="#0b1322", console_border="#24395a", console_text="#d5e4ff", console_title="#1e3a8a",
         bar_bg="#d7e1f2", thumb="#b3c2da", arrow="#516585",
         guide_bg="#ffffff", guide_card="#f7f9fe", guide_accent_card="#e9f0ff", guide_border="#cfdaea",
         guide_text="#14233c", guide_muted="#42567a", guide_hi="#2f5fe6", log_error="#ff9b9b",
@@ -213,8 +560,7 @@ def colors():
 
 
 _QSS = Template("""
-* { outline: 0; }
-QWidget { color: $text; font: 14px 'Segoe UI'; }
+QWidget { color: $text; font: 10.5pt 'Segoe UI'; }
 QWidget#window, QScrollArea, QWidget#body, QDialog { background: $window; }
 QFrame#header { background: $header; border: 0; border-bottom: 1px solid $divider; }
 QFrame#footer { background: $footer; border: 0; border-top: 1px solid $divider; }
@@ -222,22 +568,24 @@ QFrame#panel { background: $panel; border: 1px solid $border; border-radius: 16p
 QFrame#console { background: $panel2; border: 1px solid $border; border-radius: 14px; }
 QFrame#connector { background: $border; border: none; min-height: 1px; max-height: 1px; }
 QLabel { background: transparent; }
-QLabel#brand { font-size: 20px; font-weight: 700; color: $strong; }
-QLabel#title { font-size: 30px; font-weight: 700; color: $strong; }
-QLabel#section { font-size: 15px; font-weight: 700; color: $strong; }
-QLabel#jobTime { color: $pill_text; background: $pill_bg; border-radius: 10px; padding: 8px 10px; font-family: Consolas, monospace; font-size: 15px; font-weight: 600; }
-QLabel#small { color: $muted; font-size: 13px; }
-QLabel#tag { color: $tag; font-weight: 800; font-size: 12px; letter-spacing: 1.5px; }
-QLabel#pill { color: $pill_text; background: $pill_bg; border-radius: 13px; padding: 6px 14px; font-weight: 600; font-size: 13px; }
-QLabel#pillActive { color: $pill_hi_text; background: $pill_hi_bg; border-radius: 13px; padding: 6px 14px; font-weight: 700; font-size: 13px; }
-QLabel#balance { color: $pill_text; background: $pill_bg; border-radius: 12px; padding: 5px 12px; font-weight: 600; font-size: 12px; }
+QLabel#brand { font-size: 15pt; font-weight: 700; color: $strong; }
+QLabel#title { font-size: 22.5pt; font-weight: 700; color: $strong; }
+QLabel#section { font-size: 11.25pt; font-weight: 700; color: $strong; }
+QLabel#jobTime { color: $pill_text; background: $pill_bg; border-radius: 10px; padding: 8px 10px; font-family: Consolas, monospace; font-size: 11.25pt; font-weight: 600; }
+QLabel#small { color: $muted; font-size: 9.75pt; }
+QLabel#tag { color: $tag; font-weight: 800; font-size: 9pt; letter-spacing: 1.5px; }
+QLabel#pill { color: $pill_text; background: $pill_bg; border-radius: 13px; padding: 6px 14px; font-weight: 600; font-size: 9.75pt; }
+QLabel#pillActive { color: $pill_hi_text; background: $pill_hi_bg; border-radius: 13px; padding: 6px 14px; font-weight: 700; font-size: 9.75pt; }
+QLabel#balance { color: $pill_text; background: $pill_bg; border-radius: 12px; padding: 5px 12px; font-weight: 600; font-size: 9pt; }
 QLabel#alert { color: $alert_text; background: $alert_bg; border: 1px solid $alert_border; border-radius: 10px; padding: 10px 12px; }
-QLabel#consoleTitle { color: $console_title; font-size: 11px; font-weight: 800; letter-spacing: 1.5px; }
+QLabel#alert:focus { border: 2px solid $focus; }
+QLabel#consoleTitle { color: $console_title; font-size: 8.25pt; font-weight: 800; letter-spacing: 1.5px; }
 QPushButton { background: $btn_bg; color: $btn_text; border: 1px solid $btn_border; border-radius: 10px; padding: 9px 16px; min-height: 20px; font-weight: 600; }
 QPushButton:hover { background: $btn_hover; border-color: $accent; color: $strong; }
 QPushButton:pressed { background: $input_hover; }
 QPushButton:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QPushButton#primary { background: $primary; color: $on_accent; border: 1px solid $primary_border; padding: 12px 26px; font-size: 15px; font-weight: 700; }
+QPushButton:focus, QPushButton#primary:focus, QPushButton#stop:focus, QPushButton#danger:focus, QPushButton#flat:focus, QPushButton#menuBtn:focus, QPushButton#tile:focus { border: 2px solid $focus; }
+QPushButton#primary { background: $primary; color: $on_accent; border: 1px solid $primary_border; padding: 12px 26px; font-size: 11.25pt; font-weight: 700; }
 QPushButton#primary:hover { background: $primary_hover; border-color: $primary_hover; color: $on_accent; }
 QPushButton#primary:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
 QPushButton#stop { background: $stop_bg; color: $stop_text; border: 1px solid $stop_border; padding: 11px 24px; font-weight: 700; }
@@ -254,17 +602,19 @@ QPushButton#menuBtn:disabled { background: $disabled_bg; color: $disabled_text; 
 QPushButton#tile { padding: 0; text-align: left; border-radius: 14px; background: $tile_bg; border: 1px solid $tile_border; }
 QPushButton#tile:hover { background: $tile_hover; border-color: $accent; }
 QPushButton#tile:checked { background: $tile_checked; border: 2px solid $tile_checked_border; }
+QPushButton#tile:checked:focus { border: 2px solid $focus; }
 QPushButton#tile:disabled { background: $disabled_bg; border-color: $disabled_border; }
-QComboBox, QLineEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px 14px; min-height: 20px; selection-background-color: $accent; selection-color: $on_accent; }
+QComboBox, QLineEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px 14px; min-height: 20px; selection-background-color: $primary; selection-color: $on_accent; }
 QComboBox { padding-right: 36px; }
 QComboBox:hover, QComboBox:focus, QComboBox:on, QLineEdit:focus { border-color: $accent; background: $input_hover; }
+QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus { border: 2px solid $focus; }
 QComboBox:disabled, QLineEdit:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
 QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 36px; border: none; background: transparent; }
 QComboBox::down-arrow { image: none; width: 0px; height: 0px; }
-QComboBox QAbstractItemView { background: $panel; color: $text; border: 1px solid $border; border-radius: 10px; padding: 4px; outline: 0; selection-background-color: $pill_bg; selection-color: $text; }
+QComboBox QAbstractItemView { background: $panel; color: $text; border: 1px solid $border; border-radius: 10px; padding: 4px; selection-background-color: $pill_bg; selection-color: $text; }
 QComboBox QAbstractItemView::item { min-height: 30px; padding: 4px 10px; }
-QPlainTextEdit, QTextEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px; }
-QTextEdit#log { background: $console_bg; color: $console_text; border: 1px solid $console_border; border-radius: 10px; font: 13px 'Cascadia Mono', 'Consolas', monospace; padding: 10px; }
+QPlainTextEdit, QTextEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px; selection-background-color: $primary; selection-color: $on_accent; }
+QTextEdit#log { background: $console_bg; color: $console_text; border: 1px solid $console_border; border-radius: 10px; font: 9.75pt 'Cascadia Mono', 'Consolas', monospace; padding: 10px; }
 QTextBrowser#guideBody { background: $guide_bg; border: 1px solid $border; border-radius: 12px; padding: 8px; color: $guide_text; }
 QMenu { background: $panel; color: $text; border: 1px solid $border; border-radius: 12px; padding: 6px; }
 QMenu::item { background: transparent; color: $text; padding: 8px 26px 8px 12px; border-radius: 7px; }
@@ -274,7 +624,8 @@ QMenu::separator { height: 1px; background: $border; margin: 6px 8px; }
 QMenu::indicator { width: 16px; height: 16px; }
 QProgressBar { background: $bar_bg; border: 0; border-radius: 5px; height: 10px; max-height: 10px; }
 QProgressBar::chunk { background: $accent; border-radius: 5px; }
-QCheckBox { spacing: 8px; color: $text; background: transparent; }
+QCheckBox { spacing: 8px; color: $text; background: transparent; padding: 2px 4px; border: 1px solid transparent; border-radius: 6px; }
+QCheckBox:focus { color: $strong; border: 2px solid $focus; }
 QCheckBox::indicator { width: 18px; height: 18px; border-radius: 5px; border: 1px solid $input_border; background: $input_bg; }
 QCheckBox::indicator:hover { border-color: $accent; }
 QCheckBox::indicator:checked { background: $accent; border-color: $accent; image: url("$check_icon"); }
@@ -293,7 +644,17 @@ def check_icon_path():
     folder = cli.state_dir() / "ui"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "check.png"
-    if not path.exists():
+
+    def valid(target):
+        try:
+            if not target.is_file() or target.stat().st_size <= 0:
+                return False
+            image = QImage(str(target))
+            return not image.isNull() and image.width() > 0 and image.height() > 0
+        except OSError:
+            return False
+
+    if not valid(path):
         image = QImage(28, 28, QImage.Format_ARGB32)
         image.fill(Qt.transparent)
         painter = QPainter(image)
@@ -301,7 +662,19 @@ def check_icon_path():
         painter.setPen(QPen(QColor("#ffffff"), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.drawPolyline(QPolygonF([QPointF(6, 14.5), QPointF(11.5, 20), QPointF(22, 8.5)]))
         painter.end()
-        image.save(str(path), "PNG")
+        temp = folder / "check.png.tmp"
+        try:
+            if image.save(str(temp), "PNG"):
+                os.replace(temp, path)
+            else:
+                image.save(str(path), "PNG")
+        except OSError:
+            image.save(str(path), "PNG")
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
     return path
 
 
@@ -332,6 +705,8 @@ def combo(items):
 
 
 class ActivityBar(QProgressBar):
+    FRAME_INTERVAL_MS = 66  # ~15 fps: animacion ligera incluso en tareas largas
+
     def __init__(self):
         super().__init__()
         self.frames = QTimer(self)
@@ -340,7 +715,11 @@ class ActivityBar(QProgressBar):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.frames.start(16)
+        if not reduce_motion_enabled():
+            self.frames.start(self.FRAME_INTERVAL_MS)
+        else:
+            self.frames.stop()
+            self.update()
 
     def hideEvent(self, event):
         self.frames.stop()
@@ -355,7 +734,7 @@ class ActivityBar(QProgressBar):
         width, height = self.width(), self.height()
         radius = height / 2
         painter.drawRoundedRect(self.rect(), radius, radius)
-        phase = time.monotonic() % 1.8 / 1.8
+        phase = 0.0 if reduce_motion_enabled() else time.monotonic() % 1.8 / 1.8
         painter.setBrush(QColor(colors["accent"]))
         if self.maximum():
             width *= max(0, self.value()) / self.maximum()
@@ -403,7 +782,7 @@ class Select(QComboBox):
 
 class WaitCombo(Select):
     def __init__(self):
-        super().__init__(["30m", "1h", "2h", "3h", "6h", "12h"])
+        super().__init__(list(WAIT_OPTIONS))
         self.setObjectName("wait")
 
 
@@ -417,6 +796,7 @@ class HintLabel(QLabel):
         self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._busy = False
+        self._announced = ""
 
     def set_busy(self, busy):
         busy = bool(busy)
@@ -428,6 +808,12 @@ class HintLabel(QLabel):
         self.style().polish(self)
         self.updateGeometry()
         self.update()
+
+    def setText(self, text):
+        super().setText(text)
+        if text:
+            self.setAccessibleName(text)
+            self.setAccessibleDescription(text)
 
     def paintEvent(self, event):
         if not self._busy:
@@ -443,7 +829,7 @@ class HintLabel(QLabel):
         p.setBrush(QColor(c["accent"]))
         p.drawRoundedRect(QRectF(9, 8, 4, max(8.0, rect.height() - 16)), 2, 2)
         font = p.font()
-        font.setPixelSize(15)
+        font.setPointSizeF(11.25)
         font.setBold(True)
         p.setFont(font)
         p.setPen(QColor(c["strong"]))
@@ -508,8 +894,9 @@ class Tile(QPushButton):
         self.setObjectName("tile")
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setAccessibleName(title + " " + detail)
-        self.setToolTip(title + "\n" + detail)
+        self.setAccessibleName(" · ".join(part for part in (title, detail, badge) if part))
+        self.setAccessibleDescription(" · ".join(part for part in (title, detail, badge) if part))
+        self.setToolTip(title + "\n" + detail + (("\n" + badge) if badge else ""))
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.height_ = 126 if bars else 104
         self.setFixedHeight(self.height_)
@@ -555,7 +942,7 @@ class Tile(QPushButton):
                                            (self.detail, 59, 13, detail_c, False),
                                            (badge_text, 85, 12, badge_c, True)]:
             font = p.font()
-            font.setPixelSize(size)
+            font.setPointSizeF(size * 0.75)
             font.setBold(bold)
             p.setFont(font)
             p.setPen(QColor(tint))
@@ -593,33 +980,56 @@ class Studio(QWidget):
     stats = Signal(dict)
     completed = Signal(str, object)
 
-    def __init__(self):
+    def __init__(self, defer=False):
         super().__init__()
         self.prefs = QSettings(str(cli.state_dir() / "studio.ini"), QSettings.IniFormat)
+        self._prefs_error = self.prefs.status() != QSettings.NoError
+        self._prefs_warned = False
         lang = str(self.prefs.value("lang", "en") or "en").lower()
         self.lang = lang if lang in bridge.LANGUAGES else "en"
-        self.dark = self.prefs.value("dark", True, type=bool)
+        self.dark = pref_bool(self.prefs, "dark", True)
         self.setObjectName("window")
         self.setWindowTitle("Colab Bridge")
         self.setWindowIcon(QIcon(str(ROOT / "colab.ico")))
         screen = QApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else None
-        width = max(660, min(1140, (avail.width() if avail else 1140) - 40))
-        height = max(600, min(950, (avail.height() if avail else 950) - 60))
-        self.setMinimumSize(640, 560)
+        self._screen_avail = avail
+        avail_w = avail.width() if avail else 1140
+        avail_h = avail.height() if avail else 950
+        # En pantallas pequenas (p. ej. 1366x768 al 150 %) la ventana debe
+        # caber en el area util en vez de nacer mas alta que la pantalla.
+        min_w = min(640, max(280, avail_w - 40))
+        min_h = min(560, max(240, avail_h - 80))
+        self.setMinimumSize(min_w, min_h)
+        width = min(avail_w, max(min_w, min(1140, avail_w - 40)))
+        height = min(avail_h, max(min_h, min(950, avail_h - 80)))
         self.resize(width, height)
         self.buffer = ""
         self.stage = ""
         self.searching_gpu = None
         self.speed_num, self.speed_kind, self.speed = "", "test", ""
         self.job = self.proc = self.info = self.selected = None
+        self.starting = False
+        self._cancel_requested = False
+        self._closing = False
+        self._proc_lock = threading.Lock()
+        self.last_error = ""
+        self._startup_done = False
+        self._guide_open = False
+        self._pending_version = None
+        self._update_prompt_open = False
+        self._grid_sig = None
+        self._last_log_scroll = 0.0
         self.log_pending = ""
         self.discard_log_line = False
         self.next_poll = 0.0
         saved_gpu = self.prefs.value("gpu", cli.DEFAULT_GPU)
         self.gpu = next((i for i, g in enumerate(GPU_OPTIONS) if g[3] == saved_gpu), 0)
-        self.last_wait = self.prefs.value("wait", "3h")
-        self.last_ram = self.prefs.value("ram", False, type=bool)
+        saved_wait = str(self.prefs.value("wait", "3h") or "3h")
+        self.last_wait = saved_wait if saved_wait in WAIT_OPTIONS else "3h"
+        self.last_ram = pref_bool(self.prefs, "ram", False)
+        self.use_drive = pref_bool(self.prefs, "drive", False)
+        self.install_auto = pref_bool(self.prefs, "automatic", False)
         self.page, self.tiles = 0, []
         self.pending = self.cancelled = False
         self.pending_restart = None
@@ -651,15 +1061,54 @@ class Studio(QWidget):
         self.catalog_health = {}
         self.next_catalog_check = time.monotonic() + CATALOG_HEALTH_INTERVAL
         self.session_started_at = None
-        previous = cli.load_state()
-        self._log_secrets = [previous["api_key"]] if previous.get("api_key") else []
-        self.session = previous.get("session") or cli.DEFAULT_SESSION
-        self.pending = bool(previous.get("active"))
+        self._log_secrets = []
+        self.session = cli.DEFAULT_SESSION
+        self.pending = False
         self.recovery_superseded = False
         self.started = None
+        self._log_scroll_timer = QTimer(self)
+        self._log_scroll_timer.setSingleShot(True)
+        self._log_scroll_timer.timeout.connect(self._follow_log)
+        self._geometry_timer = QTimer(self)
+        self._geometry_timer.setSingleShot(True)
+        self._geometry_timer.timeout.connect(self._save_geometry)
         self.apply_theme(self.dark)
+        self._restore_geometry()
+        self._ui_built = False
+        self._defer_startup = bool(defer)
+        self._state_loaded = not self._defer_startup
+        self._last_job_args = None
+        self._last_announced_stage = None
+        if self._defer_startup:
+            self._build_placeholder()
+            return
+        self.build_ui()
 
+    def _build_placeholder(self):
+        """Primer pintado inmediato; build_ui() construye la interfaz despues."""
         self.layout_ = QVBoxLayout(self)
+        self.layout_.setContentsMargins(24, 24, 24, 24)
+        self.layout_.addStretch()
+        title = label("Colab Bridge", "title")
+        title.setAlignment(Qt.AlignCenter)
+        self.layout_.addWidget(title)
+        loading = label(self.t("Loading…", "Cargando…", "Cargando…"), "small")
+        loading.setAlignment(Qt.AlignCenter)
+        self.layout_.addWidget(loading)
+        self.layout_.addStretch()
+
+    def build_ui(self):
+        if self._ui_built:
+            return
+        if hasattr(self, "layout_"):
+            while self.layout_.count():
+                item = self.layout_.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.setParent(None)
+                    widget.deleteLater()
+        else:
+            self.layout_ = QVBoxLayout(self)
         self.layout_.setContentsMargins(0, 0, 0, 0)
         self.layout_.setSpacing(0)
         head, h = panel(True, "header")
@@ -710,6 +1159,7 @@ class Studio(QWidget):
             QPushButton:hover { background: #edf4ff; border-color: #4285f4; }
             QPushButton:pressed { background: #d3e3fd; }
             QPushButton:disabled { background: #dedede; color: #666; }
+            QPushButton:focus { border: 2px solid #1d4ed8; }
         """)
         h.addWidget(self.login)
         self.release = button(self.t("Release GPU", "Liberar GPU"), self.down, "danger")
@@ -741,6 +1191,8 @@ class Studio(QWidget):
         self.log.setReadOnly(True)
         self.log.setFixedHeight(150)
         self.log.document().setMaximumBlockCount(1500)
+        self.log.setAccessibleName(self.t("CLI activity", "Actividad de la CLI"))
+        self.log.setToolTip(self.t("CLI output is in Spanish.", "La salida del CLI está en español."))
         self.log.setPlaceholderText(self.t("CLI output appears here.",
                                            "Aquí aparece la salida del CLI."))
         cl.addWidget(self.log)
@@ -749,13 +1201,27 @@ class Studio(QWidget):
 
         footer, f = panel(False, "footer")
         self.alert = label("", "alert", True)
+        self.alert.setFocusPolicy(Qt.StrongFocus)
+        self.alert.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        self.alert.setAccessibleName(self.t("Error", "Error"))
         self.alert.hide()
-        f.addWidget(self.alert)
+        self.alert_copy = button(self.t("Copy detail", "Copiar detalle"), self.copy_error, "flat")
+        self.alert_copy.hide()
+        self.alert_retry = button(self.t("Retry", "Reintentar"), self.retry_error, "flat")
+        self.alert_retry.hide()
+        alert_row = QHBoxLayout()
+        alert_row.setSpacing(8)
+        alert_row.addWidget(self.alert, 1)
+        alert_row.addWidget(self.alert_retry, 0, Qt.AlignTop)
+        alert_row.addWidget(self.alert_copy, 0, Qt.AlignTop)
+        f.addLayout(alert_row)
         self.progress = ActivityBar()
         self.progress.setTextVisible(False)
+        self.progress.setAccessibleName(self.t("Task progress", "Progreso de la tarea"))
         self.progress.hide()
         f.addWidget(self.progress)
         self.hint = HintLabel()
+        self.hint.setAccessibleName(self.t("Status", "Estado"))
         self.action = button("", self.next, "primary")
         self.action.setMaximumWidth(290)
         self.cancel = button(self.t("Cancel search", "Cancelar búsqueda"), self.stop, "stop")
@@ -772,13 +1238,17 @@ class Studio(QWidget):
         f.addLayout(status_row)
         self.auth = QLineEdit()
         self.auth.setEchoMode(QLineEdit.Password)
+        self.auth.setAccessibleName(self.t("Google authorization code", "Código de autorización de Google"))
         self.auth.setPlaceholderText(self.t("Paste the Google code", "Pega el código de Google"))
         self.auth.returnPressed.connect(self.send)
         self.authbar, a = panel(True)
         a.setContentsMargins(0, 0, 0, 0)
         self.google_link = button(self.t("Open Google", "Abrir Google"), lambda: QDesktopServices.openUrl(QUrl(self.url)))
         self.send_btn = button(self.t("Send", "Enviar"), self.send)
+        self.auth_label = label(self.t("Google code", "Código de Google"), "section")
+        self.auth_label.setBuddy(self.auth)
         a.addWidget(self.google_link)
+        a.addWidget(self.auth_label)
         a.addWidget(self.auth, 1)
         a.addWidget(self.send_btn)
         self.authbar.hide()
@@ -799,7 +1269,6 @@ class Studio(QWidget):
         self.layout_.addLayout(bottom)
 
         self.build_menu()
-        self.preference("dark", self.dark)
         self.output.connect(self.consume)
         self.finished.connect(self.done)
         self.found.connect(self.results)
@@ -808,10 +1277,46 @@ class Studio(QWidget):
         self.timer.timeout.connect(self.tick)
         self.timer.start(1000)
         self.show_page(0)
-        if self.prefs.value("updates", True, type=bool) and not os.getenv("BRIDGE_OFFLINE"):
+        if pref_bool(self.prefs, "updates", True) and not os.getenv("BRIDGE_OFFLINE"):
             QTimer.singleShot(100, lambda: self.check_version(True))
-        if self.prefs.value("catalog", True, type=bool) and not os.getenv("BRIDGE_OFFLINE"):
+        if pref_bool(self.prefs, "catalog", True) and not os.getenv("BRIDGE_OFFLINE"):
             QTimer.singleShot(200, lambda: self.sync(True))
+        if self._prefs_error:
+            self._warn_prefs_failure()
+        self._ui_built = True
+        if self._defer_startup:
+            QTimer.singleShot(0, self.startup)
+            QTimer.singleShot(0, self.show_first_run_guide)
+
+    def startup(self):
+        """Arranque diferido tras el primer pintado: estado/llavero en segundo plano."""
+        if self._startup_done:
+            return
+        self._startup_done = True
+        self._state_loaded = False
+        if pref_bool(self.prefs, "reserved", False):
+            self._probe_reason = "startup"
+        self.hint.setText(self.t("Loading saved state…", "Cargando estado guardado…", "Cargando estado gardado…"))
+        self.controls()
+        self.background("state", cli.load_state)
+        # El reaping de huerfanos puede tardar decenas de segundos en Windows:
+        # nunca se hace en el hilo UI ni antes del primer pintado.
+        self.background("orphan", reap_orphan_job)
+        self.background("catalog-warm",
+                        lambda: (tuple(models.catalog("Q4_K_M", self.catalog_path)),
+                                 tuple(models.catalog("Q6_K", self.catalog_path))))
+
+    def _handle_startup_state(self, data):
+        previous = data if isinstance(data, dict) else {}
+        self._state_loaded = True
+        self.session = previous.get("session") or cli.DEFAULT_SESSION
+        self.pending = bool(previous.get("active"))
+        self._log_secrets = [previous["api_key"]] if previous.get("api_key") else []
+        if previous.get("session_started_at") is not None:
+            self.session_started_at = previous.get("session_started_at")
+        if self.job:
+            self.controls()
+            return
         if (previous.get("active") and previous.get("tunnel_mode") in ("ssh", "cloudflared")
                 and previous.get("api_key")):
             self.hint.setText(self.t("Checking the previous session…", "Comprobando la sesión anterior…"))
@@ -825,10 +1330,14 @@ class Studio(QWidget):
                 "Keyring unavailable: the previous session could not be recovered automatically.",
                 "Llavero no disponible: la sesión anterior no se pudo recuperar automáticamente."))
             self.pending = False
-        elif self.pending or self.prefs.value("reserved", False, type=bool):
+        elif self.pending or pref_bool(self.prefs, "reserved", False):
             self._probe_reason = "startup"
             self.hint.setText(self.t("Checking whether a Colab VM is active…", "Comprobando si hay una VM activa en Colab…"))
+            self.controls()
             self.probe()
+        else:
+            self.hint.setText(self.intro_hint())
+            self.controls()
 
     # ------------------------------------------------------------------ i18n y tema
     def t(self, en, es, gl=None):
@@ -837,7 +1346,130 @@ class Studio(QWidget):
         return es if self.lang == "es" else en
 
     def category_label(self, value):
-        return self.t(CATEGORY_EN.get(value, value), value)
+        key = models.normalize_category(value)
+        labels = CATEGORY_LABELS.get(key)
+        if labels:
+            return self.t(*labels)
+        return str(value)
+
+    def reason_label(self, reason):
+        texts = REASON_TEXT.get(reason)
+        return self.t(*texts) if texts else str(reason)
+
+    def note_label(self, text):
+        texts = NOTE_TEXT.get(text)
+        return self.t(*texts) if texts else str(text)
+
+    def save_preference(self, key, value):
+        self.prefs.setValue(key, value)
+        self.prefs.sync()
+        if self.prefs.status() != QSettings.NoError:
+            self._warn_prefs_failure()
+            return False
+        return True
+
+    def _warn_prefs_failure(self):
+        if getattr(self, "_prefs_warned", False):
+            return
+        self._prefs_warned = True
+        message = self.t(
+            "Settings could not be saved. Check that studio.ini is writable.",
+            "No se pudo guardar la configuración. Comprueba que studio.ini se pueda escribir.",
+            "Non se puido gardar a configuración. Comproba que studio.ini se poida escribir.")
+        if not hasattr(self, "alert"):
+            return
+        self.error(message)
+
+    def _capture_page_state(self):
+        snapshot = {}
+        if self.page == 0 and hasattr(self, "wait"):
+            snapshot.update(wait=self.wait.currentText(), ram=self.ram.isChecked(),
+                            drive=self.drive.isChecked(), automatic=self.automatic.isChecked())
+        elif self.page == 1 and hasattr(self, "query"):
+            selected = None
+            if self.selected:
+                previous, context = self.selected
+                selected = (getattr(previous, "repo", ""), getattr(previous, "file", ""), context)
+            snapshot.update(query=self.query.text(), remote=self.remote,
+                            quant=self.quant.currentText(), context=self.context.currentText(),
+                            backend=self.backend.currentData(), category=self.category.currentData(),
+                            vision=self.vision.isChecked(), fits_only=self.fits_only.isChecked(),
+                            selected=selected)
+        return snapshot
+
+    def _focus_key(self, widget):
+        if widget is None:
+            return None
+        for name in ("action", "cancel", "restart_update", "back", "login", "release",
+                     "help_btn", "details", "options", "copy_log_btn", "clear_log_btn",
+                     "auth", "send_btn", "google_link", "log", "wait", "ram", "drive",
+                     "automatic", "destination", "quant", "context", "category", "backend",
+                     "vision", "fits_only", "query", "alert_copy"):
+            if getattr(self, name, None) is widget:
+                return (name, 0)
+        for index, tile in enumerate(self.tiles):
+            if tile is widget:
+                return ("tile", index)
+        return None
+
+    def _restore_focus(self, focus_key):
+        if not focus_key:
+            return
+        name, index = focus_key
+        widget = None
+        if name == "tile":
+            if 0 <= index < len(self.tiles):
+                widget = self.tiles[index]
+        else:
+            widget = getattr(self, name, None)
+        if widget is not None and widget.isVisible() and widget.isEnabled():
+            widget.setFocus(Qt.OtherFocusReason)
+
+    def _restore_page_state(self, snapshot):
+        if not snapshot:
+            return
+        if self.page == 0 and hasattr(self, "wait"):
+            if snapshot.get("wait") in WAIT_OPTIONS:
+                self.wait.setCurrentText(snapshot["wait"])
+                self.last_wait = snapshot["wait"]
+            self.ram.setChecked(bool(snapshot.get("ram")))
+            self.drive.setChecked(bool(snapshot.get("drive")))
+            self.automatic.setChecked(bool(snapshot.get("automatic")))
+            self.use_drive = bool(snapshot.get("drive"))
+            self.install_auto = bool(snapshot.get("automatic"))
+            self.last_ram = bool(snapshot.get("ram"))
+        elif self.page == 1 and hasattr(self, "query"):
+            widgets = [self.quant, self.context, self.category, self.backend, self.vision, self.fits_only]
+            for widget in widgets:
+                widget.blockSignals(True)
+            try:
+                category = snapshot.get("category") or "All"
+                self.quant.setCurrentText(snapshot.get("quant") or "Q4_K_M")
+                self.context.setCurrentText(snapshot.get("context") or "Auto")
+                backend_index = self.backend.findData(snapshot.get("backend"))
+                if backend_index >= 0:
+                    self.backend.setCurrentIndex(backend_index)
+                if self.category.findData(category) < 0:
+                    self.category.addItem(self.category_label(category), category)
+                self.category.setCurrentIndex(self.category.findData(category))
+                self.vision.setChecked(bool(snapshot.get("vision", True)))
+                self.fits_only.setChecked(bool(snapshot.get("fits_only")))
+                self.query.setText(snapshot.get("query") or "")
+                self.remote = snapshot.get("remote")
+            finally:
+                for widget in widgets:
+                    widget.blockSignals(False)
+            self.refresh()
+            selected = snapshot.get("selected")
+            if selected:
+                repo, file_name, _context = selected
+                for index, tile in enumerate(self.tiles):
+                    if not tile.isEnabled() or not hasattr(tile, "model_ref"):
+                        continue
+                    if tile.model_ref == (repo, file_name):
+                        model, context = tile.model_ctx
+                        self.choose(index, model, context)
+                        break
 
     def set_language(self, code):
         if code not in bridge.LANGUAGES or code == self.lang:
@@ -845,10 +1477,11 @@ class Studio(QWidget):
         # Durante la busqueda de GPU se puede cambiar el idioma sin detenerla.
         if self.job and not (self.page == 0 and self.job == "reserve"):
             return
+        snapshot = self._capture_page_state()
+        focus_key = self._focus_key(QApplication.focusWidget())
         self.lang = code
-        self.prefs.setValue("lang", code)
-        self.prefs.sync()
-        self.apply_language()
+        self.apply_language(snapshot, focus_key)
+        self.save_preference("lang", code)
         if self.job:
             self.retranslate_stage()
             self.controls()
@@ -888,12 +1521,13 @@ class Studio(QWidget):
                 detail, percent = "—", 0
             caption.setText(f"{name}    {detail}")
             bar.setAccessibleName(name)
+            bar.setAccessibleDescription(f"{name} {detail}")
             bar.setValue(min(100, max(0, percent)))
             bar.setVisible(detail != "—")
 
     def notify_gpu_found(self, info):
         name = (info or {}).get("gpu_name") or "GPU"
-        if self.prefs.value("notify_gpu", True, type=bool):
+        if pref_bool(self.prefs, "notify_gpu", True):
             try:
                 notification_sound()
             except Exception:
@@ -910,7 +1544,7 @@ class Studio(QWidget):
                                        "Consumo por hora de todas las sesiones de Colab"))
         self.balance.setVisible(self.width() > 880 and bool(self.balance.text()))
 
-    def apply_language(self):
+    def apply_language(self, snapshot=None, focus_key=None):
         self.update_vm(self.info or {})
         self.refresh_balance()
         self.back.setText(self.t("←  GPUs", "←  Gráficas"))
@@ -919,6 +1553,8 @@ class Studio(QWidget):
         self.login.setText(self.t("Google connected", "Google conectado") if self.google_connected
                            else self.t("Connect Google", "Conectar Google"))
         self.cancel.setText(self.t("Cancel search", "Cancelar búsqueda"))
+        self.auth.setAccessibleName(self.t("Google authorization code", "Código de autorización de Google"))
+        self.auth_label.setText(self.t("Google code", "Código de Google"))
         self.auth.setPlaceholderText(self.t("Paste the Google code", "Pega el código de Google"))
         self.google_link.setText(self.t("Open Google", "Abrir Google"))
         self.send_btn.setText(self.t("Send", "Enviar"))
@@ -928,18 +1564,55 @@ class Studio(QWidget):
         self.options.setText(self.t("Options  ▾", "Opciones  ▾"))
         self.copy_log_btn.setText(self.t("Copy", "Copiar"))
         self.clear_log_btn.setText(self.t("Clear", "Limpiar"))
+        self.alert_copy.setText(self.t("Copy detail", "Copiar detalle"))
+        self.alert_retry.setText(self.t("Retry", "Reintentar"))
+        self.alert.setAccessibleName(self.t("Error", "Error"))
+        self.progress.setAccessibleName(self.t("Task progress", "Progreso de la tarea"))
+        self.hint.setAccessibleName(self.t("Status", "Estado"))
+        self.log.setAccessibleName(self.t("CLI activity", "Actividad de la CLI"))
+        self.log.setToolTip(self.t("CLI output is in Spanish.", "La salida del CLI está en español."))
         self.log.setPlaceholderText(self.t("CLI output appears here.",
                                            "Aquí aparece la salida del CLI."))
         self.build_menu()
         self.show_page(self.page)
+        self._restore_page_state(snapshot)
         if self.job:
             self.controls()
+        self._restore_focus(focus_key)
+        if focus_key:
+            QTimer.singleShot(0, lambda key=focus_key: self._restore_focus(key))
 
     def preference(self, key, value):
-        self.prefs.setValue(key, value)
-        self.prefs.sync()
+        self.save_preference(key, value)
         if key == "dark":
             self.apply_theme(value)
+
+    def _restore_geometry(self):
+        raw = self.prefs.value("geometry")
+        if raw is None:
+            return
+        try:
+            restored = self.restoreGeometry(raw)
+        except TypeError:
+            restored = False
+        if restored:
+            self._clamp_geometry()
+
+    def _clamp_geometry(self):
+        available = self._screen_avail
+        if available is None:
+            return
+        rect = self.frameGeometry()
+        width = min(rect.width(), available.width())
+        height = min(rect.height(), available.height())
+        x = max(available.left(), min(rect.left(), available.right() - width + 1))
+        y = max(available.top(), min(rect.top(), available.bottom() - height + 1))
+        self.setMinimumSize(min(self.minimumWidth(), width),
+                            min(self.minimumHeight(), height))
+        self.setGeometry(x, y, width, height)
+
+    def _save_geometry(self):
+        self.save_preference("geometry", self.saveGeometry())
 
     def apply_theme(self, dark):
         global _DARK
@@ -971,7 +1644,7 @@ class Studio(QWidget):
                                    (self.t("Refresh catalog on launch", "Actualizar catálogo al abrir"), "catalog", True)]:
             action = self.options_menu.addAction(text)
             action.setCheckable(True)
-            action.setChecked(self.prefs.value(key, default, type=bool))
+            action.setChecked(pref_bool(self.prefs, key, default))
             action.toggled.connect(lambda checked, k=key: self.preference(k, checked))
         self.options_menu.addSeparator()
         self.language_menu = self.options_menu.addMenu(self.t("Language", "Idioma"))
@@ -989,12 +1662,13 @@ class Studio(QWidget):
 
     def sync_menu_state(self):
         busy = bool(getattr(self, "job", None))
+        loading = not getattr(self, "_state_loaded", True)
         for action in getattr(self, "job_actions", []):
-            action.setEnabled(not busy)
+            action.setEnabled(not busy and not loading)
         if hasattr(self, "config_action"):
-            self.config_action.setEnabled(not busy and not getattr(self, "api_only", False))
+            self.config_action.setEnabled(not busy and not loading and not getattr(self, "api_only", False))
         if hasattr(self, "language_menu"):
-            allow_language = (not busy) or (getattr(self, "page", None) == 0 and self.job == "reserve")
+            allow_language = not loading and ((not busy) or (getattr(self, "page", None) == 0 and self.job == "reserve"))
             self.language_menu.setEnabled(allow_language)
 
     def open_menu(self):
@@ -1005,9 +1679,13 @@ class Studio(QWidget):
     def choose_client(self, name):
         if name not in bridge.CLIENTS:
             return
+        changed = name != getattr(self, "client", None)
         self.client = name
         self.api_only = name not in ("T3 Code", "OpenCode")
-        self.tip.setText(bridge.client_text(name, self.lang))
+        if hasattr(self, "tip"):
+            self.tip.setText(bridge.client_text(name, self.lang))
+        if changed:
+            self.save_preference("client", name)
         self.controls()
 
     def guide_stage(self, app=False):
@@ -1045,7 +1723,7 @@ class Studio(QWidget):
                 + "".join(cards) + "</body></html>")
 
     def show_first_run_guide(self):
-        if self.isVisible() and not self.prefs.value("app_guide_seen", False, type=bool):
+        if self.isVisible() and not pref_bool(self.prefs, "app_guide_seen", False):
             self.guide()
 
     def guide(self):
@@ -1053,8 +1731,12 @@ class Studio(QWidget):
         dialog.setWindowTitle(self.t("Step-by-step guide · Where you step in", "Guía paso a paso · Cuándo intervienes tú"))
         screen = QApplication.primaryScreen()
         available = screen.availableGeometry() if screen else None
-        dialog.resize(720, max(520, min(800, (available.height() if available else 800) - 100)))
-        dialog.setMinimumSize(540, 480)
+        avail_w = available.width() if available else 800
+        avail_h = available.height() if available else 900
+        dialog.resize(min(720, max(240, avail_w - 40)),
+                      max(min(240, avail_h - 40), min(800, avail_h - 80)))
+        dialog.setMinimumSize(min(540, max(240, avail_w - 40)),
+                              min(480, max(200, avail_h - 60)))
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(12)
@@ -1085,9 +1767,19 @@ class Studio(QWidget):
         picker.currentIndexChanged.connect(display)
         display()
         layout.addWidget(button(self.t("Got it", "Entendido"), dialog.accept, "primary"))
-        self.prefs.setValue("app_guide_seen", True)
-        self.prefs.sync()
-        dialog.exec()
+        self._guide_open = True
+        self.guide_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._guide_open = False
+            self.guide_dialog = None
+            # Se marca al cerrar la guia, no antes de mostrarla.
+            self.save_preference("app_guide_seen", True)
+        pending = self._pending_version
+        self._pending_version = None
+        if pending is not None:
+            QTimer.singleShot(0, lambda data=pending: self._offer_update(data))
 
     def background(self, kind, fn):
         if kind in self.tasks:
@@ -1189,40 +1881,58 @@ class Studio(QWidget):
         # A URL can span several reads from the child process.
         lines = (self.log_pending + text).split("\n")
         self.log_pending = lines.pop()
+        batch = []
         secrets = list(getattr(self, "_log_secrets", []) or [])
         connection = getattr(self, "connection", None)
         if isinstance(connection, dict) and connection.get("api_key"):
             secrets.append(connection["api_key"])
         for line in lines:
             if not self.discard_log_line:
-                self._insert_log_line(self.mask_log(line, secrets) if len(line) <= 16384 else
-                                      self.t("[Long line omitted]", "[Línea larga omitida]"))
+                batch.append(self.mask_log(line, secrets) if len(line) <= 16384 else
+                             self.t("[Long line omitted]", "[Línea larga omitida]"))
             self.discard_log_line = False
         if self.discard_log_line or len(self.log_pending) > 16384:
             if not self.discard_log_line:
-                self._insert_log_line(self.t("[Long line omitted]", "[Línea larga omitida]"))
+                batch.append(self.t("[Long line omitted]", "[Línea larga omitida]"))
             self.log_pending = ""
             self.discard_log_line = True
+        if batch:
+            self._insert_log_lines(batch)
 
     @staticmethod
     def mask_log(text, secrets=()):
         redacted = backends.redact(text, secrets)
         return re.sub(r"https://accounts\.google\.com/\S+", "[Google OAuth]", redacted)
 
-    def _insert_log_line(self, line):
+    def _insert_log_lines(self, lines):
+        if not lines:
+            return
         c = colors()
-        role = "log_dim"
-        clean = line.rstrip("\r")
-        for pattern, tint in LOG_RULES:
-            if pattern.search(clean):
-                role = tint
-                break
         cursor = self.log.textCursor()
         cursor.movePosition(QTextCursor.End)
-        fmt = QTextCharFormat()
-        fmt.setForeground(QColor(c[role]))
-        cursor.insertText(clean + "\n", fmt)
+        for line in lines:
+            role = "log_dim"
+            clean = line.rstrip("\r")
+            for pattern, tint in LOG_RULES:
+                if pattern.search(clean):
+                    role = tint
+                    break
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(c[role]))
+            cursor.insertText(clean + "\n", fmt)
         self.log.setTextCursor(cursor)
+        self._schedule_log_scroll()
+
+    def _schedule_log_scroll(self):
+        now = time.monotonic()
+        if now - self._last_log_scroll >= 0.066:
+            self._last_log_scroll = now
+            self.log.ensureCursorVisible()
+        elif not self._log_scroll_timer.isActive():
+            self._log_scroll_timer.start(66)
+
+    def _follow_log(self):
+        self._last_log_scroll = time.monotonic()
         self.log.ensureCursorVisible()
 
     def clear_log(self):
@@ -1246,11 +1956,43 @@ class Studio(QWidget):
             self.toggle()
         self.run([cmd])
 
+    def _offer_update(self, data):
+        if not data or self.job or self._closing or self._update_prompt_open:
+            return
+        if self._guide_open:
+            self._pending_version = data
+            return
+        if os.name != "nt":
+            QDesktopServices.openUrl(QUrl("https://github.com/" + bridge.REPO + "/releases/latest"))
+            return
+        self._update_prompt_open = True
+        try:
+            answer = QMessageBox.question(self, self.t("New version", "Nueva versión"),
+                                          self.t(f"Install {data['tag_name']} automatically and restart?",
+                                                 f"Instalar {data['tag_name']} automáticamente y reiniciar?",
+                                                 f"¿Instalar {data['tag_name']} automaticamente e reiniciar?"))
+        finally:
+            self._update_prompt_open = False
+        if answer == QMessageBox.Yes:
+            self.hint.setText(self.t("Installing update…", "Instalando actualización…"))
+            self.background("download", lambda: bridge.install_and_activate(data))
+
     # ------------------------------------------------------------------ resultado de tareas
     def result(self, kind, data):
         self.tasks.discard(kind)
         self.task_started.pop(kind, None)
         self.task_finished.pop(kind, None)
+        if kind in ("orphan", "catalog-warm"):
+            return
+        if kind == "state":
+            self._handle_startup_state(data)
+            return
+        if kind == "connection-key":
+            if isinstance(data, dict) and self.page == 2:
+                self.connection = data
+            return
+        if self._closing and kind in ("download", "version", "version-manual", "chat"):
+            return
         if kind == "recover":
             if self.recovery_superseded or self.job or self.page != 0:
                 return
@@ -1261,13 +2003,16 @@ class Studio(QWidget):
             self.handle_probe(data if isinstance(data, dict) else None)
             return
         if kind == "chat":
-            self.chat_send.setEnabled(True)
+            if hasattr(self, "chat_send"):
+                self.chat_send.setEnabled(True)
             if isinstance(data, Exception):
-                self.history.appendPlainText(self.t("Chat error. Check the connection and try again.",
-                                                    "Error de chat. Comprueba la conexión y vuelve a intentarlo."))
+                if hasattr(self, "history"):
+                    self.history.appendPlainText(self.t("Chat error. Check the connection and try again.",
+                                                        "Error de chat. Comprueba la conexión y vuelve a intentarlo."))
                 return
             reply, speed = data
-            self.history.appendPlainText(self.t("Model", "Modelo") + " · " + reply)
+            if hasattr(self, "history"):
+                self.history.appendPlainText(self.t("Model", "Modelo") + " · " + reply)
             self.transcript.extend([{"role": "user", "content": self.last_question},
                                     {"role": "assistant", "content": reply}])
             self.transcript = self.transcript[-12:]
@@ -1293,6 +2038,10 @@ class Studio(QWidget):
             if self.client not in bridge.CLIENTS:
                 self.client = "T3 Code"
             self.api_only = self.client not in ("OpenCode", "T3 Code")
+            self.transcript = []
+            self._reset_chat_history()
+            if st.get("api_key") and st["api_key"] not in self._log_secrets:
+                self._log_secrets.append(st["api_key"])
             self.session_started_at = st.get("session_started_at")
             info_for_age = self.info or {}
             if not self.session_started_at and info_for_age.get("uptime_seconds") is not None:
@@ -1316,7 +2065,7 @@ class Studio(QWidget):
             self.hint.setText(self.t("Session recovered. ", "Sesión recuperada. ") + bridge.client_text(self.client, self.lang))
             if not online:
                 self.server_label.setText(self.t("Tunnel not confirmed", "Túnel sin confirmar"))
-                if self.prefs.value("reconnect", True, type=bool):
+                if pref_bool(self.prefs, "reconnect", True):
                     self.run(["reconnect"])
         elif kind == "catalog":
             manual = self._catalog_manual
@@ -1343,14 +2092,7 @@ class Studio(QWidget):
             manual = self._version_manual
             self._version_manual = False
             if data and not self.job:
-                if os.name != "nt":
-                    QDesktopServices.openUrl(QUrl("https://github.com/" + bridge.REPO + "/releases/latest"))
-                elif QMessageBox.question(self, self.t("New version", "Nueva versión"),
-                                          self.t(f"Install {data['tag_name']} automatically and restart?",
-                                                 f"Instalar {data['tag_name']} automáticamente y reiniciar?",
-                                                 f"¿Instalar {data['tag_name']} automaticamente e reiniciar?")) == QMessageBox.Yes:
-                    self.hint.setText(self.t("Installing update…", "Instalando actualización…"))
-                    self.background("download", lambda: bridge.install_and_activate(data))
+                self._offer_update(data)
             elif manual:
                 if not self.job:
                     self.hint.setText(self.t("You are up to date · ", "Estás al día · ") + cli.VERSION)
@@ -1403,7 +2145,7 @@ class Studio(QWidget):
             if not self.has_gpu():
                 self.set_reserved(False)
                 if reason == "after_failure":
-                    self.alert.hide()
+                    self.clear_alert()
                 self.hint.setText(self.t("Could not check sessions. Open Options → Status.",
                                          "No se pudieron consultar las sesiones. Abre Opciones → Estado."))
             return
@@ -1429,7 +2171,7 @@ class Studio(QWidget):
                     "La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo."))
             return
         self.set_reserved(False)
-        self.alert.hide()
+        self.clear_alert()
         if reason == "after_failure":
             self.hint.setText(self.t(
                 "No active Colab VM remains. You can search again whenever you want." if job != "up" else
@@ -1439,11 +2181,23 @@ class Studio(QWidget):
         else:
             self.hint.setText(self.intro_hint())
 
+    def _reset_chat_history(self):
+        if hasattr(self, "history"):
+            self.history.clear()
+        if hasattr(self, "chat_question"):
+            self.chat_question.clear()
+            self.chat_question.setEnabled(True)
+
     # ------------------------------------------------------------------ chat
     def chat(self):
-        if "chat" in self.tasks:
-            return self.chat_dialog.show()
+        existing = getattr(self, "chat_dialog", None)
+        if existing is not None:
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
         dialog = self.chat_dialog = QDialog(self)
+        dialog.setModal(False)
         dialog.setWindowTitle(self.t("Chat test · ", "Prueba de chat · ") + self.client)
         dialog.resize(580, 440)
         layout = QVBoxLayout(dialog)
@@ -1451,12 +2205,18 @@ class Studio(QWidget):
         layout.setSpacing(10)
         self.history = QPlainTextEdit()
         self.history.setReadOnly(True)
+        self.history.setAccessibleName(self.t("Chat history", "Historial del chat"))
         for msg in self.transcript:
             role = self.t("You", "Tú") if msg["role"] == "user" else self.t("Model", "Modelo")
             self.history.appendPlainText(role + " · " + msg["content"])
         layout.addWidget(self.history)
-        question = QLineEdit()
+        question = self.chat_question = QLineEdit()
+        question.setAccessibleName(self.t("Message for the Colab VM", "Mensaje para la VM de Colab"))
         question.setPlaceholderText(self.t("Message for the Colab VM", "Mensaje para la VM de Colab"))
+        question_label = label(self.t("Message for the Colab VM", "Mensaje para la VM de Colab"), "section")
+        self.chat_question_label = question_label
+        question_label.setBuddy(question)
+        layout.addWidget(question_label)
         def submit():
             if not question.text().strip() or "chat" in self.tasks:
                 return
@@ -1471,31 +2231,68 @@ class Studio(QWidget):
                 status, body, _ = cli.http_json(st["tunnel_url"].rstrip("/") + "/chat/completions", st["api_key"], timeout=240, method="POST", payload=payload)
                 if status != 200:
                     raise ValueError(self.t("Chat got no response", "Chat sin respuesta"))
-                reply = body["choices"][0]["message"]["content"]
-                if not reply:
+                message = (body.get("choices") or [{}])[0].get("message") or {}
+                reply = message.get("content")
+                if isinstance(reply, list):
+                    reply = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in reply)
+                if not isinstance(reply, str) or not reply.strip():
                     raise ValueError(self.t("Empty response", "Respuesta vacía"))
                 return reply, (body.get("timings") or {}).get("predicted_per_second")
             self.background("chat", send)
         self.chat_send = button(self.t("Send", "Enviar"), submit, "primary")
         question.returnPressed.connect(submit)
         layout.addLayout(row(question, self.chat_send))
-        dialog.exec()
+        # No modal: la ventana principal sigue disponible para liberar la GPU.
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     # ------------------------------------------------------------------ páginas
     def gpu_options(self):
-        return [(self.t(g[0], g[1]), g[2], g[3]) for g in GPU_OPTIONS]
+        result = []
+        for en, es, memory, value in GPU_OPTIONS:
+            if self.lang == "gl":
+                name = en.replace(" & ", " e ")
+            else:
+                name = self.t(en, es)
+            result.append((name, memory, value))
+        return result
 
     def intro_hint(self):
         return self.t("Connect Google. Colab units required.",
                       "Conecta Google. Necesitas saldo de Colab.")
 
+    def clear_alert(self):
+        self.alert.hide()
+        if hasattr(self, "alert_copy"):
+            self.alert_copy.hide()
+        if hasattr(self, "alert_retry"):
+            self.alert_retry.hide()
+        self.last_error = ""
+        self._retry_args = None
+
+    def _persist_bool(self, attr, key, checked):
+        checked = bool(checked)
+        setattr(self, attr, checked)
+        self.save_preference(key, checked)
+
+    def _on_filter_change(self, key, value):
+        if value is not None:
+            self.save_preference(key, value)
+        self.refresh()
+
+    def _on_bool_filter(self, key, checked):
+        self.save_preference(key, bool(checked))
+        self.refresh()
+
     def show_page(self, page):
         self.serial += 1
         self.page = page
+        self._grid_sig = None
         self.update_vm(self.info or {})
         self.tiles = []
         self.opt_panel = None
-        self.alert.hide()
+        self.clear_alert()
         self.body = QWidget()
         self.body.setObjectName("body")
         self.box = QVBoxLayout(self.body)
@@ -1566,13 +2363,21 @@ class Studio(QWidget):
         cells.setSpacing(24)
         wait_cell = QVBoxLayout()
         wait_cell.setSpacing(8)
-        wait_cell.addWidget(label(self.t("Maximum wait", "Espera máxima"), "section"))
+        wait_label = label(self.t("Maximum wait", "Espera máxima"), "section")
+        self.wait_label = wait_label
+        wait_cell.addWidget(wait_label)
         self.wait = WaitCombo()
+        wait_label.setBuddy(self.wait)
         self.wait.setAccessibleName(self.t("Maximum wait", "Espera máxima"))
-        self.wait.setCurrentText(getattr(self, "last_wait", "3h"))
+        wait_value = getattr(self, "last_wait", "3h")
+        self.wait.setCurrentText(wait_value if wait_value in WAIT_OPTIONS else "3h")
+        self.wait.currentTextChanged.connect(
+            lambda text: (setattr(self, "last_wait", text), self.save_preference("wait", text))
+            if text in WAIT_OPTIONS else None)
         self.ram = QCheckBox(self.t("Extended RAM", "RAM ampliada"))
-        self.ram.setChecked(getattr(self, "last_ram", False))
+        self.ram.setChecked(bool(getattr(self, "last_ram", False)))
         self.ram.setEnabled(True)
+        self.ram.toggled.connect(lambda checked: self._persist_bool("last_ram", "ram", checked))
         wr = QHBoxLayout()
         wr.setSpacing(12)
         wr.addWidget(self.wait)
@@ -1581,8 +2386,11 @@ class Studio(QWidget):
         wait_cell.addLayout(wr)
         conn_cell = QVBoxLayout()
         conn_cell.setSpacing(8)
-        conn_cell.addWidget(label(self.t("Connection", "Conexión"), "section"))
+        conn_label = label(self.t("Connection", "Conexión"), "section")
+        self.conn_label = conn_label
+        conn_cell.addWidget(conn_label)
         self.destination = Select(list(bridge.CLIENTS), self.t("Connection", "Conexión"))
+        conn_label.setBuddy(self.destination)
         self.destination.setCurrentText(self.client)
         self.destination.setMinimumContentsLength(8)
         self.destination.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -1598,6 +2406,7 @@ class Studio(QWidget):
         self.drive.setToolTip(self.t(
             "Optional cache in MyDrive/ColabBridge/models.",
             "Caché opcional en MyDrive/ColabBridge/models."))
+        self.drive.toggled.connect(lambda checked: self._persist_bool("use_drive", "drive", checked))
         l.addWidget(self.drive)
         note = (self.t(f"Session '{self.session}' uses units once assigned; reused if it already exists.",
                        f"La sesión {self.session} consume unidades al asignarse; se reutiliza si ya existe.",
@@ -1609,6 +2418,7 @@ class Studio(QWidget):
         self.automatic.setToolTip(self.t(
             "Installs the first compatible model directly.",
             "Instala directamente el primer modelo compatible."))
+        self.automatic.toggled.connect(lambda checked: self._persist_bool("install_auto", "automatic", checked))
         l.addWidget(self.automatic)
         self.box.addWidget(opt)
         self.hint.setText(self.intro_hint())
@@ -1620,6 +2430,8 @@ class Studio(QWidget):
         for i, t in enumerate(self.tiles):
             t.setChecked(i == n)
         name = self.gpu_options()[n][0]
+        if not force:
+            self.save_preference("gpu", GPU_OPTIONS[n][3])
         if n == 0:
             self.subtitle.setText(self.t("Tries A100, H100 and G4 in order.",
                                          "Prueba A100, H100 y G4 en orden."))
@@ -1634,8 +2446,7 @@ class Studio(QWidget):
         if index is None or not (0 <= index < len(GPU_OPTIONS)):
             return
         self.gpu = index
-        self.prefs.setValue("gpu", GPU_OPTIONS[index][3])
-        self.prefs.sync()
+        self.save_preference("gpu", GPU_OPTIONS[index][3])
         for i, tile in enumerate(getattr(self, "tiles", [])):
             if hasattr(tile, "setChecked"):
                 tile.setChecked(i == index)
@@ -1656,38 +2467,71 @@ class Studio(QWidget):
         self.remote = None
         self.subtitle.setText(f"{self.info['gpu_name']}   ·   {self.available():.1f} GiB " +
                               self.t("estimated", "estimados"))
+        saved_quant = str(self.prefs.value("quant", "Q4_K_M") or "Q4_K_M")
+        if saved_quant not in ("Q4_K_M", "Q6_K"):
+            saved_quant = "Q4_K_M"
         self.quant = Select(["Q4_K_M", "Q6_K"], self.t("Quantization", "Cuantización"))
-        self.context = Select(["Auto", "4096", "8192", "16384", "32768", "65536", "131072",
-                               "262144", "524288", "1048576"],
-                              self.t("Context", "Contexto"))
+        self.quant.setCurrentText(saved_quant)
+        context_options = ["Auto", "4096", "8192", "16384", "32768", "65536", "131072",
+                           "262144", "524288", "1048576"]
+        saved_context = str(self.prefs.value("context", "Auto") or "Auto")
+        if saved_context not in context_options:
+            saved_context = "Auto"
+        self.context = Select(context_options, self.t("Context", "Contexto"))
+        self.context.setCurrentText(saved_context)
         self.backend = Select()
         self.backend.add_option(self.t("Engine: Automatic", "Motor: Automático"), "auto")
         for motor in backends.BACKENDS.values():
             if motor.available:
                 self.backend.add_option(motor.label, motor.id)
+        saved_backend = str(self.prefs.value("backend", "auto") or "auto")
+        backend_index = self.backend.findData(saved_backend)
+        if backend_index >= 0:
+            self.backend.setCurrentIndex(backend_index)
         self.backend.setAccessibleName(self.t("Engine", "Motor"))
         self.category = Select()
         for en, es, value in CATEGORIES:
             self.category.add_option(self.t(en, es), value)
         self.category.setAccessibleName(self.t("Category", "Categoría"))
         self.vision = QCheckBox(self.t("Vision", "Visión"))
-        self.vision.setChecked(True)
+        self.vision.setChecked(pref_bool(self.prefs, "vision", True))
         self.fits_only = QCheckBox(self.t("Fits in VRAM", "Cabe en VRAM"))
+        self.fits_only.setChecked(pref_bool(self.prefs, "fits_only", False))
         filters = QGridLayout()
         filters.setHorizontalSpacing(10)
-        filters.setVerticalSpacing(10)
-        filters.addWidget(self.category, 0, 0)
-        filters.addWidget(self.quant, 0, 1)
+        filters.setVerticalSpacing(6)
+        captions = [
+            (self.t("Category", "Categoría"), self.category),
+            (self.t("Quantization", "Cuantización"), self.quant),
+            (self.t("Context", "Contexto"), self.context),
+            (self.t("Engine", "Motor"), self.backend),
+        ]
+        self.filter_labels = []
+        for column, (text, field) in enumerate(captions[:2]):
+            caption = label(text, "section")
+            caption.setBuddy(field)
+            self.filter_labels.append((caption, field))
+            filters.addWidget(caption, 0, column)
+            filters.addWidget(field, 1, column)
         filters.addWidget(self.vision, 0, 2)
-        filters.addWidget(label(self.t("Context", "Contexto"), "section"), 1, 0, Qt.AlignLeft)
-        filters.addWidget(self.context, 1, 1, Qt.AlignLeft)
-        filters.addWidget(self.backend, 1, 2)
-        filters.addWidget(self.fits_only, 2, 2)
+        for column, (text, field) in enumerate(captions[2:]):
+            caption = label(text, "section")
+            caption.setBuddy(field)
+            self.filter_labels.append((caption, field))
+            filters.addWidget(caption, 2, column)
+            filters.addWidget(field, 3, column, Qt.AlignLeft)
+        filters.addWidget(self.fits_only, 3, 2)
         filters.setColumnStretch(0, 1)
         filters.setColumnStretch(1, 1)
         filters.setColumnStretch(2, 0)
         self.box.addLayout(filters)
+        self.search_label = label(self.t("Search Hugging Face or repository URL",
+                                         "Buscar en Hugging Face o URL de repositorio"), "section")
+        self.box.addWidget(self.search_label)
         self.query = QLineEdit()
+        self.search_label.setBuddy(self.query)
+        self.query.setAccessibleName(self.t("Search Hugging Face or repository URL",
+                                            "Buscar en Hugging Face o URL de repositorio"))
         self.query.setPlaceholderText(self.t("Hugging Face search or GGUF/Safetensors repo URL",
                                              "Buscar en Hugging Face o URL GGUF/Safetensors"))
         self.query.returnPressed.connect(self.lookup)
@@ -1702,10 +2546,12 @@ class Studio(QWidget):
         self.note = label("", "small", True)
         self.box.addLayout(row(self.note, more))
         self.box.addLayout(self.grid)
-        for w in [self.quant, self.context, self.category, self.backend]:
-            w.currentIndexChanged.connect(self.refresh)
-        self.vision.toggled.connect(self.refresh)
-        self.fits_only.toggled.connect(self.refresh)
+        self.quant.currentIndexChanged.connect(lambda _=0: self._on_filter_change("quant", self.quant.currentText()))
+        self.context.currentIndexChanged.connect(lambda _=0: self._on_filter_change("context", self.context.currentText()))
+        self.category.currentIndexChanged.connect(self.refresh)
+        self.backend.currentIndexChanged.connect(lambda _=0: self._on_filter_change("backend", self.backend.currentData()))
+        self.vision.toggled.connect(lambda checked: self._on_bool_filter("vision", checked))
+        self.fits_only.toggled.connect(lambda checked: self._on_bool_filter("fits_only", checked))
         self.refresh()
 
     def available(self):
@@ -1730,23 +2576,39 @@ class Studio(QWidget):
             try:
                 data = models.search(query)
             except Exception as exc:
-                data = str(exc)
+                data = exc
             self.found.emit(serial, data)
         threading.Thread(target=fetch, daemon=True).start()
 
     def results(self, serial, data):
         if serial != self.serial or self.page != 1 or self.job:
             return
-        if isinstance(data, str) or not data:
+        if isinstance(data, Exception) or (isinstance(data, str) and data):
             self.remote = []
             self.refresh()
-            self.note.setText(self.t("No complete public model found. Check the search or connection.",
-                                     "Sin modelo público completo. Revisa la búsqueda o la conexión."))
+            detail = str(data)
+            self.note.setToolTip(detail)
+            message = self.t("Could not reach Hugging Face. Check the connection.",
+                             "No se pudo consultar Hugging Face. Comprueba la conexión.",
+                             "Non se puido consultar Hugging Face. Comproba a conexión.")
+            self.note.setText(message)
+            announce(self.note, message)
             return
+        if not data:
+            self.remote = []
+            self.refresh()
+            message = self.t("No complete public model found. Check the search.",
+                             "Sin modelo público completo. Revisa la búsqueda.",
+                             "Sen modelo público completo. Revisa a busca.")
+            self.note.setText(message)
+            announce(self.note, message)
+            return
+        self.note.setToolTip("")
         self.remote = data
         self.refresh()
 
     def refresh(self):
+        previous = self.selected
         for tile in self.tiles:
             if hasattr(tile, "info_button"):
                 tile.info_button.hide()
@@ -1757,10 +2619,12 @@ class Studio(QWidget):
             tile.deleteLater()
         self.tiles = []
         self.selected = None
+        self._grid_sig = None
         self.action.setEnabled(False)
         if self.remote == []:
             self.hint.setText(self.t("Search again or return to the catalog.",
                                      "Repite la búsqueda o vuelve al catálogo."))
+            self.reflow()
             return
         self.hint.setText(self.t("Select a model that fits in the GPU.", "Selecciona un modelo que quepa en la GPU."))
         self.quant.setEnabled(not self.remote and self.backend.currentData() in ("auto", "llamacpp"))
@@ -1782,11 +2646,20 @@ class Studio(QWidget):
             # Perfil verificado con una lectura real desde OpenCode en una T4.
             if not self.remote and "T4" in self.info["gpu_name"].split() and self.quant.currentText() == "Q4_K_M":
                 items.sort(key=lambda m: m.repo != "unsloth/Qwen3-8B-GGUF")
-            category = self.category.currentData() or "Todos"
-            first = None
+            if not self.remote:
+                # Categorias nuevas del catalogo remoto: clave canonica + opcion filtrable.
+                known = {self.category.itemData(i) for i in range(self.category.count())}
+                for m in items:
+                    if m.category not in known:
+                        self.category.blockSignals(True)
+                        self.category.addItem(self.category_label(m.category), m.category)
+                        self.category.blockSignals(False)
+                        known.add(m.category)
+            category = self.category.currentData() or "All"
+            first = chosen = None
             for m in items:
-                if not self.remote and category not in ("Todos", m.category) and not (
-                        category == "Visión" and (m.projection or m.vision)):
+                if not self.remote and category not in ("All", m.category) and not (
+                        category == "Vision" and (m.projection or m.vision)):
                     continue
                 chosen_backend = self.backend.currentData() or "auto"
                 if chosen_backend != "auto" and m.backend != chosen_backend:
@@ -1812,11 +2685,19 @@ class Studio(QWidget):
                              (self.t("   ·   Vision", "   ·   Visión")
                               if (m.projection or m.vision) and self.vision.isChecked() else "") +
                              (self.t("   ·   Limited", "   ·   Limitado") if state == "limited" else ""))
+                is_previous = bool(previous and ctx and
+                                   getattr(previous[0], "repo", None) == m.repo and
+                                   getattr(previous[0], "file", None) == m.file)
                 if ctx and first is None and not self.remote:
                     first = (len(self.tiles), m, ctx)
-                    badge = self.t("Suggested   ·   ", "Sugerido   ·   ") + badge
+                    if not is_previous:
+                        badge = self.t("Suggested   ·   ", "Sugerido   ·   ") + badge
+                if is_previous:
+                    chosen = (len(self.tiles), m, ctx)
                 t = Tile(m.name, f"{m.size:.2f} GiB   ·   {self.category_label(m.category)}"
                                  f"   ·   {m.format_label}   ·   {m.backend_label}", badge=badge)
+                t.model_ref = (m.repo, m.file)
+                t.model_ctx = (m, ctx)
                 t.setEnabled(bool(ctx))
                 t.info_button = button(self.t("Model details", "Ficha del modelo"),
                                        lambda model=m, context=ctx: self.model_details(model, context))
@@ -1824,12 +2705,15 @@ class Studio(QWidget):
                 t.info_button.setToolTip(m.repo + "\n" + m.file)
                 t.clicked.connect(lambda checked=False, n=len(self.tiles), model=m, c=ctx: self.choose(n, model, c))
                 self.tiles.append(t)
-            if first:
+            if chosen:
+                self.choose(*chosen)
+            elif first:
                 self.choose(*first)
             if not any(tile.isEnabled() for tile in self.tiles):
                 self.hint.setText(self.t(
                     "No model fits. Try Auto context, a smaller model or another category.",
-                    "Ningún modelo cabe. Prueba Auto, uno menor u otra categoría."))
+                    "Ningún modelo cabe. Prueba Auto, un modelo menor u otra categoría.",
+                    "Ningún modelo cabe. Proba Auto, un modelo máis pequeno ou outra categoría."))
         self.reflow()
 
     def model_details(self, model, ctx):
@@ -1839,7 +2723,7 @@ class Studio(QWidget):
         layout = QVBoxLayout(dialog)
         view = QTextBrowser()
         view.setObjectName("guideBody")
-        vision = bool(model.projection and self.vision.isChecked())
+        vision = bool((model.projection or model.vision) and self.vision.isChecked())
         fields = [
             ("Hugging Face", model.repo),
             (self.t("File", "Archivo"), model.file),
@@ -1861,12 +2745,12 @@ class Studio(QWidget):
                            (f" · {model.params_active_b:g}B " + self.t("active", "activos")
                             if model.params_active_b else "")))
         if model.quant_label:
-            fields.append((self.t("Quantization", "Cuantización"), model.quant_label))
+            fields.append((self.t("Quantization", "Cuantización"), self.note_label(model.quant_label)))
         if model.download_gib:
             fields.append((self.t("Download to the VM", "Descarga a la VM"),
                            f"{model.download_gib:.2f} GiB"))
         if model.gpu_requirement:
-            fields.append((self.t("GPU requirement", "GPU necesaria"), model.gpu_requirement))
+            fields.append((self.t("GPU requirement", "GPU necesaria"), self.note_label(model.gpu_requirement)))
         state, reason = model.compatibility(
             self.info.get("gpu_name", ""), self.available(),
             self.info.get("compute_capability"), ctx or 4096)
@@ -1874,13 +2758,15 @@ class Studio(QWidget):
                   "limited": self.t("Compatible with limitations", "Compatible con limitaciones"),
                   "incompatible": self.t("Incompatible with this GPU", "Incompatible con esta GPU")}[state]
         fields.append((self.t("Compatibility", "Compatibilidad"),
-                       compat + (f" ({reason})" if reason else "")))
+                       compat + (f" ({self.reason_label(reason)})" if reason else "")))
         if model.files:
             fields.append((self.t("Files", "Archivos"), ", ".join(model.files)))
         if model.note:
-            fields.append((self.t("Note", "Nota"), model.note))
+            fields.append((self.t("Note", "Nota"), self.note_label(model.note)))
         if model.projection:
             fields.append((self.t("Vision", "Visión"), model.projection))
+        if model.vision and not model.projection:
+            fields.append((self.t("Vision", "Visión"), self.t("Supported", "Compatible")))
         if not model.quant and model.format == "gguf":
             fields.append((self.t("External profile", "Perfil externo"),
                            self.t("Estimated limits. Check compatibility and license.",
@@ -1906,7 +2792,7 @@ class Studio(QWidget):
                           self.t("estimated with context", "estimados con contexto"))
         self.action.setEnabled(not self.job)
 
-    def reflow(self):
+    def reflow(self, force=False):
         cols = 3 if self.width() >= 940 else 2
         self.art.setVisible(self.width() >= 760)
         if hasattr(self, "body") and isinstance(self.body.layout(), QVBoxLayout):
@@ -1917,14 +2803,17 @@ class Studio(QWidget):
             if self.page == 0:
                 direction = QHBoxLayout.Direction
                 self.gpu_cells.setDirection(direction.TopToBottom if compact else direction.LeftToRight)
-        for i, t in enumerate(self.tiles):
-            line = i // cols
-            if hasattr(t, "info_button"):
-                line *= 2
-                self.grid.addWidget(t.info_button, line + 1, i % cols)
-            self.grid.addWidget(t, line, i % cols)
-        for i in range(3):
-            self.grid.setColumnStretch(i, int(i < cols))
+        signature = (cols, self.page, id(self.tiles[0]) if self.tiles else 0, len(self.tiles))
+        if force or signature != self._grid_sig:
+            self._grid_sig = signature
+            for i, t in enumerate(self.tiles):
+                line = i // cols
+                if hasattr(t, "info_button"):
+                    line *= 2
+                    self.grid.addWidget(t.info_button, line + 1, i % cols)
+                self.grid.addWidget(t, line, i % cols)
+            for i in range(3):
+                self.grid.setColumnStretch(i, int(i < cols))
         self.balance.setVisible(self.width() > 880 and bool(self.balance.text()))
         if hasattr(self, "back"):
             self.back.setText(self.t("←  GPUs", "←  Gráficas") if self.width() > 720 else "←")
@@ -1933,10 +2822,16 @@ class Studio(QWidget):
         super().resizeEvent(event)
         if hasattr(self, "grid"):
             self.reflow()
+        if hasattr(self, "_geometry_timer") and self.isVisible():
+            self._geometry_timer.start(400)
 
     def connected(self):
-        st = cli.load_state()
-        self._log_secrets = [st["api_key"]] if st.get("api_key") else []
+        try:
+            st = cli.load_state(resolve_credentials=False)
+        except TypeError:
+            st = cli.load_state()
+        if st.get("api_key"):
+            self._log_secrets = [st["api_key"]]
         self.subtitle.setText(st.get("display_name", self.selected[0].name if self.selected else "Colab Bridge"))
         card, l = panel()
         top = QHBoxLayout()
@@ -1950,6 +2845,7 @@ class Studio(QWidget):
         self.gauge = QProgressBar()
         self.gauge.setRange(0, 100)
         self.gauge.setTextVisible(False)
+        self.gauge.setAccessibleName(self.t("GPU memory usage", "Uso de memoria de la GPU"))
         l.addWidget(self.gauge)
         self.elapsed = label("")
         l.addWidget(self.elapsed)
@@ -1966,6 +2862,9 @@ class Studio(QWidget):
                                    "Guardado; OpenCode aún no lo confirma."))
             l.addWidget(label(ok_text, "small", True))
         self.connection = st
+        if st.get("credential") and not st.get("api_key"):
+            # El llavero se resuelve en segundo plano, nunca en el hilo UI.
+            self.background("connection-key", cli.load_state)
         l.addWidget(label(self.t("Model  ", "Modelo  ") + st.get("resolved_model_id", st.get("alias", "")), "small", True))
         l.addLayout(row(button(self.t("Copy URL", "Copiar URL"), lambda: self.copy_field("tunnel_url")),
                         button(self.t("Copy model", "Copiar modelo"), lambda: self.copy_field("resolved_model_id")),
@@ -2133,7 +3032,7 @@ class Studio(QWidget):
                 else:
                     self.offline_streak += 1
             if (data.get("online") is False and status_ok is not False and info.get("server_running")
-                    and self.prefs.value("reconnect", True, type=bool)
+                    and pref_bool(self.prefs, "reconnect", True)
                     and self.offline_streak >= OFFLINE_RECONNECT_THRESHOLD
                     and time.monotonic() > self.retry_at):
                 self.retry_at = time.monotonic() + 90
@@ -2148,6 +3047,7 @@ class Studio(QWidget):
                     used = total - info["free_gib"]
                     self.usage.setText(f"{info['gpu_name']}   ·   {used:.1f} {self.t('of', 'de')} {total:.1f} GiB {self.t('in use', 'en uso')}")
                     self.gauge.setValue(round(100 * used / total))
+                    self.gauge.setAccessibleDescription(f"{used:.1f} / {total:.1f} GiB")
             self._schedule_next_poll(ok=bool(status_ok) if "status_ok" in data else True)
         finally:
             if not stale_serial and (serial is None or serial == self.poll_serial):
@@ -2181,15 +3081,21 @@ class Studio(QWidget):
             self.poll_started = 0.0
             self.next_poll = now + 5
         if self.job:
-            stage = getattr(self, "stage", "") or self.t("Working", "Trabajando")
+            base_stage = getattr(self, "stage", "") or self.t("Working", "Trabajando")
+            stage = base_stage
             since = getattr(self, "since", now)
             remaining = getattr(self, "retry_deadline", 0) - now
             if remaining > 0:
                 stage += f"  {int(remaining + .999)} s"
             elif getattr(self, "retry_deadline", 0):
                 stage = self.t("Checking availability", "Comprobando disponibilidad")
+                base_stage = stage
             elapsed = max(0, int(now - since))
             self.hint.setText(stage)
+            # La cuenta atras no se anuncia cada segundo; solo cambia la etapa base.
+            if base_stage != getattr(self, "_last_announced_stage", None):
+                self._last_announced_stage = base_stage
+                announce(self.hint, base_stage, QAccessible.Event.Announcement)
             self.job_time.setText(f"{elapsed // 60:02}:{elapsed % 60:02}")
         elif self.page == 2 and hasattr(self, "elapsed"):
             secs = int(now - (self.started or now))
@@ -2206,8 +3112,7 @@ class Studio(QWidget):
     # ------------------------------------------------------------------ acciones
     def set_reserved(self, value):
         self.pending = bool(value)
-        self.prefs.setValue("reserved", self.pending)
-        self.prefs.sync()
+        self.save_preference("reserved", self.pending)
         self.controls()
 
     def has_gpu(self):
@@ -2227,15 +3132,29 @@ class Studio(QWidget):
                     self.t("The VM will have access to your Drive. Models will take up space in MyDrive/ColabBridge. Continue?",
                            "La VM tendrá acceso a tu Drive. Los modelos ocuparán espacio en MyDrive/ColabBridge. ¿Continuar?")) != QMessageBox.Yes:
                 return
-            self.prefs.setValue("client", self.client)
-            self.prefs.setValue("gpu", GPU_OPTIONS[self.gpu][3])
-            self.prefs.setValue("wait", self.last_wait)
-            self.prefs.setValue("ram", self.last_ram)
+            self.save_preference("client", self.client)
+            self.save_preference("gpu", GPU_OPTIONS[self.gpu][3])
+            self.save_preference("wait", self.last_wait)
+            self.save_preference("ram", self.last_ram)
             self.set_reserved(True)
             self.run(["reserve", "--gpu", GPU_OPTIONS[self.gpu][3], "--max-wait", self.last_wait,
                       *(["--high-mem"] if self.last_ram else [])])
         elif self.page == 1 and self.selected:
             m, ctx = self.selected
+            requested = 0 if not self.context.currentIndex() else int(self.context.currentText())
+            ctx = m.context(self.available(), self.vision.isChecked(), requested)
+            state, reason = m.compatibility(
+                self.info.get("gpu_name", ""), self.available(),
+                self.info.get("compute_capability"), ctx or 4096)
+            if not m.backend:
+                state = "incompatible"
+            if state == "incompatible" or not ctx:
+                self.error(self.t("This model is no longer compatible with the current GPU state.",
+                                  "Este modelo ya no es compatible con el estado actual de la GPU.",
+                                  "Este modelo xa non é compatible co estado actual da GPU."))
+                self.refresh()
+                return
+            self.selected = (m, ctx)
             args = m.args(ctx, self.vision.isChecked())
             args.extend(["--secure", "--client", self.client])
             if getattr(self, "use_drive", False):
@@ -2303,33 +3222,34 @@ class Studio(QWidget):
 
     def controls(self):
         busy = bool(self.job)
+        loading = not getattr(self, "_state_loaded", True)
         searching = busy and self.page == 0
         self.back.setVisible(self.page != 0)
-        self.back.setEnabled(not busy)
+        self.back.setEnabled(not busy and not loading)
         # Mientras se busca GPU la pagina sigue activa: la tarjeta elegida conserva su resaltado.
-        self.body.setEnabled(not busy or self.page == 0)
+        self.body.setEnabled(not loading and (not busy or self.page == 0))
         if getattr(self, "opt_panel", None) is not None:
-            self.opt_panel.setEnabled(not busy)
+            self.opt_panel.setEnabled(not busy and not loading)
         if self.page == 0:
             for tile in self.tiles:
-                tile.setAttribute(Qt.WA_TransparentForMouseEvents, searching)
+                tile.setAttribute(Qt.WA_TransparentForMouseEvents, searching or loading)
         if hasattr(self, "mark_searching_tiles"):
             self.mark_searching_tiles()
-        self.login.setEnabled(not busy)
+        self.login.setEnabled(not busy and not loading)
         self.vm.setVisible(self.has_gpu())
-        self.vm_refresh.setEnabled(not busy and self.page in (1, 2))
-        self.release.setEnabled(not busy and self.has_gpu())
+        self.vm_refresh.setEnabled(not busy and not loading and self.page in (1, 2))
+        self.release.setEnabled(not busy and not loading and self.has_gpu())
         self.release.setToolTip(self.t("Stop the Colab VM and release the GPU", "Detener la VM de Colab y liberar la GPU")
                                 if self.has_gpu() else self.t("No GPU in use", "No hay ninguna GPU en uso"))
         can_restart = (getattr(self, "pending_restart", None) is not None
                        and not self._restart_blocked())
         self.restart_update.setVisible(can_restart)
-        self.restart_update.setEnabled(can_restart)
+        self.restart_update.setEnabled(can_restart and not loading)
         # Opciones sigue disponible durante la busqueda; las acciones incompatibles se desactivan dentro.
         self.options.setEnabled(True)
         self.sync_menu_state()
         self.action.setVisible(not busy)
-        self.action.setEnabled(self.page != 1 or bool(self.selected))
+        self.action.setEnabled(not loading and (self.page != 1 or bool(self.selected)))
         self.cancel.setVisible(busy)
         self.cancel.setEnabled(busy)
         self.progress.setVisible(busy)
@@ -2340,13 +3260,16 @@ class Studio(QWidget):
         self.hint.set_busy(busy)
 
     def run(self, args):
-        if self.job:
+        if self.job or not getattr(self, "_state_loaded", True):
             return
+        self._last_job_args = list(args)
+        self._last_announced_stage = None
         self.poll_generation += 1
         self.poll_serial += 1
         self.polling = False
         self.poll_started = 0.0
         self.job = args[0]
+        job_name = self.job
         if self.job in ("reserve", "up", "down"):
             self.recovery_superseded = True
         if self.job in ("reserve", "up"):
@@ -2363,26 +3286,48 @@ class Studio(QWidget):
         self.buffer = ""
         self.cancelled = False
         self.searching_gpu = None
+        with self._proc_lock:
+            self.proc = None
+            self.starting = True
+            self._cancel_requested = False
         if self.page == 0:
             self.mark_searching_tiles()
         self.progress.setRange(0, 0)
-        self.alert.hide()
+        self.clear_alert()
         self.controls()
         self.tick()
         def worker():
             code = 1
             try:
                 process_env = cli.colab_env()
-                process_env["COLAB_T3_LANG"] = self.lang
-                self.proc = subprocess.Popen([str(PY), "-u", str(ROOT / "colab_t3.py"), *args],
+                # EN conserva el diccionario EN parcial; ES/GL usan el log en espanol.
+                process_env["COLAB_T3_LANG"] = self.lang if self.lang in ("en", "es") else "es"
+                cancelled_before_start = False
+                with self._proc_lock:
+                    if self._cancel_requested:
+                        self.starting = False
+                        cancelled_before_start = True
+                if cancelled_before_start:
+                    self.finished.emit(1)
+                    return
+                # Popen fuera del lock: si Cancelar llega mientras arranca, stop()
+                # marca _cancel_requested sin bloquear el hilo UI y aqui se mata.
+                proc = subprocess.Popen([job_exe_path(), "-u", job_script_path(), *args],
                     cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     env=process_env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     start_new_session=os.name != "nt")
-                with self.proc as proc:
+                with self._proc_lock:
+                    self.proc = proc
+                    self.starting = False
+                    write_job_pid(proc.pid, job_name, created_at=time.time())
+                    cancel_now = self._cancel_requested
+                if cancel_now:
+                    terminate_process_gracefully(proc.pid, proc.poll)
+                with proc as active:
                     decoder = codecs.getincrementaldecoder("utf-8")("replace")
-                    while chunk := proc.stdout.read1(8192):
+                    while chunk := active.stdout.read1(8192):
                         self.output.emit(decoder.decode(chunk))
-                    code = proc.wait()
+                    code = active.wait()
             except Exception as exc:
                 self.output.emit(str(exc))
             self.finished.emit(code)
@@ -2432,27 +3377,27 @@ class Studio(QWidget):
                 self.stage = self.t("Authorize your account in Google and paste the code", "Autoriza tu cuenta en Google y pega el código")
                 self.buffer = self.buffer.replace("Enter the authorization code:", "")
         stages = [
-            (("Solicitando ", "Requesting "), "Requesting GPU", "Solicitando GPU"),
-            (("sin capacidad", "no capacity"), "Waiting for availability", "Esperando disponibilidad"),
-            (("Preparando la VM", "Preparing the Colab VM"), "Preparing llama.cpp for CUDA", "Preparando llama.cpp para CUDA"),
-            ((" :: ",), "Downloading weights", "Descargando pesos"),
-            (("Iniciando llama-server", "Starting llama-server"), "Loading the model into the GPU", "Cargando el modelo en la GPU"),
-            (("Iniciando vLLM", "Starting vLLM"), "Loading the model into the GPU", "Cargando el modelo en la GPU"),
-            (("Instalando el fork oficial de vLLM", "Installing the Mistral vLLM fork"), "Installing the Mistral vLLM fork", "Instalando el fork de vLLM de Mistral"),
-            (("Instalando vLLM en la VM", "Installing vLLM on the VM"), "Installing vLLM on the VM", "Instalando vLLM en la VM"),
-            (("no es compatible con NemoChonk", "Incompatible GPU for this model"), "Incompatible GPU for this model", "GPU incompatible con este modelo"),
-            (("Abriendo tunel", "Opening local SSH tunnel", "Opening a Cloudflare tunnel"), "Opening the SSH tunnel", "Abriendo el túnel SSH"),
-            (("Probando una peticion", "Testing a minimal chat request"), "Testing chat", "Probando el chat"),
-            (("Validando herramientas", "Validating tools"), "Validating tools", "Validando herramientas"),
-            (("Configuracion de OpenCode", "OpenCode configuration updated"), "Configuring OpenCode", "Configurando OpenCode"),
+            (("Solicitando ", "Requesting "), "Requesting GPU", "Solicitando GPU", "Solicitando GPU"),
+            (("sin capacidad", "no capacity"), "Waiting for availability", "Esperando disponibilidad", "Agardando pola dispoñibilidade"),
+            (("Preparando la VM", "Preparing the Colab VM"), "Preparing llama.cpp for CUDA", "Preparando llama.cpp para CUDA", "Preparando llama.cpp para CUDA"),
+            ((" :: ",), "Downloading weights", "Descargando pesos", "Descargando pesos"),
+            (("Iniciando llama-server", "Starting llama-server"), "Loading the model into the GPU", "Cargando el modelo en la GPU", "Cargando o modelo na GPU"),
+            (("Iniciando vLLM", "Starting vLLM"), "Loading the model into the GPU", "Cargando el modelo en la GPU", "Cargando o modelo na GPU"),
+            (("Instalando el fork oficial de vLLM", "Installing the Mistral vLLM fork"), "Installing the Mistral vLLM fork", "Instalando el fork de vLLM de Mistral", "Instalando o fork de vLLM de Mistral"),
+            (("Instalando vLLM en la VM", "Installing vLLM on the VM"), "Installing vLLM on the VM", "Instalando vLLM en la VM", "Instalando vLLM na VM"),
+            (("no es compatible con NemoChonk", "Incompatible GPU for this model"), "Incompatible GPU for this model", "GPU incompatible con este modelo", "GPU incompatible con este modelo"),
+            (("Abriendo tunel", "Opening local SSH tunnel", "Opening a Cloudflare tunnel"), "Opening the SSH tunnel", "Abriendo el túnel SSH", "Abrindo a túnel SSH"),
+            (("Probando una peticion", "Testing a minimal chat request"), "Testing chat", "Probando el chat", "Probando o chat"),
+            (("Validando herramientas", "Validating tools"), "Validating tools", "Validando herramientas", "Validando ferramentas"),
+            (("Configuracion de OpenCode", "OpenCode configuration updated"), "Configuring OpenCode", "Configurando OpenCode", "Configurando OpenCode"),
         ]
         lines = (getattr(self, "progress_line", "") + text).replace("\r", "\n").split("\n")
         self.progress_line = lines.pop()[-2048:]
         for line in lines:
-            for markers, en, es in stages:
+            for markers, en, es, gl in stages:
                 if any(marker in line for marker in markers):
                     self.retry_deadline = 0
-                    self.stage = self.t(en, es)
+                    self.stage = self.t(en, es, gl)
                     self.progress.setRange(0, 0)
                     gpu = re.search(r"(?:Solicitando|Requesting) ([A-Z0-9]+)[. ]", line)
                     if gpu:
@@ -2484,10 +3429,12 @@ class Studio(QWidget):
         self.tick()
 
     def send(self):
-        if self.proc and (self.auth.text().strip() or not self.auth.isEnabled()):
+        with self._proc_lock:
+            proc = self.proc
+        if proc and (self.auth.text().strip() or not self.auth.isEnabled()):
             try:
-                self.proc.stdin.write((self.auth.text().strip() + "\n").encode())
-                self.proc.stdin.flush()
+                proc.stdin.write((self.auth.text().strip() + "\n").encode())
+                proc.stdin.flush()
                 self.stage = self.t("Validating authorization", "Validando autorización")
             except OSError:
                 self.error(self.t("Google did not receive the code. Try Connect again.", "Google no recibió el código. Vuelve a conectar."))
@@ -2496,12 +3443,49 @@ class Studio(QWidget):
             self.auth.setPlaceholderText(self.t("Paste the Google code", "Pega el código de Google"))
             self.authbar.hide()
 
-    def error(self, text):
-        self.alert.setText(text[:360])
+    def error(self, text, retry=None):
+        full = str(text)
+        self.last_error = full
+        self._retry_args = list(retry) if retry else None
+        shown = full if len(full) <= 360 else full[:357] + "…"
+        self.alert.setText(shown)
+        self.alert.setToolTip(full)
         self.alert.show()
+        if hasattr(self, "alert_copy"):
+            self.alert_copy.show()
+            self.alert_copy.setEnabled(bool(full))
+        if hasattr(self, "alert_retry"):
+            self.alert_retry.setVisible(bool(retry))
+        announce(self.alert, self.t("Error: ", "Error: ") + full)
+        self.alert.setAccessibleDescription(full)
+        if self.isVisible() and QApplication.focusWidget() is None:
+            self.alert.setFocus(Qt.OtherFocusReason)
+
+    def retry_error(self):
+        args = getattr(self, "_retry_args", None)
+        if not args or self.job or not getattr(self, "_state_loaded", True):
+            return
+        self.clear_alert()
+        if args and args[0] == "reserve":
+            self.set_reserved(True)
+        self.run(args)
+
+    def copy_error(self):
+        if not self.last_error:
+            return
+        QApplication.clipboard().setText(self.last_error)
+        self.hint.setText(self.t("Error detail copied to the clipboard.",
+                                 "Detalle del error copiado al portapapeles.",
+                                 "Detalle do erro copiado ao portapapeis."))
 
     def done(self, code):
-        job, self.job, self.proc = self.job, None, None
+        with self._proc_lock:
+            job = self.job
+            self.job = None
+            self.proc = None
+            self.starting = False
+            self._cancel_requested = False
+        clear_job_pid()
         self.searching_gpu = None
         if hasattr(self, "mark_searching_tiles"):
             self.mark_searching_tiles()
@@ -2512,27 +3496,34 @@ class Studio(QWidget):
         self.auth.setPlaceholderText(self.t("Paste the Google code", "Pega el código de Google"))
         self.auth.clear()
         self.authbar.hide()
+        if self._closing:
+            self.exit_after_down = False
+            self.controls()
+            self.close()
+            return
         if code or self.cancelled:
             self.exit_after_down = False
             detail = self.mask_log(self.buffer.split("ERROR: ")[-1],
                                    getattr(self, "_log_secrets", [])).strip().splitlines()
             msg = (self.t("Operation cancelled.", "Operación cancelada.") if self.cancelled
                    else (detail[0][:190] if detail else self.t("Operation failed.", "Operación fallida.")))
+            retry = getattr(self, "_last_job_args", None)
             if job in ("reserve", "up"):
                 self.set_reserved(False)
                 if not self.cancelled or job == "up":
                     msg += " " + self.t("The GPU might still be active.", "La GPU podría seguir activa.")
-                self.error(msg)
+                self.error(msg, retry=retry)
                 self._probe_reason, self._probe_job = "after_failure", job
                 self.probe()
             elif job == "down":
                 msg += " " + self.t("The GPU might still be active. Check Status or click Release GPU.",
                                     "La GPU podría seguir activa. Comprueba Estado o pulsa Liberar GPU.")
-                self.error(msg)
+                self.error(msg, retry=retry)
             else:
-                self.error(msg)
+                self.error(msg, retry=retry)
             self.controls()
             return
+        self._last_job_args = None
         self.controls()
         self.hint.setText(self.t("Check the activity to see the details.", "Consulta la actividad para ver los detalles."))
         if job == "reserve":
@@ -2573,6 +3564,7 @@ class Studio(QWidget):
                 self.poll()
         elif job == "up":
             self.transcript = []
+            self._reset_chat_history()
             speed = re.findall(r"SPEED=([\d.]+)", self.buffer)
             self.set_speed(speed[-1] if speed else "", "test")
             st = cli.load_state()
@@ -2597,6 +3589,7 @@ class Studio(QWidget):
             self.set_reserved(False)
             self.connection = {}
             self.transcript = []
+            self._reset_chat_history()
             if self.exit_after_down:
                 self.close()
                 return
@@ -2628,33 +3621,66 @@ class Studio(QWidget):
                        f"Deter a sesión '{self.session}' en Colab? Perderanse os ficheiros temporais da VM.")) == QMessageBox.Yes:
             self.run(["down", "--session", self.session])
 
+    def _cancel_job(self):
+        with self._proc_lock:
+            if not self.job:
+                return
+            self.cancelled = True
+            self._cancel_requested = True
+            proc = self.proc
+        if proc is not None and proc.poll() is None:
+            pid = proc.pid
+            threading.Thread(target=lambda p=proc, n=pid: terminate_process_gracefully(n, p.poll),
+                             daemon=True).start()
+        # Si aun estaba arrancando (starting), el worker ve _cancel_requested y
+        # emite finished(1) sin dejar ningun proceso huerfano.
+
     def stop(self):
-        proc = self.proc
-        if not proc or proc.poll() is not None:
+        if not self.job:
             return
+        job = self.job
         if QMessageBox.question(self, self.t("Cancel", "Cancelar"),
                 self.t("Stop the local operation? The VM may keep consuming units until you click Release GPU.",
                        "¿Detener la operación local? La VM puede seguir consumiendo unidades hasta que pulses Liberar GPU.")) == QMessageBox.Yes:
             # The modal dialog can dispatch completion events or start a new job.
-            if self.proc is not proc or proc.poll() is not None:
+            if self.job != job:
                 return
-            self.cancelled = True
-            pid = proc.pid
-            if os.name == "nt":
-                threading.Thread(target=lambda: cli.run_capture(["taskkill", "/PID", str(pid), "/T", "/F"]), daemon=True).start()
-            else:
-                import signal
-                try:
-                    os.killpg(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+            self._cancel_job()
 
     def closeEvent(self, event):
-        if self.job:
-            self.stop()
-            event.ignore()
-        elif self.has_gpu():
-            if self.prefs.value("auto_down", False, type=bool):
+        self._save_geometry()
+        if self._closing:
+            event.accept()
+            return
+        active_job = bool(self.job)
+        active_update = "download" in self.tasks
+        if active_job or active_update:
+            if active_job:
+                question = self.t("Close and stop the active operation? The local process will be terminated; the VM may stay active until you release the GPU.",
+                                 "¿Cerrar y detener la operación activa? Se terminará el proceso local; la VM puede seguir activa hasta que liberes la GPU.",
+                                 "¿Pechar e deter a operación activa? Terminarase o proceso local; a VM pode seguir activa ata que liberes a GPU.")
+            else:
+                question = self.t("An update download or installation is in progress. Close anyway and interrupt it?",
+                                 "Hay una descarga o instalación de actualización en curso. ¿Cerrar de todos modos e interrumpirla?",
+                                 "Hai unha descarga ou instalación de actualización en curso. ¿Pechar de todos os xeitos e interrompela?")
+            if QMessageBox.question(self, self.t("Close", "Cerrar", "Pechar"), question) != QMessageBox.Yes:
+                event.ignore()
+                return
+            if active_job:
+                with self._proc_lock:
+                    self._closing = True
+                    still_busy = bool(self.job)
+                if still_busy:
+                    self._cancel_job()
+                    event.ignore()
+                else:
+                    event.accept()
+                return
+            self._closing = True
+            event.accept()
+            return
+        if self.has_gpu():
+            if pref_bool(self.prefs, "auto_down", False):
                 event.ignore()
                 self.exit_after_down = True
                 self.run(["down", "--session", self.session])
@@ -2663,6 +3689,8 @@ class Studio(QWidget):
                     self.t("Close and keep the session active? It may consume units. Choose No to go back and release it.",
                            "¿Cerrar y mantener la sesión activa? Puede consumir unidades. Elige No para volver y liberarla.")) != QMessageBox.Yes:
                 event.ignore()
+                return
+        event.accept()
 
 
 def main():
@@ -2673,10 +3701,14 @@ def main():
     if not lock.tryLock(0):
         QMessageBox.information(None, "Colab Bridge", "Ya hay un asistente abierto. / The assistant is already open.")
         return 0
-    window = Studio()
-    window.show()
-    QTimer.singleShot(0, window.show_first_run_guide)
-    return app.exec()
+    try:
+        window = Studio(defer=True)
+        window.show()
+        app.processEvents()  # primer pintado del marcador ligero
+        QTimer.singleShot(0, window.build_ui)
+        return app.exec()
+    finally:
+        lock.unlock()
 
 
 if __name__ == "__main__":

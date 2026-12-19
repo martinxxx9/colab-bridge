@@ -31,6 +31,9 @@ class DesktopRegression(unittest.TestCase):
         w.show()
         self.addCleanup(w.hide)
         self.addCleanup(w.timer.stop)
+        w.startup()
+        if active:
+            w.result("state", self.state.return_value)
         return w
 
     def test_first_run_guide_only_once_per_profile(self):
@@ -69,7 +72,9 @@ class DesktopRegression(unittest.TestCase):
         w = self.window(active=True)
         self.assertEqual(w.background.call_args.args[0], "recover")
         w.controls()
-        self.state.assert_called_once()
+        # El estado se carga en segundo plano tras mostrar la ventana; el mock de
+        # background no ejecuta load_state en el hilo UI.
+        self.state.assert_not_called()
         w.result("recover", (self.state.return_value, {"gpu_name": "T4"}, True))
         self.assertEqual(w.page, 2)
         self.assertTrue(w.release.isEnabled())

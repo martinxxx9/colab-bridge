@@ -328,7 +328,7 @@ class Features(unittest.TestCase):
                 list_path = Path(match.group(1).replace("''", "'"))
                 captured["links"] = json.loads(list_path.read_text(encoding="utf-8"))
                 return type("Result", (), {"stdout": "1\n"})()
-            with patch.object(bridge.subprocess, "run", side_effect=fake_run) as run:
+            with patch.object(bridge.subprocess, "run", side_effect=fake_run):
                 updated = bridge.update_shortcuts(executable, [link])
             self.assertEqual(updated, 1)
             command = captured["command"]

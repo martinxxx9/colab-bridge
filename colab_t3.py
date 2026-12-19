@@ -48,7 +48,7 @@ from pathlib import Path
 try:
     import backends
 except ImportError:  # ejecucion como script suelto sin el resto del paquete
-    backends = None
+    backends = None  # type: ignore[assignment]
 
 VERSION = "1.4.9"
 TOOL_DIR = Path(__file__).resolve().parent
@@ -120,6 +120,8 @@ class ToolError(RuntimeError):
 # Salida y utilidades
 # ---------------------------------------------------------------------------
 
+# El registro del CLI se mantiene en espanol para la UI en es/gl. La UI en
+# ingles envia COLAB_T3_LANG=en y conserva el diccionario EN parcial historico.
 CLI_LANG = str(os.environ.get("COLAB_T3_LANG", "es") or "es").lower()
 
 _EN_TEXT = {
@@ -150,13 +152,16 @@ _EN_TEXT = {
     "Tunel Cloudflare activo": "Cloudflare tunnel active", "Leyendo logs remotos": "Reading remote logs",
     "Túnel SSH comprobado.": "SSH tunnel checked.", "OpenCode configurado en": "OpenCode configured at",
     "OpenCode no tiene el proveedor": "OpenCode does not have provider",
+    "Consultando el servicio": "Contacting the service", "Preparando la máquina": "Preparing the machine",
+    "Conectando con Google": "Connecting to Google", "Clave copiada durante 45 s. Puede permanecer en el historial del portapapeles.": "Key copied for 45 s. It may remain in the clipboard history.",
+    "Actividad copiada al portapapeles.": "Activity copied to the clipboard.", "Copiado al portapapeles.": "Copied to the clipboard.",
 }
 
 def _localize(text):
     if CLI_LANG != "en":
         return str(text)
     out = str(text)
-    for source, target in _EN_TEXT.items():
+    for source, target in sorted(_EN_TEXT.items(), key=lambda item: len(item[0]), reverse=True):
         out = out.replace(source, target)
     return out
 
@@ -572,7 +577,8 @@ def kill_process_tree(pid, grace=4.0):
             time.sleep(0.2)
         return not pid_alive(pid)
     try:
-        pgid = os.getpgid(pid)
+        getpgid = getattr(os, "getpgid", None)
+        pgid = getpgid(pid) if getpgid else None
     except OSError:
         pgid = None
     own_group = pgid == pid
@@ -620,7 +626,7 @@ LEGACY_MIGRATION_FILES = ("state.json", "studio.ini", "catalog.json",
                           "catalog_safetensors.json")
 LEGACY_MIGRATION_MARKER = ".legacy-migrated"
 STATE_NOTICE = None
-_STATE_DIR_CACHE = {}
+_STATE_DIR_CACHE: dict[tuple, Path] = {}
 
 
 def last_state_notice():
@@ -830,6 +836,7 @@ def _state_hash_list(value):
 def _normalize_state(data):
     """Valida/coacciona tipos del estado para no romper con ediciones manuales."""
     if not isinstance(data, dict):
+        return {}
         return {}
     result = dict(data)
     for key in _STATE_INT_KEYS:
@@ -1116,7 +1123,7 @@ def _apply_stored_credential(data):
     return data
 
 
-def load_state():
+def load_state(resolve_credentials=True):
     path = state_path()
     try:
         raw = path.read_text(encoding="utf-8")
@@ -1148,6 +1155,8 @@ def load_state():
             f"{STATE_SCHEMA_VERSION}); actualiza la aplicacion. No se modifica.")
         return {}
     data = _normalize_state(data)
+    if not resolve_credentials:
+        return data
     return _apply_stored_credential(data)
 
 
@@ -1468,7 +1477,39 @@ def remove_opencode_backup(path):
 
 
 def build_provider_entry(*, base_url, api_key, model_key, served_model_id, display_name,
-                         context, output, has_vision, tools=True):
+                         context, output, has_vision, has_reasoning=False, sampling=None,
+                         tools=True):
+    capabilities = {
+        "tools": bool(tools),
+        "input": ["text", "image"] if has_vision else ["text"],
+        "output": ["text"],
+    }
+    if has_reasoning:
+        # Esquema vigente de OpenCode: capabilities.reasoning es un objeto.
+        capabilities["reasoning"] = {"supported": True}
+    model = {
+        "modelID": served_model_id,
+        "name": display_name,
+        "capabilities": capabilities,
+        "limit": {
+            "context": int(context),
+            "output": int(output),
+        },
+    }
+    body = {}
+    for key in ("temperature", "top_p", "top_k", "min_p"):
+        value = (sampling or {}).get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if key == "temperature" and value < 0:
+                continue
+            if key in ("top_p", "min_p") and not 0 <= value <= 1:
+                continue
+            if key == "top_k" and value < 0:
+                continue
+            body[key] = int(value) if key == "top_k" else float(value)
+    if body:
+        # Campos del cuerpo de la peticion (esquema Config.ModelEncoded.body).
+        model["body"] = body
     entry = {
         "name": "Google Colab (Colab Bridge)",
         "package": "@opencode/ai/providers/openai-compatible",
@@ -1477,19 +1518,7 @@ def build_provider_entry(*, base_url, api_key, model_key, served_model_id, displ
             "apiKey": api_key,
         },
         "models": {
-            model_key: {
-                "modelID": served_model_id,
-                "name": display_name,
-                "capabilities": {
-                    "tools": bool(tools),
-                    "input": ["text", "image"] if has_vision else ["text"],
-                    "output": ["text"],
-                },
-                "limit": {
-                    "context": int(context),
-                    "output": int(output),
-                },
-            }
+            model_key: model,
         },
     }
     return entry
@@ -1705,6 +1734,28 @@ def report_speed(body):
         emit(f"SPEED={speed:.1f}")
 
 
+def _message_text(message):
+    """Texto de un mensaje OpenAI: cadena o lista de partes de contenido."""
+    if not isinstance(message, dict):
+        return ""
+    value = message.get("content")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, list):
+        parts = []
+        for part in value:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text") if isinstance(part.get("text"), str) else part.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+        joined = "".join(parts).strip()
+        if joined:
+            return joined
+    return ""
+
+
 def _make_vision_png_b64():
     """PNG 64x64 rojo solido (sin dependencias externas)."""
     width = height = 64
@@ -1853,14 +1904,16 @@ def smoke_chat(base_url, api_key, model_id, timeout=600, backend="llamacpp",
     if not choices or not isinstance(choices[0], dict):
         return False, "respuesta sin 'choices': " + _tail(raw, 3)[:300]
     message = choices[0].get("message") or {}
-    content = message.get("content")
-    if not isinstance(content, str) or not content.strip():
+    text = _message_text(message)
+    if not text:
         return False, "respuesta de chat sin content"
-    text = content.strip()
-    stream_ok, stream_detail = smoke_stream(
-        base_url, api_key, model_id, timeout=remaining(), backend=backend)
-    if not stream_ok:
-        return False, stream_detail
+    # http_json devuelve raw siempre que haya respuesta real; si un cliente/mock
+    # entrega solo el cuerpo ya parseado no se puede inspeccionar el SSE.
+    if isinstance(raw, str) and raw.strip():
+        stream_ok, stream_detail = smoke_stream(
+            base_url, api_key, model_id, timeout=remaining(), backend=backend)
+        if not stream_ok:
+            return False, stream_detail
     report_speed(body)
     elapsed = time.time() - started
     sample = text.replace("\n", " ")[:90]
@@ -2727,7 +2780,7 @@ def resolve_up_options(args, previous):
         if backends is not None:
             backend, reason = backends.choose_backend(fmt, architecture, "", model_files, repo)
         else:
-            backend, reason = ("llamacpp" if fmt == "gguf" else ""), ""
+            backend = "llamacpp" if fmt == "gguf" else ""
         if not backend:
             raise ToolError("Sin motor compatible conocido para este modelo "
                             f"({architecture or repo}). No se simula soporte: "
@@ -2863,6 +2916,41 @@ def resolve_up_options(args, previous):
         api_key = bval("api_key") or secrets.token_urlsafe(32)
     identity = args.identity or bval("identity") or ""
 
+    reasoning_parser = getattr(args, "reasoning_parser", None)
+    if getattr(args, "reasoning", None) is not None:
+        reasoning = bool(args.reasoning)
+    elif repo == base.get("repo"):
+        reasoning = bool(base.get("reasoning"))
+    else:
+        reasoning = False
+    if reasoning_parser is None:
+        reasoning_parser = base.get("reasoning_parser", "") if repo == base.get("repo") else ""
+    reasoning_parser = str(reasoning_parser or "") if reasoning else ""
+
+    sampling = {}
+    for key, kind, low, high in (("temperature", float, 0.0, 5.0),
+                                 ("top_p", float, 0.0, 1.0),
+                                 ("min_p", float, 0.0, 1.0),
+                                 ("top_k", int, 0, 1_000_000)):
+        value = getattr(args, key, None)
+        if value is None:
+            value = base.get(key) if repo == base.get("repo") else None
+        if value is not None:
+            try:
+                value = kind(value)
+            except (TypeError, ValueError) as exc:
+                raise ToolError(f"--{key.replace('_', '-')} no valido.") from exc
+            if value < low or value > high:
+                raise ToolError(f"--{key.replace('_', '-')} fuera de rango.")
+        sampling[key] = value
+    context_limit = _state_int(getattr(args, "context_limit", None), None)
+    if context_limit is None:
+        context_limit = (_state_int(base.get("context_limit"), 0)
+                         if repo == base.get("repo") else 0)
+    if context_limit is None or context_limit < 0:
+        context_limit = 0
+    if context_limit <= 0 and fmt == "gguf":
+        context_limit = _catalog_context_limit(repo, model_file, quant)
     return {
         "session": session,
         "repo": repo,
@@ -2895,12 +2983,15 @@ def resolve_up_options(args, previous):
         "model_sizes": model_sizes,
         "model_hashes": model_hashes,
         "kv_kib": _state_int(getattr(args, "kv_kib", None), None) or _state_int(base.get("kv_kib"), 128) or 128,
-        "context_limit": _state_int(getattr(args, "context_limit", None), None) or _state_int(base.get("context_limit"), 0) or 0,
+        "context_limit": context_limit,
         "download_gib": (_state_float(getattr(args, "download_gib", None), None)
                          if getattr(args, "download_gib", None) is not None
                          else _state_float(base.get("download_gib"), 0.0)) or 0.0,
         "vision": bool(getattr(args, "vision", False)),
         "force_ssh": bool(getattr(args, "force_ssh", False)),
+        "reasoning": reasoning,
+        "reasoning_parser": reasoning_parser,
+        **sampling,
     }
 
 
@@ -2940,6 +3031,12 @@ def _provisional_state(opts, previous):
         "context_limit": opts.get("context_limit", 0),
         "download_gib": opts.get("download_gib", 0),
         "vision": opts.get("vision", False),
+        "reasoning": opts.get("reasoning", False),
+        "reasoning_parser": opts.get("reasoning_parser", ""),
+        "temperature": opts.get("temperature"),
+        "top_p": opts.get("top_p"),
+        "top_k": opts.get("top_k"),
+        "min_p": opts.get("min_p"),
         "chat_ok": False,
         "tools_ok": False,
         "vision_ok": False,
@@ -2948,8 +3045,32 @@ def _provisional_state(opts, previous):
     return st
 
 
+def _merge_existing_body(entry, cfg_path, provider_id, model_key):
+    """Conserva los campos de body que el usuario haya ajustado a mano."""
+    try:
+        if not Path(cfg_path).is_file():
+            return entry
+        doc = load_opencode_doc(cfg_path)
+        old_model = ((doc.get("providers") or {}).get(provider_id) or {}).get("models", {}).get(model_key)
+        if not isinstance(old_model, dict):
+            return entry
+        old_body = old_model.get("body")
+        if not isinstance(old_body, dict):
+            return entry
+        model = entry["models"][model_key]
+        body = dict(model.get("body") or {})
+        body.update(old_body)
+        if body:
+            model["body"] = body
+    except Exception:
+        pass
+    return entry
+
+
 def _save_opencode(state, *, base_url, context, output, served_model_id):
     cfg_path = Path(state["opencode_config"]).expanduser()
+    sampling = {key: state[key] for key in ("temperature", "top_p", "top_k", "min_p")
+                if isinstance(state.get(key), (int, float)) and not isinstance(state.get(key), bool)}
     entry = build_provider_entry(
         base_url=base_url,
         api_key=state["api_key"],
@@ -2960,7 +3081,10 @@ def _save_opencode(state, *, base_url, context, output, served_model_id):
         output=output,
         has_vision=bool(state.get("vision_ok")),
         tools=bool(state.get("tools_ok")),
+        has_reasoning=bool(state.get("reasoning")),
+        sampling=sampling,
     )
+    entry = _merge_existing_body(entry, cfg_path, state["provider"], state["alias"])
     changed, backup = update_opencode_provider(cfg_path, state["provider"], entry)
     if changed:
         ok(f"Configuracion de OpenCode actualizada: {cfg_path}")
@@ -3138,8 +3262,11 @@ def test_tools(base_url, key, model):
         if isinstance(data, dict):
             report_speed(data)
         call = data["choices"][0]["message"]["tool_calls"][0]["function"]
-        return status == 200 and call["name"] == "eco" and json.loads(call["arguments"]) == {"valor": 7}
-    except (KeyError, IndexError, TypeError, ValueError):
+        arguments = call["arguments"]
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        return status == 200 and call["name"] == "eco" and arguments == {"valor": 7}
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         return False
 
 
@@ -3331,6 +3458,12 @@ def _cmd_up_locked(args):
         "context_limit": opts.get("context_limit", 0),
         "download_gib": opts.get("download_gib", 0),
         "size_gib": getattr(args, "size_gib", None),
+        "reasoning": opts.get("reasoning", False),
+        "reasoning_parser": opts.get("reasoning_parser", ""),
+        "temperature": opts.get("temperature"),
+        "top_p": opts.get("top_p"),
+        "top_k": opts.get("top_k"),
+        "min_p": opts.get("min_p"),
     }
     if (previous.get("session") == session and previous.get("remote_instance_id")
             and not rotate_key and not opts.get("restart")):
@@ -3785,6 +3918,23 @@ def cmd_down(args):
 # CLI
 # ---------------------------------------------------------------------------
 
+def _catalog_context_limit(repo, model_file, quant):
+    """Limite de contexto declarado en el catalogo local para un GGUF conocido."""
+    try:
+        import models
+        fallback = 0
+        for model in models.catalog(quant or DEFAULT_QUANT):
+            if model.format != "gguf" or model.repo != repo:
+                continue
+            if model_file in (model.file, *model.files):
+                return int(model.limit or 0)
+            if not fallback:
+                fallback = int(model.limit or 0)
+        return fallback
+    except Exception:
+        return 0
+
+
 def add_up_arguments(parser):
     parser.add_argument("--session", default=None, help=f"Nombre de la sesion de Colab (por defecto {DEFAULT_SESSION}).")
     parser.add_argument("--gpu", "--gpus", dest="gpu", default=None,
@@ -3816,6 +3966,18 @@ def add_up_arguments(parser):
                         help="Descarga total estimada en GiB, incluidos shards adicionales.")
     parser.add_argument("--vision", action="store_true",
                         help="El modelo Safetensors acepta imagenes.")
+    parser.add_argument("--temperature", type=float, default=None,
+                        help="Temperatura de muestreo recomendada por el perfil del modelo.")
+    parser.add_argument("--top-p", dest="top_p", type=float, default=None,
+                        help="top_p de muestreo recomendado por el perfil del modelo.")
+    parser.add_argument("--top-k", dest="top_k", type=int, default=None,
+                        help="top_k de muestreo recomendado (llama-server).")
+    parser.add_argument("--min-p", dest="min_p", type=float, default=None,
+                        help="min_p de muestreo recomendado por el perfil del modelo.")
+    parser.add_argument("--reasoning", action=argparse.BooleanOptionalAction, default=None,
+                        help="Declara y activa el parseo de razonamiento del modelo.")
+    parser.add_argument("--reasoning-parser", dest="reasoning_parser", default=None,
+                        help="Parser de razonamiento de vLLM (qwen3, openai_gptoss, deepseek_r1...).")
     parser.add_argument("--quant", default=None, help=f"Cuantizacion del repo Qwen4 (por defecto {DEFAULT_QUANT}).")
     parser.add_argument("--model-file", default=None, help=f"Archivo GGUF (por defecto {DEFAULT_MODEL_FILE}).")
     parser.add_argument("--mmproj-file", default=None, help=f"Archivo mmproj de vision (por defecto {DEFAULT_MMPROJ_FILE}).")

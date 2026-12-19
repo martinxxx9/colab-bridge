@@ -34,4 +34,4 @@
 ## Verificación
 
 - Usa Python 3.12 en Windows con requirements-win.txt. Ejecuta python -m unittest discover -s tests con BRIDGE_OFFLINE=1, QT_QPA_PLATFORM=offscreen y COLAB_T3_HOME temporal. No uses cuentas, sesiones ni GPU reales sin autorización.
-- Preserva la CLI, los textos EN/ES y el empaquetado. Para una versión, ejecuta python build_windows.py en una copia limpia del commit integrado y verifica el ZIP y su SHA-256. No incluyas estado local, credenciales ni artefactos en Git.
+- Preserva la CLI, los textos EN/ES/GL y el empaquetado. Para una versión, ejecuta python build_windows.py en una copia limpia del commit integrado y verifica el ZIP y su SHA-256. No incluyas estado local, credenciales ni artefactos en Git.

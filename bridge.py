@@ -299,7 +299,6 @@ def _write_catalog_pair(path, raw_gguf, st_path, raw_st):
         for target, _tmp in staged:
             _fsync_dir(target.parent)
     except Exception:
-        staged_tmp = {target: tmp for target, tmp in staged}
         for target in replaced:
             previous = old.get(target)
             try:

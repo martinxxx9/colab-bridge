@@ -39,6 +39,7 @@ TUNNEL_STATE = WORK / "tunnel.json"
 TUNNEL_LOG = WORK / "cloudflared.log"
 CLOUDFLARED_BIN = WORK / "cloudflared"
 API_KEY_FILE = WORK / ".api-key"
+_DEFAULT_API_KEY_FILE = API_KEY_FILE
 AGENT_LOCK = WORK / ".agent.lock"
 RESULT_PREFIX = "COLAT3_RESULT="
 HF_STALL_TIMEOUT = 300.0
@@ -52,7 +53,7 @@ STATUS_MODELS_TIMEOUT = 5
 STATUS_PROPS_TIMEOUT = 4
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
-KNOWN_SECRETS = set()
+KNOWN_SECRETS: set[str] = set()
 
 # --- Multimotor (espejo de backends.py; test de paridad) ---------------------
 MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
@@ -520,7 +521,10 @@ def _download_progress_bytes(folder):
             p = root.resolve()
         except Exception:
             p = root
-        if not p.is_dir():
+        try:
+            if not p.is_dir():
+                continue
+        except OSError:
             continue
         if any(p == q or q in p.parents for q in resolved):
             continue
@@ -1196,7 +1200,11 @@ def resolve_context(params, gpu):
                     f"{estimate_memory_gib(params.get('size_gib'), params.get('kv_kib') or 128, option, str(params.get('backend') or 'vllm')):.1f} GiB)")
                 return option
         raise RuntimeError(incompatible_message(params, gpu, "vram"))
+    limit = int(params.get("context_limit") or 0)
     if requested > 0:
+        if limit and requested > limit:
+            log(f"Contexto solicitado {requested} supera el limite del modelo {limit}; se ajusta a {limit}.")
+            requested = limit
         log(f"Contexto solicitado: {requested}")
         return requested
     if vram_mib >= 70000:
@@ -1207,6 +1215,9 @@ def resolve_context(params, gpu):
         context = 16384
     else:
         context = 8192
+    if limit and context > limit:
+        log(f"Contexto automatico {context} supera el limite del modelo {limit}; se ajusta a {limit}.")
+        context = limit
     log(f"Contexto automatico para {vram_mib / 1024:.1f} GiB de VRAM: {context}")
     return context
 
@@ -1763,7 +1774,69 @@ def ensure_vllm(backend):
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
-def serve_command(backend, model, alias, port, api_key, context):
+def reasoning_parser_for(backend, architecture="", model_type="", requested="", repo=""):
+    if backend == "vllm-mistral-fork":
+        return "mistral"
+    if requested:
+        return str(requested)
+    # La arquitectura sola no decide: DeepSeek-V3, GLM-4 o Qwen3-Instruct no
+    # razonan. Solo se infiere de marcadores explicitos de variante.
+    text = f"{architecture} {model_type} {repo}".lower()
+    if "qwq" in text:
+        return "deepseek_r1"
+    if "magistral" in text:
+        return "mistral"
+    if "deepseek" in text and any(tag in text for tag in ("-r1", "_r1", " r1", "reasoner")):
+        return "deepseek_r1"
+    if "thinking" in text:
+        if "qwen" in text:
+            return "qwen3"
+        if "glm" in text:
+            return "glm45"
+        if "deepseek" in text:
+            return "deepseek_r1"
+    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
+        return "openai_gptoss"
+    if "glm" in text and any(tag in text for tag in (
+            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
+        return "glm45"
+    return ""
+
+
+def tool_call_parser_for(architecture="", model_type="", repo=""):
+    text = f"{architecture} {model_type} {repo}".lower()
+    # qwen3_coder es solo para Qwen3-Coder; Qwen2.5-Coder usa formato hermes.
+    if "qwen3" in text and "coder" in text:
+        return "qwen3_coder"
+    if "qwen" in text:
+        return "hermes"
+    if "llama" in text:
+        return "llama3_json"
+    if "mixtral" in text or "mistral" in text or "pixtral" in text:
+        return "mistral"
+    if "deepseek" in text:
+        return "deepseek_v3"
+    if "glm" in text:
+        return "glm45"
+    if "granite" in text:
+        return "granite"
+    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
+        return "openai"
+    return "hermes"
+
+
+def _sampling_values(values):
+    result = {}
+    for key in ("temperature", "top_p", "top_k", "min_p"):
+        value = (values or {}).get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            result[key] = value
+    return result
+
+
+def serve_command(backend, model, alias, port, api_key, context, *,
+                  output=None, architecture="", model_type="", repo="",
+                  reasoning_parser="", sampling=None):
     """Servidor OpenAI-compatible. Sin trust_remote_code en ningun caso.
 
     La API key no va en argv: vLLM la lee de VLLM_API_KEY en el entorno.
@@ -1778,6 +1851,10 @@ def serve_command(backend, model, alias, port, api_key, context):
             "--gpu-memory-utilization", "0.92",
             "--max-model-len", str(int(context))]
     if backend == "vllm-mistral-fork":
+        # El fork fijado no se ha probado en VM con --override-generation-config:
+        # no se arriesga el arranque de NemoChonk. El sampling va en options de
+        # OpenCode y en el smoke; el tope de salida queda como limite por defecto
+        # documentado hasta validarlo en una VM real.
         return base + ["--tokenizer-mode", "mistral", "--config-format", "mistral",
                        "--load-format", "mistral",
                        "--speculative-config",
@@ -1786,7 +1863,19 @@ def serve_command(backend, model, alias, port, api_key, context):
                        "--tool-call-parser", "mistral",
                        "--enable-auto-tool-choice"]
     if backend == "vllm":
-        return base + ["--enable-auto-tool-choice"]
+        override = {}
+        if output and int(output) > 0:
+            override["max_new_tokens"] = int(output)
+        for key, value in _sampling_values(sampling).items():
+            override[key] = value
+        if override:
+            base += ["--override-generation-config", json.dumps(override, separators=(",", ":"))]
+        parser = reasoning_parser_for(backend, architecture, model_type, reasoning_parser, repo)
+        extra = ["--enable-auto-tool-choice",
+                 "--tool-call-parser", tool_call_parser_for(architecture, model_type, repo)]
+        if parser:
+            extra += ["--reasoning-parser", parser]
+        return base + extra
     raise RuntimeError(f"Sin comando de servidor para el motor {backend!r}")
 
 
@@ -1795,7 +1884,7 @@ def serve_command(backend, model, alias, port, api_key, context):
 # ---------------------------------------------------------------------------
 
 def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias,
-                 api_key_file=None):
+                 *, output=None, sampling=None, reasoning=False, api_key_file=None):
     if not 1 <= int(port) <= 65535:
         raise RuntimeError(f"Puerto fuera de rango (1-65535): {port}.")
     if int(context) <= 0:
@@ -1805,13 +1894,34 @@ def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias
         cmd += ["--shard", str(shard)]
     if mmproj_path is not None:
         cmd += ["--mmproj", str(mmproj_path)]
-    key_file = Path(api_key_file) if api_key_file else API_KEY_FILE
-    return cmd + [
-        "-ngl", "99", "-c", str(context), "--parallel", "1", "--jinja",
+    values = _sampling_values(sampling)
+
+    def number(key, default):
+        value = values.get(key)
+        return default if value is None else value
+
+    temperature = number("temperature", 1.0)
+    top_p = number("top_p", 0.95)
+    top_k = number("top_k", 20)
+    min_p = number("min_p", 0.0)
+    key_file = Path(api_key_file) if api_key_file else _api_key_file()
+    extra = [
+        # Verificado en el README del tag fijado b13335: --parallel auto (-1)
+        # comparte un unico KV buffer con --kv-unified, sin recortar -c por slot.
+        "-ngl", "99", "-c", str(context), "--jinja",
+        "--kv-unified",
         "--no-webui", "--host", "127.0.0.1", "--port", str(port),
         "--alias", alias, "--api-key-file", str(key_file),
-        "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0",
+        "--temp", f"{temperature:g}",
+        "--top-p", f"{top_p:g}",
+        "--top-k", str(int(top_k)),
+        "--min-p", f"{min_p:g}",
     ]
+    if output and int(output) > 0:
+        extra += ["-n", str(int(output))]
+    if reasoning:
+        extra += ["--reasoning-format", "deepseek"]
+    return cmd + extra
 
 
 def expected_config(params, context):
@@ -1840,7 +1950,112 @@ def expected_config(params, context):
         })
     elif params.get("model_files"):
         cfg["model_files"] = [str(f) for f in params["model_files"]]
+    if params.get("output") is not None:
+        cfg["output"] = int(params.get("output") or 0)
+    if params.get("context_limit"):
+        cfg["context_limit"] = int(params["context_limit"])
+    if params.get("reasoning"):
+        cfg["reasoning"] = True
+        if params.get("reasoning_parser"):
+            cfg["reasoning_parser"] = str(params["reasoning_parser"])
+    for key, kind in (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float)):
+        value = params.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            cfg[key] = kind(value)
     return cfg
+
+
+def gguf_context_length(path):
+    """Lee *.context_length de la cabecera GGUF sin cargar los tensores."""
+    import struct
+    fixed = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+    def read_string(stream):
+        raw = stream.read(8)
+        if len(raw) < 8:
+            raise ValueError("truncated")
+        length = struct.unpack("<Q", raw)[0]
+        if length > 16 * 1024 * 1024:
+            raise ValueError("string too large")
+        value = stream.read(length)
+        if len(value) < length:
+            raise ValueError("truncated")
+        return value.decode("utf-8", "replace")
+
+    def skip_value(stream, value_type):
+        if value_type in fixed:
+            stream.seek(fixed[value_type], 1)
+            return
+        if value_type == 8:
+            length = struct.unpack("<Q", stream.read(8))[0]
+            stream.seek(length, 1)
+            return
+        if value_type == 9:
+            element_type, count = struct.unpack("<IQ", stream.read(12))
+            if element_type in fixed:
+                stream.seek(fixed[element_type] * count, 1)
+            else:
+                for _ in range(count):
+                    skip_value(stream, element_type)
+            return
+        raise ValueError("unknown gguf type")
+
+    try:
+        with open(path, "rb") as stream:
+            if stream.read(4) != b"GGUF":
+                return 0
+            version = struct.unpack("<I", stream.read(4))[0]
+            if version not in (1, 2, 3):
+                return 0
+            raw_counts = stream.read(8 if version == 1 else 16)
+            if len(raw_counts) < (8 if version == 1 else 16):
+                return 0
+            if version == 1:
+                _tensor_count, kv_count = struct.unpack("<II", raw_counts)
+            else:
+                _tensor_count, kv_count = struct.unpack("<QQ", raw_counts)
+            fallback = 0
+            for _ in range(min(kv_count, 10000)):
+                key = read_string(stream)
+                value_type = struct.unpack("<I", stream.read(4))[0]
+                if value_type in (0, 1, 2, 3, 4, 5, 10, 11):
+                    size = fixed[value_type]
+                    raw = stream.read(size)
+                    if len(raw) < size:
+                        break
+                    signed = value_type in (1, 3, 5, 11)
+                    value = int.from_bytes(raw, "little", signed=signed)
+                    if key.endswith(".context_length"):
+                        if key == "general.context_length":
+                            return value if 0 < value <= 10485760 else 0
+                        if fallback == 0 and 0 < value <= 10485760:
+                            fallback = value
+                else:
+                    skip_value(stream, value_type)
+            return fallback
+    except (OSError, ValueError, struct.error):
+        return 0
+
+
+def apply_gguf_limit(params, context, output, cfg, model_path=None):
+    """Capa el contexto GGUF al *.context_length real del archivo, aunque sea externo."""
+    if str(params.get("format") or "gguf") == "safetensors":
+        return context, output, cfg
+    candidate = Path(model_path) if model_path is not None else (
+        MODELS / str(cfg.get("repo") or "") / str(cfg.get("model_file") or ""))
+    detected = gguf_context_length(candidate) if candidate.is_file() else 0
+    if not detected:
+        return context, output, cfg
+    limit = detected
+    configured = params.get("context_limit")
+    if isinstance(configured, (int, float)) and not isinstance(configured, bool) and configured > 0:
+        limit = min(limit, int(configured))
+    if context > limit:
+        log(f"Contexto {context} supera el limite GGUF {limit}; se ajusta a {limit}.")
+        context = limit
+        output = resolve_output(params.get("output"), context)
+        cfg = expected_config(params, context)
+    return context, output, cfg
 
 
 def config_hash(cfg):
@@ -2005,19 +2220,27 @@ def stop_server(state=None):
         raise RuntimeError(message)
     try:
         STATE_PATH.unlink(missing_ok=True)
-        API_KEY_FILE.unlink(missing_ok=True)
+        _api_key_file().unlink(missing_ok=True)
     except OSError:
         pass
     return True
 
 
+def _api_key_file():
+    """Ruta de la clave en WORK (respeta API_KEY_FILE si se personaliza)."""
+    if API_KEY_FILE == _DEFAULT_API_KEY_FILE:
+        return Path(WORK) / ".api-key"
+    return Path(API_KEY_FILE)
+
+
 def write_api_key_file(api_key):
-    WORK.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(API_KEY_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    path = _api_key_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         stream.write(str(api_key) + "\n")
     try:
-        os.chmod(API_KEY_FILE, 0o600)
+        os.chmod(path, 0o600)
     except OSError:
         pass
 
@@ -2210,6 +2433,17 @@ def action_bootstrap(params):
     if safetensors:
         check_backend_env(backend)
     output = resolve_output(params.get("output"), context)
+    # Si el GGUF ya esta en disco, su cabecera puede capar el contexto antes
+    # de decidir si se reutiliza el servidor o se reinicia.
+    if not safetensors:
+        cached_model = (MODELS / str(params.get("repo") or "")
+                        / str(params.get("model_file") or ""))
+        if cached_model.is_file():
+            preview_params = dict(params, api_key="")
+            context, output, _preview = apply_gguf_limit(
+                preview_params, context, output,
+                expected_config(preview_params, context),
+                model_path=cached_model)
     base_params = dict(params)
     base_params["api_key"] = ""
     cfg_base = expected_config(base_params, context)
@@ -2281,7 +2515,7 @@ def action_bootstrap(params):
     if requested_key:
         candidate_keys.append(validate_api_key(requested_key))
     try:
-        file_key = read_text(API_KEY_FILE).strip()
+        file_key = read_text(_api_key_file()).strip()
     except Exception:
         file_key = ""
     if file_key and file_key not in candidate_keys:
@@ -2366,6 +2600,7 @@ def action_bootstrap(params):
     # 4) Motor, modelo y arranque. Las dependencias Safetensors se instalan
     # solo en esta VM y solo cuando el backend se usa.
     mmproj_path = None
+    sampling = _sampling_values(params)
     if safetensors:
         ensure_vllm(backend)
         model_path = ensure_safetensors(params["repo"], cfg.get("model_files") or [],
@@ -2374,7 +2609,12 @@ def action_bootstrap(params):
                                         verified=model_cached)
         tag_dir, env = WORK, engine_env()
         env["VLLM_API_KEY"] = api_key
-        cmd = serve_command(backend, model_path, alias, port, api_key, context)
+        cmd = serve_command(backend, model_path, alias, port, api_key, context,
+                            output=output, architecture=cfg.get("architecture", ""),
+                            model_type=str(params.get("model_type") or ""),
+                            repo=str(params.get("repo") or ""),
+                            reasoning_parser=str(params.get("reasoning_parser") or ""),
+                            sampling=sampling)
         start_label = "Iniciando vLLM..."
     else:
         server, tag_dir, env = ensure_llama(cfg["llama_tag"])
@@ -2385,9 +2625,13 @@ def action_bootstrap(params):
         model_paths = [ensure_model(params["repo"], filename) for filename in gguf_files]
         model_path = model_paths[0]
         mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None
+        context, output, cfg = apply_gguf_limit(
+            dict(params, api_key=api_key), context, output, cfg, model_path=model_path)
         write_api_key_file(api_key)
         cmd = gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias,
-                           api_key_file=API_KEY_FILE)
+                           output=output, sampling=sampling,
+                           reasoning=bool(params.get("reasoning")),
+                           api_key_file=_api_key_file())
         start_label = "Iniciando llama-server..."
 
     if port_in_use(port):

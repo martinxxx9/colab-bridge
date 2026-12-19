@@ -42,6 +42,106 @@ EXTRA_REPOS = (
     "unsloth/Qwen3-Coder-Next-GGUF",
 )
 
+# Categorias estables: el catalogo remoto puede seguir usando etiquetas en
+# espanol o ingles, pero la UI filtra y traduce por clave canonica.
+CATEGORY_ALIASES = {
+    "programacion": "Coding", "programación": "Coding", "coding": "Coding", "programming": "Coding",
+    "razonamiento": "Reasoning", "reasoning": "Reasoning",
+    "general": "General",
+    "vision": "Vision", "visión": "Vision",
+    "externo": "External", "external": "External",
+    "todos": "All", "all": "All",
+}
+
+
+def normalize_category(value):
+    text = str(value or "General").strip() or "General"
+    return CATEGORY_ALIASES.get(text.casefold(), text)
+
+
+_VISION_ARCHITECTURES = frozenset({
+    "qwen2vlforconditionalgeneration", "qwen2_5_vlforconditionalgeneration",
+    "qwen3vlforconditionalgeneration", "gemma3forconditionalgeneration",
+    "pixtralforconditionalgeneration", "llavaforconditionalgeneration",
+    "llavanextforconditionalgeneration", "idefics2forconditionalgeneration",
+    "idefics3forconditionalgeneration", "internvlforconditionalgeneration",
+    "minicpmvforconditionalgeneration", "mllamaforconditionalgeneration",
+})
+
+
+def config_vision(config, architecture="", model_type=""):
+    """Vision por config.json (vision_config/vision_tower) o arquitectura VL."""
+    config = config if isinstance(config, dict) else {}
+    for key in ("vision_config", "vision_tower"):
+        if isinstance(config.get(key), dict) or config.get(key):
+            return True
+    if config.get("image_token_index") is not None:
+        return True
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict):
+        for key in ("vision_config", "vision_tower"):
+            if isinstance(text_config.get(key), dict) or text_config.get(key):
+                return True
+    arch = str(architecture or ((config.get("architectures") or [""])[0]) or "").lower()
+    kind = str(model_type or config.get("model_type") or "").lower()
+    if arch in _VISION_ARCHITECTURES:
+        return True
+    if arch.endswith("forconditionalgeneration") and any(
+            tag in arch for tag in ("vl", "vision", "pixtral", "llava", "gemma3", "idefics", "internvl")):
+        return True
+    return any(tag in kind for tag in ("_vl", "vision", "pixtral", "llava"))
+
+
+def _reasoning_profile(repo, name, category, architecture="", model_type="", backend="llamacpp"):
+    if backend == "vllm-mistral-fork" or repo == backends.NEMOCHONK_REPO:
+        return True, "mistral"
+    text = f"{repo} {name} {architecture} {model_type}".lower()
+    base = f"{repo} {name}".lower()
+    # GPT-OSS razona por diseno.
+    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
+        return True, "openai_gptoss"
+    # Variantes de razonamiento explicitas; la arquitectura sola no basta
+    # (DeepSeek-V3, GLM-4, Qwen3-Instruct/VL/Coder no razonan).
+    if "deepseek" in base and any(tag in base for tag in ("deepseek-r1", "deepseek_r1", "-r1", "_r1", " r1", "reasoner")):
+        return True, "deepseek_r1"
+    if "qwq" in base:
+        return True, "deepseek_r1"
+    if "magistral" in base:
+        return True, "mistral"
+    if "thinking" in base:
+        if "qwen" in base:
+            return True, "qwen3"
+        if "glm" in base:
+            return True, "glm45"
+        if "deepseek" in base:
+            return True, "deepseek_r1"
+        return True, ""
+    if "glm" in base and any(tag in base for tag in (
+            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
+        return True, "glm45"
+    if category == "Reasoning":
+        # En GGUF el catalogo ya marca el perfil; llama-server solo necesita el
+        # booleano. En Safetensors exigimos una variante explicita arriba.
+        if backend == "llamacpp":
+            return True, "qwen3" if "qwen" in base else ""
+        return False, ""
+    return False, ""
+
+
+def _sampling_profile(repo, name, category, architecture="", model_type="", backend="llamacpp"):
+    if backend == "vllm-mistral-fork" or repo == backends.NEMOCHONK_REPO:
+        return {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+    if backend != "llamacpp":
+        return {}  # vLLM usa el generation_config del repositorio
+    text = f"{repo} {name} {architecture} {model_type}".lower()
+    if "coder" in text or "qwen3-4b-instruct" in text:
+        return {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
+    if category == "Reasoning" or "qwen3" in text:
+        return {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+    if "llama-3.3" in text or "llama 3.3" in text:
+        return {"temperature": 0.6, "top_p": 0.9, "top_k": 20}
+    return {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
+
 
 @dataclass(frozen=True)
 class Model:
@@ -66,6 +166,12 @@ class Model:
     gpu_requirement: str = ""
     vision: bool = False
     note: str = ""
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    reasoning: bool = False
+    reasoning_parser: str = ""
     # Tamano real del proyector mmproj (GiB) y campos de ficha/licencia.
     projection_gib: float = 0.0
     license: str = ""
@@ -135,8 +241,22 @@ class Model:
                 "--repo", self.repo, "--model-file", self.file, "--alias", alias,
                 "--display-name", self.name + " · Colab", "--context", str(context),
                 "--output", str(min(16384, context // 2)), "--size-gib", str(self.size)]
+        sampling = []
+        if self.temperature is not None:
+            sampling += ["--temperature", f"{self.temperature:g}"]
+        if self.top_p is not None:
+            sampling += ["--top-p", f"{self.top_p:g}"]
+        if self.top_k is not None:
+            sampling += ["--top-k", str(self.top_k)]
+        if self.min_p is not None:
+            sampling += ["--min-p", f"{self.min_p:g}"]
+        reasoning = (["--reasoning"] if self.reasoning else ["--no-reasoning"])
+        if self.reasoning_parser:
+            reasoning += ["--reasoning-parser", self.reasoning_parser]
         if self.format == "gguf":
-            extra = [*(["--quant", self.quant] if self.quant else [])]
+            extra = [*(["--quant", self.quant] if self.quant else []),
+                     "--context-limit", str(self.limit),
+                     *sampling, *reasoning]
             if self.files:
                 extra += ["--format", "gguf", "--model-files", ",".join(self.files)]
             download = self.download_gib or self.size
@@ -154,6 +274,7 @@ class Model:
                  "--model-files", ",".join(self.files),
                  "--kv-kib", str(self.kv), "--context-limit", str(self.limit),
                  "--download-gib", str(self.download_gib or self.size),
+                 *sampling, *reasoning,
                  *(["--vision"] if self.vision else []), "--no-mmproj"]
         if self.file_sizes:
             extra += ["--model-sizes", ",".join(str(int(n)) for n in self.file_sizes)]
@@ -166,6 +287,53 @@ class Model:
 def _catalog_rows(source, mtime_ns, size, inode):
     # sync_catalog replaces the file atomically. Invalidate even for same-size updates.
     return json.loads(source.read_text("utf-8-sig"))
+
+
+@lru_cache(maxsize=4)
+def _safetensors_rows(source, mtime_ns, size, inode):
+    return json.loads(source.read_text("utf-8-sig"))
+
+
+@lru_cache(maxsize=8)
+def _safetensors_models(source, mtime_ns, size, inode):
+    rows = _safetensors_rows(source, mtime_ns, size, inode)
+    if not _strict_rows(rows, _strict_safetensors_row):
+        return None
+    models_list = []
+    for row in rows:
+        try:
+            files = tuple(row["files"])
+            if not files:
+                continue
+            category = normalize_category(row.get("category", "General"))
+            backend = row.get("backend", "vllm")
+            architecture = row.get("architecture", "")
+            repo = row["repo"]
+            name = row["name"]
+            reasoning, parser = _reasoning_profile(repo, name, category, architecture, "", backend)
+            sampling = _sampling_profile(repo, name, category, architecture, "", backend)
+            file_sizes = tuple(int(n) for n in (row.get("file_sizes") or ()))
+            file_hashes = tuple(str(h or "").lower() for h in (row.get("file_hashes") or ()))
+            models_list.append(Model(
+                name, repo, files[0], category,
+                float(row["size_gib"]), int(row.get("kv_kib", 128)),
+                int(row.get("context", 32768)),
+                format="safetensors", backend=backend,
+                architecture=architecture,
+                params_total_b=float(row.get("params_total_b", 0)),
+                params_active_b=float(row.get("params_active_b", 0)),
+                quant_label=row.get("quant", ""),
+                download_gib=float(row.get("download_gib", row["size_gib"])),
+                files=files, gpu_requirement=row.get("gpu_requirement", ""),
+                vision=bool(row.get("vision")), note=row.get("note", ""),
+                license=str(row.get("license") or ""),
+                gated=bool(row.get("gated")),
+                requires_offload=bool(row.get("requires_offload", False)),
+                file_sizes=file_sizes, file_hashes=file_hashes,
+                reasoning=reasoning, reasoning_parser=parser, **sampling))
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+    return tuple(models_list)
 
 
 def _load_json_list(paths):
@@ -190,39 +358,23 @@ def safetensors_catalog(path=None):
     """Catalogo Safetensors separado: catalog.json sigue siendo solo GGUF
     posicional para no romper sync_catalog ni clientes viejos."""
     bundled = _bundled("catalog_safetensors.json")
-    rows = []
-    if path is not None:
-        candidate = _load_json_list([Path(path)])
-        if _strict_rows(candidate, _strict_safetensors_row):
-            rows = candidate
-    if not rows:
-        candidate = _load_json_list([bundled])
-        if _strict_rows(candidate, _strict_safetensors_row):
-            rows = candidate
-    for row in rows:
+    source = Path(path) if path is not None else bundled
+    models_list = None
+    if source != bundled:
         try:
-            files = tuple(row["files"])
-            if not files:
-                continue
-            file_sizes = tuple(int(n) for n in (row.get("file_sizes") or ()))
-            file_hashes = tuple(str(h or "").lower() for h in (row.get("file_hashes") or ()))
-            yield Model(row["name"], row["repo"], files[0], row.get("category", "General"),
-                        float(row["size_gib"]), int(row.get("kv_kib", 128)),
-                        int(row.get("context", 32768)),
-                        format="safetensors", backend=row.get("backend", "vllm"),
-                        architecture=row.get("architecture", ""),
-                        params_total_b=float(row.get("params_total_b", 0)),
-                        params_active_b=float(row.get("params_active_b", 0)),
-                        quant_label=row.get("quant", ""),
-                        download_gib=float(row.get("download_gib", row["size_gib"])),
-                        files=files, gpu_requirement=row.get("gpu_requirement", ""),
-                        vision=bool(row.get("vision")), note=row.get("note", ""),
-                        license=str(row.get("license") or ""),
-                        gated=bool(row.get("gated")),
-                        requires_offload=bool(row.get("requires_offload", False)),
-                        file_sizes=file_sizes, file_hashes=file_hashes)
-        except (KeyError, TypeError, ValueError, IndexError):
-            continue
+            stat = source.stat()
+            models_list = _safetensors_models(
+                source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        except (OSError, ValueError, UnicodeError):
+            models_list = None
+    if models_list is None:
+        try:
+            stat = bundled.stat()
+            models_list = _safetensors_models(
+                bundled, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        except (OSError, ValueError, UnicodeError):
+            models_list = None
+    yield from models_list or ()
 
 
 def _gguf_model(row, quant):
@@ -259,28 +411,50 @@ def _gguf_model(row, quant):
     gated = bool(extras[5]) if len(extras) > 5 and extras[5] else False
     requires_offload = bool(extras[6]) if len(extras) > 6 and extras[6] else False
     model_quant = (display_quant or "") if native_quant else quant
+    category = normalize_category(category)
+    reasoning, parser = _reasoning_profile(repo, name, category, "", "", "llamacpp")
+    sampling = _sampling_profile(repo, name, category, "", "", "llamacpp")
     return Model(name + " · " + display_quant, repo, file, category, size, kv, limit,
                  projection, quant=model_quant, quant_label=quant_label,
                  download_gib=0.0, files=files,
                  projection_gib=float(projection_gib or 0), license=license_id,
-                 gated=gated, requires_offload=requires_offload)
+                 gated=gated, requires_offload=requires_offload,
+                 reasoning=reasoning, reasoning_parser=parser, **sampling)
 
 
-def catalog(quant, path=None):
-    bundled = _bundled("catalog.json")
-    source = Path(path) if path else bundled
-    rows = _load_json_list([source]) if source != bundled else []
+@lru_cache(maxsize=8)
+def _gguf_models(quant, source, mtime_ns, size, inode):
+    rows = _catalog_rows(source, mtime_ns, size, inode)
     if not _strict_rows(rows, _strict_gguf_row):
-        rows = _load_json_list([bundled])
-    if not _strict_rows(rows, _strict_gguf_row):
-        rows = []
+        return None
+    models_list = []
     for row in rows:
         try:
             model = _gguf_model(row, quant)
         except (TypeError, ValueError, IndexError, AttributeError):
             continue
         if model is not None:
-            yield model
+            models_list.append(model)
+    return tuple(models_list)
+
+
+def catalog(quant, path=None):
+    bundled = _bundled("catalog.json")
+    source = Path(path) if path else bundled
+    models_list = None
+    if source != bundled:
+        try:
+            stat = source.stat()
+            models_list = _gguf_models(quant, source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        except (OSError, ValueError, UnicodeError):
+            models_list = None
+    if models_list is None:
+        try:
+            stat = bundled.stat()
+            models_list = _gguf_models(quant, bundled, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        except (OSError, ValueError, UnicodeError):
+            models_list = None
+    yield from models_list or ()
     # La cuantizacion Q4/Q6 solo aplica a GGUF; los Safetensors se listan
     # siempre con su cuantizacion nativa (del catalogo sincronizado o del empaquetado).
     st_path = Path(path).with_name("catalog_safetensors.json") if path else None
@@ -838,8 +1012,21 @@ def inspect_repo(repo, data):
         except Exception:
             problem_note = "Índice Safetensors ausente o ilegible; no se puede validar el conjunto de shards."
     elif len(root_shards) > 1:
-        problem_note = "Varios .safetensors sin índice; no se puede validar qué archivos forman el modelo."
-        selected = sorted(i["rfilename"] for i in root_shards)
+        # Un juego estándar y completo prefix-00001-of-NNNNN.safetensors es
+        # determinista aunque falte el índice; cualquier mezcla ambigua se rechaza.
+        shard_names = sorted(i["rfilename"] for i in root_shards)
+        matches = [re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.safetensors", name)
+                   for name in shard_names]
+        complete_set = False
+        if all(matches):
+            groups = {(m.group(1), int(m.group(3))) for m in matches}
+            if len(groups) == 1:
+                _, total = next(iter(groups))
+                indices = sorted(int(m.group(2)) for m in matches)
+                complete_set = total == len(shard_names) and indices == list(range(1, total + 1))
+        if not complete_set:
+            problem_note = "Varios .safetensors sin índice; no se puede validar qué archivos forman el modelo."
+        selected = shard_names
     elif len(root_shards) == 1:
         selected = [root_shards[0]["rfilename"]]
     elif shards:
@@ -871,12 +1058,19 @@ def inspect_repo(repo, data):
         architecture = str(archs[0])
     raw_config = None
     offline = bool(os.environ.get("BRIDGE_OFFLINE"))
-    if "config.json" in root_names and (not architecture or (
-            not offline and kv_kib_from_config(config) is None)):
-        try:
-            raw_config = hf_file_json(repo, "config.json")
-        except Exception:
-            raw_config = None
+    if "config.json" in root_names:
+        family = f"{architecture} {model_type}".lower()
+        wants_vision_config = any(tag in family for tag in (
+            "mistral3", "vl", "vision", "gemma3", "pixtral", "llava", "internvl"))
+        if (not architecture or not config
+                or (wants_vision_config and not config_vision(config, architecture, model_type))
+                or (not offline and kv_kib_from_config(config) is None)):
+            try:
+                # Los datos de la API pueden ser parciales (o faltar): completa
+                # con config.json para vision, contexto, arquitectura y KV.
+                raw_config = hf_file_json(repo, "config.json")
+            except Exception:
+                raw_config = None
     if isinstance(raw_config, dict):
         merged = dict(raw_config)
         for key, value in config.items():
@@ -917,10 +1111,15 @@ def inspect_repo(repo, data):
     if gated:
         note = (note + " " if note else "") + _gated_note(gated)
     vision = bool(
-        config.get("vision_config")
+        config_vision(config, architecture, model_type)
         or any(tag in (architecture or "").lower()
-               for tag in ("vl", "vision", "pixtral", "conditionalgeneration"))
+               for tag in ("vision", "pixtral", "conditionalgeneration"))
         or bool({"preprocessor_config.json", "processor_config.json"} & root_names))
+    category = normalize_category("Vision" if vision else "General")
+    reasoning, parser = _reasoning_profile(repo, repo.split("/")[1], category, architecture,
+                                           model_type, backend)
+    sampling = _sampling_profile(repo, repo.split("/")[1], category, architecture,
+                                 model_type, backend)
     sizes = tuple(int(needed_map[name]["size"]) for name in files)
     hashes = tuple(_sibling_hash(needed_map[name]) for name in files)
     results.append(Model(
@@ -928,7 +1127,8 @@ def inspect_repo(repo, data):
         round(weights, 2), kv, limit, format="safetensors", backend=backend,
         architecture=architecture or model_type, download_gib=round(download, 2),
         files=files, note=note, license=license_id, gated=gated,
-        vision=vision, kv_known=kv_known, file_sizes=sizes, file_hashes=hashes))
+        vision=vision, kv_known=kv_known, file_sizes=sizes, file_hashes=hashes,
+        reasoning=reasoning, reasoning_parser=parser, **sampling))
     return results
 
 
