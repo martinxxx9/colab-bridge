@@ -24,6 +24,7 @@ import base64
 import codecs
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
@@ -447,15 +448,294 @@ def kill_process_tree(pid, grace=4.0):
 # Rutas y estado local
 # ---------------------------------------------------------------------------
 
-def state_dir():
+STATE_SCHEMA_VERSION = 1
+LEGACY_MIGRATION_FILES = ("state.json", "studio.ini", "catalog.json",
+                          "catalog_safetensors.json")
+LEGACY_MIGRATION_MARKER = ".legacy-migrated"
+STATE_NOTICE = None
+_STATE_DIR_CACHE = {}
+
+
+def last_state_notice():
+    """Ultimo aviso de estado (cuarentena, esquema futuro, lectura fallida)."""
+    return STATE_NOTICE
+
+
+def _set_state_notice(message):
+    global STATE_NOTICE
+    STATE_NOTICE = message
+    try:
+        warn(message)
+    except Exception:
+        pass
+
+
+def _resolve_state_dir_raw():
     override = os.environ.get("COLAB_T3_HOME")
     if override:
-        return Path(override).expanduser()
-    return Path.home() / ".colab-t3"
+        key = ("override", override)
+        if key not in _STATE_DIR_CACHE:
+            _STATE_DIR_CACHE[key] = Path(override).expanduser().resolve()
+        return _STATE_DIR_CACHE[key]
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        key = ("nt", local)
+        if key not in _STATE_DIR_CACHE:
+            _STATE_DIR_CACHE[key] = (Path(local).expanduser() / "ColabBridge").resolve()
+        return _STATE_DIR_CACHE[key]
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    key = ("posix", base)
+    if key not in _STATE_DIR_CACHE:
+        _STATE_DIR_CACHE[key] = (Path(base).expanduser() / "colab-t3").resolve()
+    return _STATE_DIR_CACHE[key]
+
+
+def _atomic_write_bytes(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        if os.name != "nt":
+            try:
+                fd = os.open(str(path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _migrate_legacy_state(target=None):
+    """Copia una sola vez el estado legacy ~/.colab-t3 al directorio nuevo.
+
+    No migra venv/ ni colab-grab/ (rutas absolutas internas). Deja el legacy
+    intacto para rollback y no migra si hay override COLAB_T3_HOME.
+    """
+    if os.environ.get("COLAB_T3_HOME"):
+        return False
+    target = (Path(target) if target is not None else _resolve_state_dir_raw())
+    legacy = (Path.home() / ".colab-t3").resolve()
+    if target == legacy:
+        return False
+    try:
+        if ((target / LEGACY_MIGRATION_MARKER).exists()
+                or (target / "state.json").exists()
+                or (target / "studio.ini").exists()
+                or not (legacy / "state.json").is_file()):
+            return False
+        target.mkdir(parents=True, exist_ok=True)
+        for name in LEGACY_MIGRATION_FILES:
+            source = legacy / name
+            destination = target / name
+            if source.is_file() and not destination.exists():
+                _atomic_write_bytes(destination, source.read_bytes())
+        if (target / "state.json").is_file():
+            _atomic_write_bytes(target / LEGACY_MIGRATION_MARKER,
+                                b"migrated from ~/.colab-t3\n")
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def state_dir():
+    target = _resolve_state_dir_raw()
+    _migrate_legacy_state(target)
+    return target
 
 
 def state_path():
     return state_dir() / "state.json"
+
+
+_STATE_INT_KEYS = {
+    "every", "context_requested", "output", "local_port", "remote_port",
+    "kv_kib", "context_limit", "context", "tunnel_pid", "remote_vram_mib",
+    "vram_gib",
+}
+_STATE_FLOAT_KEYS = {"download_gib", "model_size_gb"}
+_STATE_BOOL_KEYS = {
+    "high_mem", "secure", "active", "vision", "configured", "tools_ok",
+    "chat_ok",
+}
+_STATE_STR_KEYS = {
+    "session", "repo", "quant", "model_file", "mmproj_file", "alias",
+    "provider", "display_name", "gpu", "max_wait", "tunnel_pref", "tunnel_mode",
+    "llama_tag", "opencode_config", "api_key", "identity", "backend", "format",
+    "architecture", "resolved_model_id", "client", "updated_at", "gpu_name",
+    "driver", "credential", "gpu_grabbed",
+}
+
+
+def _state_int(value, default=None):
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"\s*-?\d+\s*", value):
+        try:
+            return int(value)
+        except ValueError:
+            return default
+    return default
+
+
+def _state_float(value, default=None):
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) else default
+    if isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return default
+        return number if math.isfinite(number) else default
+    return default
+
+
+def _state_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "si", "sí"):
+            return True
+        if lowered in ("false", "0", "no", ""):
+            return False
+    return None
+
+
+def _state_string_list(value):
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    if isinstance(value, (list, tuple)):
+        return [item for item in value if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _state_int_list(value):
+    items = [] if value is None else (
+        value.split(",") if isinstance(value, str)
+        else list(value) if isinstance(value, (list, tuple)) else None)
+    if items is None:
+        return []
+    result = []
+    for item in items:
+        number = _state_int(item)
+        if number is None or number <= 0:
+            return []
+        result.append(number)
+    return result
+
+
+def _state_hash_list(value):
+    items = [] if value is None else (
+        value.split(",") if isinstance(value, str)
+        else list(value) if isinstance(value, (list, tuple)) else None)
+    if items is None:
+        return []
+    result = []
+    for item in items:
+        text = "" if item is None else str(item)
+        if text and not re.fullmatch(r"[0-9a-fA-F]{64}", text):
+            return []
+        result.append(text.lower())
+    return result
+
+
+def _normalize_state(data):
+    """Valida/coacciona tipos del estado para no romper con ediciones manuales."""
+    if not isinstance(data, dict):
+        return {}
+    result = dict(data)
+    for key in _STATE_INT_KEYS:
+        if key in result and result[key] is not None:
+            if key in ("vram_gib", "remote_vram_mib"):
+                number = _state_float(result[key])
+                if number is None:
+                    result.pop(key, None)
+                else:
+                    result[key] = number
+                continue
+            number = _state_int(result[key])
+            if number is None:
+                result.pop(key, None)
+            else:
+                result[key] = number
+    for key in _STATE_FLOAT_KEYS:
+        if key in result and result[key] is not None:
+            number = _state_float(result[key])
+            if number is None:
+                result.pop(key, None)
+            else:
+                result[key] = number
+    for key in _STATE_BOOL_KEYS:
+        if key in result and result[key] is not None:
+            value = _state_bool(result[key])
+            if value is None:
+                result.pop(key, None)
+            else:
+                result[key] = value
+    for key in _STATE_STR_KEYS:
+        if key in result and not isinstance(result[key], str):
+            result.pop(key, None)
+    if "model_files" in result:
+        result["model_files"] = _state_string_list(result["model_files"])
+    if "model_sizes" in result:
+        result["model_sizes"] = _state_int_list(result["model_sizes"])
+    if "model_hashes" in result:
+        result["model_hashes"] = _state_hash_list(result["model_hashes"])
+    result["schema_version"] = STATE_SCHEMA_VERSION
+    return result
+
+
+def _quarantine_state(path, kind):
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    target = path.with_name(f"{path.name}.{kind}-{stamp}")
+    counter = 1
+    while target.exists():
+        target = path.with_name(f"{path.name}.{kind}-{stamp}-{counter}")
+        counter += 1
+    try:
+        os.replace(path, target)
+        if os.name != "nt":
+            try:
+                fd = os.open(str(path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+        return target
+    except OSError:
+        return None
+
+
+def _corrupt_state(path, reason="state.json corrupto"):
+    target = _quarantine_state(path, "corrupt")
+    if target is not None:
+        _set_state_notice(f"{reason}; copia en cuarentena: {target}")
+    else:
+        _set_state_notice(f"{reason}; no se pudo mover a cuarentena")
+
 
 
 _LOCK_STATE = threading.local()
@@ -638,14 +918,8 @@ def _cleanup_orphaned_credentials(state, announce=True):
         state.pop("orphaned_credentials", None)
     return True
 
-
-def load_state():
-    try:
-        data = json.loads(state_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
+def _apply_stored_credential(data):
+    """Resuelve la credencial del llavero conservando los avisos de seguridad de la parte 1."""
     credential = data.get("credential")
     if not credential:
         return data
@@ -675,6 +949,41 @@ def load_state():
     return data
 
 
+def load_state():
+    path = state_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except UnicodeError:
+        _corrupt_state(path, "state.json ilegible (codificacion no valida)")
+        return {}
+    except OSError as exc:
+        _set_state_notice(f"No se pudo leer state.json; no se modifica: {exc}")
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError):
+        _corrupt_state(path)
+        return {}
+    if not isinstance(data, dict):
+        _corrupt_state(path, "state.json no contiene un objeto JSON")
+        return {}
+    version = data.get("schema_version", 0)
+    if type(version) is not int or version < 0:
+        _corrupt_state(path, "state.json tiene schema_version no valido")
+        return {}
+    if version > STATE_SCHEMA_VERSION:
+        # No se mueve ni se sobrescribe: un rollback a la version que lo
+        # escribio debe seguir encontrandolo intacto.
+        _set_state_notice(
+            f"state.json pertenece a una version mas nueva (esquema {version} > "
+            f"{STATE_SCHEMA_VERSION}); actualiza la aplicacion. No se modifica.")
+        return {}
+    data = _normalize_state(data)
+    return _apply_stored_credential(data)
+
+
 def _replace_json(path, data, mode=None):
     # Resolve symlinks so dotfile links are preserved; a unique sibling keeps
     # replacement atomic even across CLI processes.
@@ -688,6 +997,8 @@ def _replace_json(path, data, mode=None):
             tmp = Path(stream.name)
             json.dump(data, stream, indent=2, ensure_ascii=False)
             stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
         if mode is not None:
             try:
                 os.chmod(tmp, mode)
@@ -700,6 +1011,15 @@ def _replace_json(path, data, mode=None):
                 os.chmod(target, mode)
             except OSError:
                 pass
+        if os.name != "nt":
+            try:
+                fd = os.open(str(target.parent), os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -709,7 +1029,26 @@ def save_state(state):
     directory = state_dir()
     directory.mkdir(parents=True, exist_ok=True)
     with file_lock(directory / "state.lock", timeout=15.0):
+        path = state_path()
+        if path.is_file():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                existing = None
+            except (UnicodeError, ValueError):
+                existing = None
+            except OSError as exc:
+                raise ToolError(
+                    f"No se pudo leer state.json; no se sobrescribe: {exc}") from exc
+            if isinstance(existing, dict):
+                version = existing.get("schema_version", 0)
+                if type(version) is int and version > STATE_SCHEMA_VERSION:
+                    raise ToolError(
+                        "Hay un estado guardado por una version mas nueva de Colab Bridge "
+                        "(esquema {0} > {1}); actualiza la aplicacion para no sobrescribirlo.".format(
+                            version, STATE_SCHEMA_VERSION))
         disk = dict(state)
+        disk["schema_version"] = STATE_SCHEMA_VERSION
         disk.pop("credential_error", None)
         disk.pop("credential_missing", None)
         if disk.get("secure") and disk.get("api_key"):
@@ -730,7 +1069,7 @@ def save_state(state):
             # Secure sin clave en memoria: conservar la referencia existente
             # (por ejemplo si el borrado del llavero fallo en `down`).
             pass
-        _replace_json(state_path(), disk, mode=0o600)
+        _replace_json(path, disk, mode=0o600)
 
 
 def venv_dir():
@@ -1979,23 +2318,36 @@ def _valid_saved_opencode_config(value):
 
 def resolve_up_options(args, previous):
     st = previous if isinstance(previous, dict) else {}
-    session = _safe_slug(args.session or st.get("session") or DEFAULT_SESSION, "session")
+
+    def sval(key, default=""):
+        value = st.get(key)
+        return value if isinstance(value, str) and value else default
+
+    session = _safe_slug(args.session or sval("session") or DEFAULT_SESSION, "session")
     same = st.get("session") == session
     base = st if same else {}
 
-    repo = _validate_repo(args.repo or base.get("repo") or DEFAULT_REPO)
-    quant = _validate_quant(args.quant or base.get("quant") or DEFAULT_QUANT)
-    model_files = [f for f in str(getattr(args, "model_files", None)
-                                  or (",".join(base.get("model_files") or []))).split(",") if f]
-    architecture = getattr(args, "architecture", None) or base.get("architecture") or ""
-    fmt = getattr(args, "format", None) or base.get("format") or (
+    def bval(key, default=""):
+        value = base.get(key)
+        return value if isinstance(value, str) and value else default
+
+    repo = _validate_repo(args.repo or bval("repo") or DEFAULT_REPO)
+    quant = _validate_quant(args.quant or bval("quant") or DEFAULT_QUANT)
+    raw_files = getattr(args, "model_files", None)
+    base_files = _state_string_list(base.get("model_files"))
+    if raw_files:
+        model_files = [f for f in str(raw_files).split(",") if f]
+    else:
+        model_files = base_files
+    architecture = getattr(args, "architecture", None) or bval("architecture")
+    fmt = getattr(args, "format", None) or bval("format") or (
         "safetensors" if model_files and any(not f.lower().endswith(".gguf") for f in model_files)
         else "gguf")
     if fmt not in ("gguf", "safetensors"):
         raise ToolError(f"--format no valido: {fmt!r}")
     for filename in model_files:
         _validate_remote_filename(filename, fmt)
-    backend = getattr(args, "backend", None) or base.get("backend") or "auto"
+    backend = getattr(args, "backend", None) or bval("backend") or "auto"
     if backend == "auto":
         if backends is not None:
             backend, reason = backends.choose_backend(fmt, architecture, "", model_files, repo)
@@ -2017,13 +2369,30 @@ def resolve_up_options(args, previous):
                         "la configuracion/tokenizador a descargar en la VM.")
     if repo == "mistralai/NemoChonk-Nano-95B-A7B-Preview" and not model_files:
         model_files = list(backends.NEMOCHONK_FILES) if backends else []
+    same_manifest = bool(model_files) and repo == bval("repo") and model_files == base_files
+    raw_sizes = getattr(args, "model_sizes", None)
+    if raw_sizes is None:
+        raw_sizes = base.get("model_sizes") if same_manifest else None
+    raw_hashes = getattr(args, "model_hashes", None)
+    if raw_hashes is None:
+        raw_hashes = base.get("model_hashes") if same_manifest else None
+    model_sizes = _state_int_list(raw_sizes)
+    model_hashes = _state_hash_list(raw_hashes)
+    if raw_sizes and not model_sizes:
+        raise ToolError("--model-sizes no valido.")
+    if raw_hashes and not model_hashes:
+        raise ToolError("--model-hashes no valido.")
+    if model_sizes and len(model_sizes) != len(model_files):
+        raise ToolError("--model-sizes debe tener un tamano por archivo de --model-files.")
+    if model_hashes and len(model_hashes) != len(model_files):
+        raise ToolError("--model-hashes debe tener un hash por archivo de --model-files.")
 
     if fmt == "safetensors":
         model_file = args.model_file or (model_files[0] if model_files else repo.split("/")[-1])
     elif args.model_file or model_files:
         model_file = args.model_file or model_files[0]
-    elif repo == base.get("repo") and quant == base.get("quant") and base.get("model_file"):
-        model_file = base["model_file"]
+    elif repo == base.get("repo") and quant == base.get("quant") and bval("model_file"):
+        model_file = bval("model_file")
     elif repo == DEFAULT_REPO and quant == DEFAULT_QUANT:
         model_file = DEFAULT_MODEL_FILE
     elif repo == DEFAULT_REPO:
@@ -2039,7 +2408,7 @@ def resolve_up_options(args, previous):
         mmproj_file = ""
     elif args.mmproj_file is not None:
         mmproj_file = args.mmproj_file
-    elif same and repo == base.get("repo") and "mmproj_file" in base:
+    elif same and repo == base.get("repo") and "mmproj_file" in base and isinstance(base.get("mmproj_file"), str):
         mmproj_file = base.get("mmproj_file") or ""
     elif repo == DEFAULT_REPO:
         mmproj_file = DEFAULT_MMPROJ_FILE
@@ -2048,38 +2417,47 @@ def resolve_up_options(args, previous):
     if mmproj_file:
         mmproj_file = _validate_remote_filename(mmproj_file, "gguf", "Archivo mmproj")
 
-    alias = _safe_slug(args.alias or base.get("alias") or DEFAULT_ALIAS, "alias")
-    provider = _safe_slug(args.provider or base.get("provider") or DEFAULT_PROVIDER, "provider")
-    display_name = args.display_name or base.get("display_name") or (
+    alias = _safe_slug(args.alias or bval("alias") or DEFAULT_ALIAS, "alias")
+    provider = _safe_slug(args.provider or bval("provider") or DEFAULT_PROVIDER, "provider")
+    display_name = args.display_name or bval("display_name") or (
         f"Qwen4 35B A3B Cyber {quant} (Colab A100)" if repo == DEFAULT_REPO else f"{alias} (Colab A100)"
     )
-    gpu = parse_gpus(args.gpu if args.gpu is not None else (base.get("gpu") or DEFAULT_GPU))
+    gpu = parse_gpus(args.gpu if args.gpu is not None else (bval("gpu") or DEFAULT_GPU))
     if args.every is not None:
-        every = int(args.every)
-    elif base.get("every") not in (None, "") and int(base.get("every")) != LEGACY_DEFAULT_EVERY:
-        every = int(base["every"])
+        every = _state_int(args.every, DEFAULT_EVERY)
     else:
-        # Estado nuevo o guardado con el antiguo valor por defecto (90 s).
-        every = DEFAULT_EVERY
+        saved_every = _state_int(base.get("every"), None)
+        if saved_every is not None and saved_every != LEGACY_DEFAULT_EVERY:
+            every = saved_every
+        else:
+            # Estado nuevo o guardado con el antiguo valor por defecto (90 s).
+            every = DEFAULT_EVERY
     if every < MIN_EVERY:
         raise ToolError(f"--every debe ser >= {MIN_EVERY} segundos (limite de cortesia de colab-grab).")
-    max_wait = str(args.max_wait or base.get("max_wait") or "3h")
+    max_wait = str(args.max_wait or bval("max_wait") or "3h")
     if not re.fullmatch(r"\d+[hms]?", max_wait):
         raise ToolError("--max-wait debe tener el formato 30m, 2h o 5400s (por ejemplo).")
-    high_mem = bool(args.high_mem or (args.command != "reserve" and base.get("high_mem")))
+    high_mem = bool(args.high_mem or (
+        getattr(args, "command", "up") != "reserve" and _state_bool(base.get("high_mem"))))
 
-    context_requested = int(args.context) if args.context is not None else int(base.get("context_requested") or 0)
-    if context_requested < 0:
+    context_requested = (_state_int(args.context, 0) if args.context is not None
+                         else _state_int(base.get("context_requested"), 0))
+    if context_requested is None or context_requested < 0:
         raise ToolError("--context no puede ser negativo.")
-    output = int(args.output) if args.output is not None else int(base.get("output") or DEFAULT_OUTPUT)
-    if output <= 0:
+    output = (_state_int(args.output, DEFAULT_OUTPUT) if args.output is not None
+              else _state_int(base.get("output"), DEFAULT_OUTPUT))
+    if output is None or output <= 0:
         raise ToolError("--output debe ser > 0.")
     if context_requested > 0 and output >= context_requested:
         output = max(1024, context_requested // 2)
         warn(f"--output era >= --context; se ajusta a {output}.")
 
-    local_port = int(args.local_port) if args.local_port is not None else int(base.get("local_port") or DEFAULT_LOCAL_PORT)
-    remote_port = int(args.remote_port) if args.remote_port is not None else int(base.get("remote_port") or DEFAULT_REMOTE_PORT)
+    local_port = (_state_int(args.local_port, DEFAULT_LOCAL_PORT) if args.local_port is not None
+                  else _state_int(base.get("local_port"), DEFAULT_LOCAL_PORT))
+    remote_port = (_state_int(args.remote_port, DEFAULT_REMOTE_PORT) if args.remote_port is not None
+                   else _state_int(base.get("remote_port"), DEFAULT_REMOTE_PORT))
+    local_port = DEFAULT_LOCAL_PORT if local_port is None else local_port
+    remote_port = DEFAULT_REMOTE_PORT if remote_port is None else remote_port
     for port_name, port_value in (("--local-port", local_port), ("--remote-port", remote_port)):
         if not 1 <= port_value <= 65535:
             raise ToolError(f"{port_name} fuera de rango (1-65535).")
@@ -2090,15 +2468,15 @@ def resolve_up_options(args, previous):
     if args.tunnel:
         tunnel = args.tunnel
     else:
-        saved_pref = base.get("tunnel_pref")
+        saved_pref = bval("tunnel_pref")
         tunnel = saved_pref if saved_pref in ("auto", "ssh") else "auto"
     if tunnel not in ("auto", "ssh", "cloudflared"):
         raise ToolError(f"--tunnel no valido: {tunnel!r}")
-    llama_tag = _validate_llama_tag(args.llama_tag or base.get("llama_tag") or DEFAULT_LLAMA_TAG)
+    llama_tag = _validate_llama_tag(args.llama_tag or bval("llama_tag") or DEFAULT_LLAMA_TAG)
     if args.opencode_config:
         opencode_config = os.path.abspath(os.path.expanduser(str(args.opencode_config)))
     else:
-        saved_config = base.get("opencode_config")
+        saved_config = bval("opencode_config")
         if saved_config and _valid_saved_opencode_config(saved_config):
             opencode_config = str(Path(saved_config).expanduser())
         else:
@@ -2107,8 +2485,8 @@ def resolve_up_options(args, previous):
         # El tunel publico usa una clave nueva en cada `up`.
         api_key = secrets.token_urlsafe(32)
     else:
-        api_key = base.get("api_key") or secrets.token_urlsafe(32)
-    identity = args.identity or base.get("identity") or ""
+        api_key = bval("api_key") or secrets.token_urlsafe(32)
+    identity = args.identity or bval("identity") or ""
 
     return {
         "session": session,
@@ -2139,9 +2517,13 @@ def resolve_up_options(args, previous):
         "format": fmt,
         "architecture": architecture,
         "model_files": model_files,
-        "kv_kib": int(getattr(args, "kv_kib", None) or base.get("kv_kib") or 128),
-        "context_limit": int(getattr(args, "context_limit", None) or base.get("context_limit") or 0),
-        "download_gib": float(getattr(args, "download_gib", None) or base.get("download_gib") or 0),
+        "model_sizes": model_sizes,
+        "model_hashes": model_hashes,
+        "kv_kib": _state_int(getattr(args, "kv_kib", None), None) or _state_int(base.get("kv_kib"), 128) or 128,
+        "context_limit": _state_int(getattr(args, "context_limit", None), None) or _state_int(base.get("context_limit"), 0) or 0,
+        "download_gib": (_state_float(getattr(args, "download_gib", None), None)
+                         if getattr(args, "download_gib", None) is not None
+                         else _state_float(base.get("download_gib"), 0.0)) or 0.0,
         "vision": bool(getattr(args, "vision", False)),
         "force_ssh": bool(getattr(args, "force_ssh", False)),
     }
@@ -2177,6 +2559,8 @@ def _provisional_state(opts, previous):
         "format": opts.get("format", "gguf"),
         "architecture": opts.get("architecture", ""),
         "model_files": opts.get("model_files", []),
+        "model_sizes": opts.get("model_sizes", []),
+        "model_hashes": opts.get("model_hashes", []),
         "kv_kib": opts.get("kv_kib", 128),
         "context_limit": opts.get("context_limit", 0),
         "download_gib": opts.get("download_gib", 0),
@@ -2504,6 +2888,8 @@ def _cmd_up_locked(args):
         "format": opts.get("format", "gguf"),
         "architecture": opts.get("architecture", ""),
         "model_files": opts.get("model_files", []),
+        "model_sizes": opts.get("model_sizes", []),
+        "model_hashes": opts.get("model_hashes", []),
         "kv_kib": opts.get("kv_kib", 128),
         "context_limit": opts.get("context_limit", 0),
         "download_gib": opts.get("download_gib", 0),
@@ -2726,8 +3112,8 @@ def cmd_configure(args):
         _save_opencode(
             state,
             base_url=state["tunnel_url"],
-            context=int(state.get("context") or 0),
-            output=int(state.get("output") or DEFAULT_OUTPUT),
+            context=_state_int(state.get("context"), 0) or 0,
+            output=_state_int(state.get("output"), DEFAULT_OUTPUT) or DEFAULT_OUTPUT,
             served_model_id=state.get("resolved_model_id") or state.get("alias"),
         )
         state["configured"] = True
@@ -2932,6 +3318,10 @@ def add_up_arguments(parser):
                         help="Arquitectura declarada en config.json (modelos Safetensors).")
     parser.add_argument("--model-files", default=None,
                         help="Shards GGUF o archivos Safetensors/configuracion, separados por comas.")
+    parser.add_argument("--model-sizes", default=None,
+                        help="Tamano esperado en bytes de cada archivo de --model-files, separado por comas.")
+    parser.add_argument("--model-hashes", default=None,
+                        help="SHA-256 esperado (LFS OID) de cada archivo, separado por comas.")
     parser.add_argument("--kv-kib", type=int, default=None,
                         help="Coste estimado de KV cache en KiB por token (Safetensors).")
     parser.add_argument("--context-limit", type=int, default=None,
@@ -3025,6 +3415,10 @@ def main(argv=None):
     try:
         return int(args.func(args) or 0)
     except ToolError as exc:
+        emit("", end="")
+        emit("ERROR: " + str(exc))
+        return 1
+    except (ValueError, TypeError, KeyError, OSError) as exc:
         emit("", end="")
         emit("ERROR: " + str(exc))
         return 1
