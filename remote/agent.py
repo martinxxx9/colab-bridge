@@ -39,6 +39,7 @@ TUNNEL_STATE = WORK / "tunnel.json"
 TUNNEL_LOG = WORK / "cloudflared.log"
 CLOUDFLARED_BIN = WORK / "cloudflared"
 API_KEY_FILE = WORK / ".api-key"
+_DEFAULT_API_KEY_FILE = API_KEY_FILE
 AGENT_LOCK = WORK / ".agent.lock"
 RESULT_PREFIX = "COLAT3_RESULT="
 HF_STALL_TIMEOUT = 300.0
@@ -520,7 +521,10 @@ def _download_progress_bytes(folder):
             p = root.resolve()
         except Exception:
             p = root
-        if not p.is_dir():
+        try:
+            if not p.is_dir():
+                continue
+        except OSError:
             continue
         if any(p == q or q in p.parents for q in resolved):
             continue
@@ -1900,7 +1904,7 @@ def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias
     top_p = number("top_p", 0.95)
     top_k = number("top_k", 20)
     min_p = number("min_p", 0.0)
-    key_file = Path(api_key_file) if api_key_file else API_KEY_FILE
+    key_file = Path(api_key_file) if api_key_file else _api_key_file()
     extra = [
         # Verificado en el README del tag fijado b13335: --parallel auto (-1)
         # comparte un unico KV buffer con --kv-unified, sin recortar -c por slot.
@@ -2216,19 +2220,27 @@ def stop_server(state=None):
         raise RuntimeError(message)
     try:
         STATE_PATH.unlink(missing_ok=True)
-        API_KEY_FILE.unlink(missing_ok=True)
+        _api_key_file().unlink(missing_ok=True)
     except OSError:
         pass
     return True
 
 
+def _api_key_file():
+    """Ruta de la clave en WORK (respeta API_KEY_FILE si se personaliza)."""
+    if API_KEY_FILE == _DEFAULT_API_KEY_FILE:
+        return Path(WORK) / ".api-key"
+    return Path(API_KEY_FILE)
+
+
 def write_api_key_file(api_key):
-    WORK.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(API_KEY_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    path = _api_key_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         stream.write(str(api_key) + "\n")
     try:
-        os.chmod(API_KEY_FILE, 0o600)
+        os.chmod(path, 0o600)
     except OSError:
         pass
 
@@ -2503,7 +2515,7 @@ def action_bootstrap(params):
     if requested_key:
         candidate_keys.append(validate_api_key(requested_key))
     try:
-        file_key = read_text(API_KEY_FILE).strip()
+        file_key = read_text(_api_key_file()).strip()
     except Exception:
         file_key = ""
     if file_key and file_key not in candidate_keys:
@@ -2619,7 +2631,7 @@ def action_bootstrap(params):
         cmd = gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias,
                            output=output, sampling=sampling,
                            reasoning=bool(params.get("reasoning")),
-                           api_key_file=API_KEY_FILE)
+                           api_key_file=_api_key_file())
         start_label = "Iniciando llama-server..."
 
     if port_in_use(port):
