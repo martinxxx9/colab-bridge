@@ -805,31 +805,42 @@ class TestRemoteAgentHardening(unittest.TestCase):
         self.assertNotIn("SUPERKEY", text)
         self.assertIn("***", text)
 
-    def test_terminate_pid_checks_identity_and_stop_preserves_state_on_failure(self):
+    def test_terminate_pid_three_states_and_stop_preserves_state_on_failure(self):
         self.agent.pid_alive = lambda *_: True
         self.agent.pid_matches = lambda *_, **__: False
         signal = mock.Mock()
         self.agent._signal_pid = signal
-        self.assertTrue(self.agent.terminate_pid(123, "x", {"starttime": "1"}, ("llama-server",)))
+        self.assertEqual(
+            self.agent.terminate_pid(123, "x", {"starttime": "1"}, ("llama-server",)),
+            self.agent.TERMINATE_NOT_OURS)
         signal.assert_not_called()
         self.agent.pid_matches = lambda *_, **__: True
-        ticks = iter(range(0, 100000, 10))
-        with mock.patch.object(self.agent.time, "time", side_effect=lambda: next(ticks)), \
+        ticks = iter(range(0, 100000, 1))
+        with mock.patch.object(self.agent.time, "monotonic", side_effect=lambda: next(ticks)), \
                 mock.patch.object(self.agent.time, "sleep"):
-            self.assertFalse(self.agent.terminate_pid(123, "x", {"starttime": "1"},
-                                                      ("llama-server",), grace=1))
+            self.assertEqual(
+                self.agent.terminate_pid(123, "x", {"starttime": "1"},
+                                         ("llama-server",), grace=1),
+                self.agent.TERMINATE_FAILED)
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         state_path = tmp / "server.json"
         self.agent.STATE_PATH = state_path
         self.agent.API_KEY_FILE = tmp / ".api-key"
+        self.agent.API_KEY_FILE.write_text("k\n", encoding="utf-8")
         state_path.write_text(json.dumps({"pid": 123, "config": {"backend": "llamacpp"}}), encoding="utf-8")
-        self.agent.terminate_pid = lambda *a, **k: False
+        self.agent.terminate_pid = lambda *a, **k: self.agent.TERMINATE_NOT_OURS
         with self.assertRaises(RuntimeError):
             self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
         self.assertTrue(state_path.exists())
-        self.agent.terminate_pid = lambda *a, **k: True
+        self.assertTrue(self.agent.API_KEY_FILE.exists())
+        self.agent.terminate_pid = lambda *a, **k: self.agent.TERMINATE_FAILED
+        with self.assertRaises(RuntimeError):
+            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
+        self.assertTrue(state_path.exists())
+        self.agent.terminate_pid = lambda *a, **k: self.agent.TERMINATE_STOPPED
         self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
         self.assertFalse(state_path.exists())
+        self.assertFalse(self.agent.API_KEY_FILE.exists())
 
     def test_cloudflared_rejects_expected_instance_mismatch(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -861,7 +872,8 @@ class TestRemoteAgentHardening(unittest.TestCase):
                 Path(cmd[-2]).write_bytes(b"not the pinned binary")
 
         self.agent.run = fake_run
-        with mock.patch.object(self.agent, "Heartbeat", lambda *a, **k: contextlib.nullcontext()):
+        with mock.patch.object(self.agent, "Heartbeat", lambda *a, **k: contextlib.nullcontext()), \
+                mock.patch.object(self.agent, "_local_server_ready", return_value=(True, "")):
             with self.assertRaisesRegex(RuntimeError, "SHA-256 no coincide"):
                 self.agent.action_cloudflared({})
         self.assertFalse(self.agent.CLOUDFLARED_BIN.exists())

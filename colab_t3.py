@@ -1686,14 +1686,27 @@ def _root_from_v1(base_url):
     return url[:-3] if url.endswith("/v1") else url
 
 
+def _endpoint_auth_status(base_url, timeout=5):
+    """Comprueba que /v1/models rechace peticiones sin clave y con clave falsa."""
+    base = base_url.rstrip("/")
+    fake_key = "colab-t3-invalid-" + secrets.token_hex(12)
+    unauth_status, _ubody, _uraw = http_json(base + "/models", None, timeout=timeout)
+    bad_key_status, _bbody, _braw = http_json(base + "/models", fake_key, timeout=timeout)
+    enforced = unauth_status in (401, 403) and bad_key_status in (401, 403)
+    return enforced, unauth_status, bad_key_status
+
+
 def check_endpoint(base_url, api_key, model_id=None, timeout=6):
-    """Comprueba /health, /v1/models (con API key) y presencia del modelo."""
+    """Comprueba /health, /v1/models con clave, presencia del modelo y auth obligatoria."""
     base = base_url.rstrip("/")
     if not _trusted_endpoint_url(base):
         return {
             "ok": False,
             "health_status": None,
             "models_status": None,
+            "auth_required": False,
+            "unauth_status": None,
+            "bad_key_status": None,
             "models": [],
             "detail": "URL de endpoint no permitida.",
         }
@@ -1706,12 +1719,26 @@ def check_endpoint(base_url, api_key, model_id=None, timeout=6):
             if isinstance(item, dict) and item.get("id"):
                 ids.append(str(item["id"]))
     models_ok = models_status == 200 and bool(ids) and (model_id is None or model_id in ids)
+    auth_required = False
+    unauth_status = bad_key_status = None
+    if models_ok:
+        auth_required, unauth_status, bad_key_status = _endpoint_auth_status(
+            base, timeout=min(timeout, 5))
+    detail = _tail(mraw, 3)
+    if models_ok and not auth_required:
+        detail = (
+            "El motor no exige la API key en /v1/models "
+            f"(sin clave={unauth_status}, clave falsa={bad_key_status})."
+        )
     return {
-        "ok": health_status == 200 and models_ok,
+        "ok": health_status == 200 and models_ok and auth_required,
         "health_status": health_status,
         "models_status": models_status,
+        "auth_required": auth_required,
+        "unauth_status": unauth_status,
+        "bad_key_status": bad_key_status,
         "models": ids,
-        "detail": _tail(mraw, 3),
+        "detail": detail,
     }
 
 
@@ -3646,10 +3673,12 @@ def _cmd_up_locked(args):
         emit("")
         try:
             _save_opencode(state, base_url=base_url, context=context, output=output, served_model_id=served_id)
+            state["configured"] = True
         except BaseException:
             _mark_up_failed(state)
             raise
     else:
+        state["configured"] = False
         emit("[--] Configuracion de OpenCode omitida (--no-configure).")
 
     state["updated_at"] = _utc_now()
@@ -3782,6 +3811,32 @@ def cmd_logs(args):
     return 0
 
 
+def _refresh_opencode_after_reconnect(state, base_url):
+    """Re-guarda OpenCode tras reconnect si cambio la URL del tunel."""
+    configured = state.get("configured")
+    if configured is False:
+        return
+    if configured is not True:
+        # Estados de versiones anteriores: solo si tienen datos completos de OpenCode.
+        required = ("opencode_config", "provider", "display_name", "alias", "api_key")
+        if not all(state.get(key) for key in required) or state.get("context") is None:
+            return
+    context = _state_int(state.get("context"), 0) or 0
+    output = _state_int(state.get("output"), DEFAULT_OUTPUT) or DEFAULT_OUTPUT
+    try:
+        _save_opencode(
+            state,
+            base_url=base_url,
+            context=context,
+            output=output,
+            served_model_id=state.get("resolved_model_id") or state.get("alias"),
+        )
+    except Exception as exc:
+        raise ToolError(
+            f"El tunel se recupero en {base_url}, pero no se pudo actualizar OpenCode: {exc}. "
+            "Reintenta `colab-t3 reconnect` o ejecuta `colab-t3 configure`.")
+
+
 def cmd_reconnect(args):
     with operation_lock():
         state = load_state()
@@ -3793,10 +3848,15 @@ def cmd_reconnect(args):
         if session not in get_sessions(colab):
             raise ToolError("La VM ya no está disponible.")
         model_id = state.get("resolved_model_id") or state.get("alias")
+        old_url = state.get("tunnel_url")
         if mode == "ssh":
             identity = ensure_ssh_identity(state.get("identity") or None)
             url, pid = open_ssh_tunnel(state, colab, session, Path(identity),
                 state["local_port"], state["remote_port"], state["api_key"], model_id)
+            # Refrescar OpenCode antes de persistir la URL nueva: si falla, el
+            # estado conserva old_url y un reconnect posterior lo reintenta.
+            if old_url != url:
+                _refresh_opencode_after_reconnect(state, url)
             state.update(tunnel_url=url, tunnel_mode="ssh", tunnel_pid=pid, updated_at=_utc_now())
             save_state(state)
             ok("Túnel SSH comprobado.")
@@ -3823,12 +3883,49 @@ def cmd_reconnect(args):
         if not check["ok"]:
             raise ToolError(
                 f"El túnel Cloudflare no respondió correctamente ({check['detail'] or check['models_status']}).")
+        if old_url != base_url:
+            _refresh_opencode_after_reconnect(state, base_url)
         state.update(tunnel_url=base_url, tunnel_mode="cloudflared", tunnel_pid=None,
                      updated_at=_utc_now())
         state.pop("tunnel_identity", None)
         save_state(state)
         ok(f"Túnel Cloudflare comprobado: {base_url}")
         return 0
+
+
+STOP_CONFIRMED = "confirmed"
+STOP_ALREADY_GONE = "already-gone"
+STOP_UNCONFIRMED = "unconfirmed"
+
+
+def _classify_colab_stop(colab, session):
+    """Devuelve (estado, detalle) tras intentar `colab stop`.
+
+    confirmed: rc 0. already-gone: fallo/timeout pero `colab sessions` confirma
+    que la sesion ya no existe. unconfirmed: fallo/timeout y la sesion sigue
+    activa o no se pudo verificar.
+    """
+    if not colab.exists():
+        return STOP_UNCONFIRMED, "Sin cliente de Colab; no se pudo confirmar la parada."
+    try:
+        rc, out = run_stream(colab_command(colab, "stop", "-s", session),
+                             env=colab_env(), echo=True, timeout=STOP_TIMEOUT)
+    except Exception as exc:
+        rc, out = 124, str(exc)
+    if rc == 0:
+        return STOP_CONFIRMED, ""
+    timed_out = rc == 124 or "Tiempo de espera agotado" in str(out or "")
+    motivo = ("agoto el tiempo" if timed_out else "fallo")
+    try:
+        sessions = get_sessions(colab, echo=False)
+    except Exception as exc:
+        return STOP_UNCONFIRMED, (
+            f"`colab stop` {motivo} y no se pudo consultar `colab sessions` "
+            f"para confirmar si la sesion '{session}' sigue activa: {exc}")
+    if session in sessions:
+        return STOP_UNCONFIRMED, (
+            f"`colab stop` {motivo} y la sesion '{session}' sigue activa en Colab.")
+    return STOP_ALREADY_GONE, ""
 
 
 def cmd_down(args):
@@ -3838,76 +3935,91 @@ def cmd_down(args):
             _cleanup_orphaned_credentials(state)
         session = args.session or state.get("session") or DEFAULT_SESSION
         emit(f"== colab-t3 down  (sesion: {session}) ==")
-        error = None
         colab = colab_exe()
-        try:
-            if colab.exists():
-                step(f"Deteniendo la sesion '{session}' en Colab (libera la GPU)...")
-                rc, out = run_stream(colab_command(colab, "stop", "-s", session), env=colab_env(),
-                                     echo=True, timeout=STOP_TIMEOUT)
-                if rc != 0:
-                    error = ToolError(
-                        "`colab stop` no confirmo la parada (puede que la sesion ya no existiera). "
-                        "Verifica con `colab sessions`."
-                    )
-                else:
-                    ok("Sesion de Colab detenida.")
-            else:
-                error = ToolError("Sin cliente de Colab. No se pudo confirmar la parada.")
-        finally:
-            # A different named VM has no ownership of the current local connection.
-            # La limpieza local se hace siempre (aunque falle colab stop) para no
-            # dejar tuneles, configuracion o credenciales obsoletas.
-            if session == state.get("session"):
-                tunnel_stopped = stop_local_tunnel(state, session=state.get("session"))
-                cfg_path = None
-                if (args.remove_config and state.get("provider")) or state.get("secure"):
-                    cfg_path = _resolve_opencode_config_path(state)
-                if args.remove_config and state.get("provider"):
-                    try:
-                        changed, _backup = update_opencode_provider(
-                            cfg_path, state["provider"], None, backup_enabled=False)
-                        if changed:
-                            ok(f"Proveedor '{state['provider']}' eliminado de {cfg_path}")
-                        else:
-                            emit("[--] El proveedor no estaba en la configuracion de OpenCode.")
-                    except ToolError as exc:
-                        warn(str(exc))
-                if state.get("secure"):
-                    cfg_value = state.get("opencode_config")
-                    path = cfg_path
-                    if state.get("configured"):
-                        try:
-                            doc = load_opencode_doc(path)
-                            providers = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
-                            entry = providers.get(state.get("provider"), {})
-                            settings = entry.get("settings") if isinstance(entry, dict) else {}
-                            if (state.get("api_key") and isinstance(settings, dict)
-                                    and settings.get("apiKey") == state["api_key"]):
-                                update_opencode_provider(path,state["provider"],None,backup_enabled=False)
-                                reload_opencode_service()
-                        except (OSError,ToolError) as exc:
-                            warn(str(exc))
-                    if state.get("configured") or cfg_value:
-                        remove_opencode_backup(path)
-                    ok_del, err = _keyring_delete(session)
-                    if not ok_del:
-                        warn("No se pudo borrar la credencial del llavero; se conserva la referencia. "
-                             + (err or "Comprueba el llavero del sistema."))
-                        state["credential"] = state.get("credential") or session
-                        state.pop("api_key", None)
-                    else:
-                        state.pop("credential",None)
-                        state.pop("api_key",None)
-                state.update({"tunnel_url": None, "active": False, "updated_at": _utc_now()})
-                if tunnel_stopped:
-                    state["tunnel_pid"] = None
-                    state.pop("tunnel_identity", None)
-                save_state(state)
-        if error is not None:
-            raise error
+        if colab.exists():
+            step(f"Deteniendo la sesion '{session}' en Colab (libera la GPU)...")
+        stop_status, stop_detail = _classify_colab_stop(colab, session)
+
+        if stop_status == STOP_UNCONFIRMED:
+            if session != state.get("session"):
+                raise ToolError(stop_detail or "No se pudo confirmar la parada de la sesion.")
+            # La VM puede seguir facturando: no destruir credencial, proveedor
+            # de OpenCode ni estado recuperable. Dejar reconnect/down posibles.
+            changed = False
+            if (state.get("api_key") and state.get("tunnel_mode") in ("ssh", "cloudflared")
+                    and not state.get("active")):
+                state["active"] = True
+                changed = True
+            if changed:
+                state["updated_at"] = _utc_now()
+                try:
+                    save_state(state, persist_secret=False)
+                except Exception as exc:
+                    warn(str(exc))
+            raise ToolError(
+                (stop_detail or "`colab stop` no confirmo la parada.")
+                + "\nSe conservan la credencial, la configuracion de OpenCode y la conexion "
+                  "local para no perder la recuperacion. Reintenta `colab-t3 down` o "
+                  "recupera el tunel con `colab-t3 reconnect`.")
+
         if session != state.get("session"):
+            if stop_status == STOP_ALREADY_GONE:
+                warn(f"La sesion '{session}' ya no existia en Colab.")
+            else:
+                ok("Sesion de Colab detenida.")
             return 0
+
+        if stop_status == STOP_CONFIRMED:
+            ok("Sesion de Colab detenida.")
+        else:
+            warn("La sesion ya no existia en Colab; se limpia la conexion local.")
+
+        # Parada confirmada o sesion ya inexistente: limpieza local completa.
+        tunnel_stopped = stop_local_tunnel(state, session=state.get("session"))
+        cfg_path = None
+        if (args.remove_config and state.get("provider")) or state.get("secure"):
+            cfg_path = _resolve_opencode_config_path(state)
+        if args.remove_config and state.get("provider"):
+            try:
+                changed, _backup = update_opencode_provider(
+                    cfg_path, state["provider"], None, backup_enabled=False)
+                if changed:
+                    ok(f"Proveedor '{state['provider']}' eliminado de {cfg_path}")
+                else:
+                    emit("[--] El proveedor no estaba en la configuracion de OpenCode.")
+            except ToolError as exc:
+                warn(str(exc))
+        if state.get("secure"):
+            cfg_value = state.get("opencode_config")
+            path = cfg_path
+            if state.get("configured"):
+                try:
+                    doc = load_opencode_doc(path)
+                    providers = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
+                    entry = providers.get(state.get("provider"), {})
+                    settings = entry.get("settings") if isinstance(entry, dict) else {}
+                    if (state.get("api_key") and isinstance(settings, dict)
+                            and settings.get("apiKey") == state["api_key"]):
+                        update_opencode_provider(path, state["provider"], None, backup_enabled=False)
+                        reload_opencode_service()
+                except (OSError, ToolError) as exc:
+                    warn(str(exc))
+            if state.get("configured") or cfg_value:
+                remove_opencode_backup(path)
+            ok_del, err = _keyring_delete(session)
+            if not ok_del:
+                warn("No se pudo borrar la credencial del llavero; se conserva la referencia. "
+                     + (err or "Comprueba el llavero del sistema."))
+                state["credential"] = state.get("credential") or session
+                state.pop("api_key", None)
+            else:
+                state.pop("credential", None)
+                state.pop("api_key", None)
+        state.update({"tunnel_url": None, "active": False, "updated_at": _utc_now()})
+        if tunnel_stopped:
+            state["tunnel_pid"] = None
+            state.pop("tunnel_identity", None)
+        save_state(state)
         emit("")
         ok("Listo. La GPU ya no deberia estar consumiendo unidades.")
         emit("Si T3 Code tiene un hilo usando este modelo, cambia el hilo a otro modelo o actualiza proveedores.")

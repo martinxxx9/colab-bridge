@@ -1060,6 +1060,8 @@ class Studio(QWidget):
         self.poll_delay = POLL_INTERVAL
         self.status_failures = 0
         self.offline_streak = 0
+        self.server_down_streak = 0
+        self._server_down_notified = False
         self._catalog_manual = False
         self._version_manual = False
         self.catalog_health = {}
@@ -1875,9 +1877,18 @@ class Studio(QWidget):
                 raise ValueError(self.t("Could not confirm the previous session. Check Status in Options.",
                                         "No se pudo confirmar la sesión anterior. Comprueba Estado en Opciones."))
             _, _, info = cli.run_remote(cli.REMOTE_AGENT, st["session"], {"action": "status"}, exe, timeout=45, echo=False)
-            if not info or not info.get("ok") or not info.get("server_running") or st.get("resolved_model_id") not in info.get("model_ids", []):
-                raise ValueError(self.t("Choose a model again on the active VM.", "Vuelve a elegir un modelo en la VM activa."))
-            return st, info, cli.check_endpoint(st["tunnel_url"], st["api_key"], st["alias"])["ok"]
+            if not info or not info.get("ok"):
+                raise ValueError(self.t("Could not confirm the previous session. Check Status in Options.",
+                                        "No se pudo confirmar la sesión anterior. Comprueba Estado en Opciones."))
+            if info.get("server_running"):
+                if st.get("resolved_model_id") not in info.get("model_ids", []):
+                    raise ValueError(self.t("Choose a model again on the active VM.",
+                                            "Vuelve a elegir un modelo en la VM activa."))
+                online = cli.check_endpoint(st["tunnel_url"], st["api_key"], st["alias"])["ok"]
+                return st, info, online
+            # La VM sigue activa aunque el servidor del modelo no corra: la UI
+            # lo trata como fallo recuperable (reintentar up o elegir modelo).
+            return st, info, False
         self.background("recover", check)
 
     # ------------------------------------------------------------------ actividad
@@ -2062,15 +2073,20 @@ class Studio(QWidget):
             self.started = time.monotonic() - age
             self.status_failures = 0
             self.offline_streak = 0
+            self.server_down_streak = 0
+            self._server_down_notified = False
             self.selected = (models.Model(st["display_name"], st["repo"], st["model_file"], "Recuperado", 0, 0, st["context"]), st["context"])
             self.buffer = "TOOLS=ok" if st.get("tools_ok") else ""
             self.pending = True
             self.show_page(2)
             self.hint.setText(self.t("Session recovered. ", "Sesión recuperada. ") + bridge.client_text(self.client, self.lang))
             if not online:
-                self.server_label.setText(self.t("Tunnel not confirmed", "Túnel sin confirmar"))
-                if pref_bool(self.prefs, "reconnect", True):
-                    self.run(["reconnect"])
+                if self.info.get("server_running") is False:
+                    self._show_server_down(self.info)
+                else:
+                    self.server_label.setText(self.t("Tunnel not confirmed", "Túnel sin confirmar"))
+                    if pref_bool(self.prefs, "reconnect", True):
+                        self.run(["reconnect"])
         elif kind == "catalog":
             manual = self._catalog_manual
             self._catalog_manual = False
@@ -2104,6 +2120,38 @@ class Studio(QWidget):
             self.pending_restart = Path(data)
             self.restart(self.pending_restart)
 
+    def _show_server_down(self, info=None):
+        """Fallo recuperable: la VM sigue activa pero el servidor del modelo no corre."""
+        if isinstance(info, dict) and info:
+            self.info = info
+        self.pending = True
+        self.server_down_streak = max(self.server_down_streak, STATUS_FAILURE_THRESHOLD)
+        if hasattr(self, "server_label"):
+            self.server_label.setText(self.t("Server stopped on the active VM",
+                                             "Servidor detenido en la VM activa"))
+        if hasattr(self, "subtitle"):
+            self.subtitle.setText(self.t(
+                "The model server is not running. The GPU stays reserved.",
+                "El servidor del modelo no está en marcha. La GPU sigue reservada."))
+        self.hint.setText(self.t(
+            "Server stopped on the active VM. Retry to reinstall it or choose another model.",
+            "Servidor detenido en la VM activa. Reintenta instalarlo o elige otro modelo."))
+        if not self._server_down_notified:
+            self._server_down_notified = True
+            self.error(
+                self.t("The model server stopped, but the Colab VM is still active. "
+                       "Retry to reinstall it on the same VM, or choose another model.",
+                       "El servidor del modelo se ha detenido, pero la VM de Colab sigue activa. Reintenta instalarlo en la misma VM o elige otro modelo."),
+                retry=["up", "--existing"])
+            self.controls()
+
+    def _clear_server_down_state(self):
+        if self._server_down_notified:
+            self._server_down_notified = False
+            if getattr(self, "_retry_args", None) == ["up", "--existing"]:
+                self.clear_alert()
+        self.server_down_streak = 0
+
     def _mark_vm_lost(self):
         """Limpia una sesion/VM muerta y vuelve a la pagina de busqueda de GPU."""
         try:
@@ -2125,6 +2173,8 @@ class Studio(QWidget):
         self.set_reserved(False)
         self.status_failures = 0
         self.offline_streak = 0
+        self.server_down_streak = 0
+        self._server_down_notified = False
         self.poll_generation += 1
         self.poll_serial += 1
         self.polling = False
@@ -2290,6 +2340,9 @@ class Studio(QWidget):
         self.refresh()
 
     def show_page(self, page):
+        if self.page != page and page != 2:
+            self.server_down_streak = 0
+            self._server_down_notified = False
         self.serial += 1
         self.page = page
         self._grid_sig = None
@@ -3009,13 +3062,16 @@ class Studio(QWidget):
                     if self.has_gpu() and info:
                         self.update_vm(info)
                 elif "status_ok" in data:
+                    # Solo una ausencia confirmada por `colab sessions` demuestra
+                    # que la VM se perdio; un fallo de red/status no la mata.
                     if data.get("session_exists") is False:
                         self._mark_vm_lost()
                         return
                     self.status_failures += 1
-                    if self.status_failures >= STATUS_FAILURE_THRESHOLD:
-                        self._mark_vm_lost()
-                        return
+                    if data.get("session_exists") is True and page == 2:
+                        self.hint.setText(self.t(
+                            "Could not read the server status; the VM is still active. Retrying…",
+                            "No se pudo consultar el estado del servidor; la VM sigue activa. Reintentando…"))
                 elif self.has_gpu() and info:
                     self.update_vm(info)
             if page != 2 or self.job:
@@ -3026,15 +3082,32 @@ class Studio(QWidget):
                 self.cost.setText(usage + " · " + self.t("account estimate", "estimación de la cuenta"))
             else:
                 self.cost.setText(self.t("Usage unavailable", "Consumo no disponible"))
+            if status_ok is True:
+                if info.get("server_running") is False:
+                    self.server_down_streak += 1
+                    if self.server_down_streak >= STATUS_FAILURE_THRESHOLD:
+                        self._show_server_down(info)
+                elif info.get("server_running") is True:
+                    self._clear_server_down_state()
+                else:
+                    self.server_down_streak = 0
             if "online" in data:
-                self.subtitle.setText((self.selected[0].name if self.selected else "Colab Bridge") if data["online"]
-                                      else self.t("No response from the server. Check the status.", "Sin respuesta del servidor. Comprueba el estado."))
-                self.server_label.setText(self.t("Server connected", "Servidor conectado") if data["online"]
-                                          else self.t("Connection not confirmed", "Conexión sin confirmar"))
                 if data["online"]:
+                    self.subtitle.setText(self.selected[0].name if self.selected else "Colab Bridge")
+                    self.server_label.setText(self.t("Server connected", "Servidor conectado"))
                     self.offline_streak = 0
                 else:
                     self.offline_streak += 1
+                    if self._server_down_notified:
+                        self.subtitle.setText(self.t(
+                            "The model server is not running. The GPU stays reserved.",
+                            "El servidor del modelo no está en marcha. La GPU sigue reservada."))
+                        self.server_label.setText(self.t("Server stopped on the active VM",
+                                                         "Servidor detenido en la VM activa"))
+                    else:
+                        self.subtitle.setText(self.t("No response from the server. Check the status.",
+                                                     "Sin respuesta del servidor. Comprueba el estado."))
+                        self.server_label.setText(self.t("Connection not confirmed", "Conexión sin confirmar"))
             if (data.get("online") is False and status_ok is not False and info.get("server_running")
                     and pref_bool(self.prefs, "reconnect", True)
                     and self.offline_streak >= OFFLINE_RECONNECT_THRESHOLD
@@ -3520,8 +3593,9 @@ class Studio(QWidget):
                 self._probe_reason, self._probe_job = "after_failure", job
                 self.probe()
             elif job == "down":
-                msg += " " + self.t("The GPU might still be active. Check Status or click Release GPU.",
-                                    "La GPU podría seguir activa. Comprueba Estado o pulsa Liberar GPU.")
+                msg += " " + self.t(
+                    "The GPU might still be active. Retry Release GPU or use Reconnect to recover the connection.",
+                    "La GPU podría seguir activa. Reintenta Liberar GPU o usa Reconectar para recuperar la conexión.")
                 self.error(msg, retry=retry)
             else:
                 self.error(msg, retry=retry)
@@ -3583,6 +3657,8 @@ class Studio(QWidget):
                 self.started = time.monotonic() - age
             self.status_failures = 0
             self.offline_streak = 0
+            self.server_down_streak = 0
+            self._server_down_notified = False
             self.show_page(2)
         elif job == "down":
             self.info = None
@@ -3590,6 +3666,8 @@ class Studio(QWidget):
             self.started = None
             self.status_failures = 0
             self.offline_streak = 0
+            self.server_down_streak = 0
+            self._server_down_notified = False
             self.set_reserved(False)
             self.connection = {}
             self.transcript = []

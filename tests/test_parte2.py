@@ -723,6 +723,7 @@ class TestAgentBootstrap(unittest.TestCase):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
         agent.STATE_PATH = tmp / "server.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
         params = {"repo": "o/m", "alias": "alias", "model_file": "f.gguf", "mmproj_file": "",
                   "port": 8090, "api_key": "k", "llama_tag": "b13335", "context": 0, "output": 16384}
         with mock.patch.object(agent, "detect_gpu", return_value=self._gpu()), \
@@ -733,6 +734,12 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "served_context", return_value=16384), \
                 mock.patch.object(agent, "_served_context_value", return_value=16384), \
                 mock.patch.object(agent, "find_listener_pid", return_value=4321), \
+                mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "process_identity",
+                                  return_value={"pid": 4321, "starttime": "1",
+                                                "cmdline": "llama-server -m f.gguf --alias alias"}), \
+                mock.patch.object(agent, "_looks_like_expected_server", return_value=True), \
+                mock.patch.object(agent, "stop_orphan_cloudflared"), \
                 mock.patch.object(agent, "ensure_llama", side_effect=AssertionError("no descargar")), \
                 mock.patch.object(agent, "ensure_model", side_effect=AssertionError("no descargar")):
             result = agent.action_bootstrap(params)
@@ -741,6 +748,7 @@ class TestAgentBootstrap(unittest.TestCase):
         disk = json.loads(agent.STATE_PATH.read_text(encoding="utf-8"))
         self.assertEqual(disk["pid"], 4321)
         self.assertTrue(disk["ready"])
+        self.assertEqual(agent.API_KEY_FILE.read_text(encoding="utf-8"), "k\n")
 
     def test_adoption_requires_context_probe(self):
         agent = load_agent_module()
@@ -767,6 +775,7 @@ class TestAgentBootstrap(unittest.TestCase):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
         agent.STATE_PATH = tmp / "server.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
         params = {"repo": "o/m", "alias": "alias", "model_file": "a.safetensors", "mmproj_file": "",
                   "port": 8090, "api_key": "k", "llama_tag": "b13335", "context": 0,
                   "output": 16384, "format": "safetensors", "backend": "vllm",
@@ -780,12 +789,19 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "_served_context_value", return_value=None), \
                 mock.patch.object(agent, "_model_context_value", return_value=16384) as model_ctx, \
                 mock.patch.object(agent, "find_listener_pid", return_value=4321), \
+                mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "process_identity",
+                                  return_value={"pid": 4321, "starttime": "1",
+                                                "cmdline": "vllm serve /content/models/o/m"}), \
+                mock.patch.object(agent, "_looks_like_expected_server", return_value=True), \
+                mock.patch.object(agent, "stop_orphan_cloudflared"), \
                 mock.patch.object(agent, "ensure_vllm", side_effect=AssertionError("no instalar")), \
                 mock.patch.object(agent, "ensure_safetensors", side_effect=AssertionError("no descargar")):
             result = agent.action_bootstrap(params)
         self.assertTrue(result["reused"])
         model_ctx.assert_called_once()
         self.assertEqual(result["server_pid"], 4321)
+        self.assertEqual(agent.API_KEY_FILE.read_text(encoding="utf-8"), "k\n")
 
     def test_other_port_bridge_server_is_stopped_before_download(self):
         agent = load_agent_module()
@@ -799,7 +815,7 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "resolve_context", return_value=16384), \
                 mock.patch.object(agent, "port_in_use", return_value=False), \
                 mock.patch.object(agent, "find_other_bridge_server_pids", return_value=[555]), \
-                mock.patch.object(agent, "terminate_pid") as terminate, \
+                mock.patch.object(agent, "terminate_pid", return_value=agent.TERMINATE_STOPPED) as terminate, \
                 mock.patch.object(agent.shutil, "disk_usage", side_effect=RuntimeError("fin")), \
                 mock.patch.object(agent, "ensure_llama", side_effect=AssertionError("no descargar")):
             with self.assertRaisesRegex(RuntimeError, "fin"):
@@ -854,9 +870,22 @@ class TestAgentBootstrap(unittest.TestCase):
                   "--alias", "m2"]
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
             self.assertFalse(agent._looks_like_expected_server(123, cfg))
+        # Mismo alias pero otro modelo: tampoco coincide.
         tokens[-1] = "m"
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
+            self.assertFalse(agent._looks_like_expected_server(123, cfg))
+        tokens[2] = "/models/f.gguf"
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
             self.assertTrue(agent._looks_like_expected_server(123, cfg))
+        vllm_cfg = {"port": 8090, "alias": "m", "repo": "o/m", "backend": "vllm"}
+        vllm_tokens = ["vllm", "serve", "/content/models/o/m", "--port", "8090",
+                       "--served-model-name", "m"]
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=vllm_tokens):
+            self.assertTrue(agent._looks_like_expected_server(123, vllm_cfg))
+        other_tokens = list(vllm_tokens)
+        other_tokens[2] = "/content/models/o/other"
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=other_tokens):
+            self.assertFalse(agent._looks_like_expected_server(123, vllm_cfg))
 
     def test_status_subtimeouts_fit_caller_budget(self):
         agent = load_agent_module()
@@ -905,7 +934,7 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "start_log_pump"), \
                 mock.patch.object(agent, "reap_async"), \
                 mock.patch.object(agent, "write_json", side_effect=RuntimeError("disk full")), \
-                mock.patch.object(agent, "terminate_pid") as terminate:
+                mock.patch.object(agent, "terminate_pid", return_value=agent.TERMINATE_STOPPED) as terminate:
             with self.assertRaises(RuntimeError):
                 agent.action_bootstrap(params)
         terminate.assert_called_once()
@@ -923,13 +952,14 @@ class TestAgentBootstrap(unittest.TestCase):
         agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
         fake_proc = mock.Mock(pid=888)
         with mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "_local_server_ready", return_value=(True, "")), \
                 mock.patch.object(agent, "_cloudflared_url", side_effect=RuntimeError("boom")), \
                 mock.patch.object(agent, "ensure_cloudflared_bin", return_value=agent.CLOUDFLARED_BIN), \
                 mock.patch.object(agent, "prepare_log"), \
                 mock.patch.object(agent.subprocess, "Popen", return_value=fake_proc), \
                 mock.patch.object(agent, "start_log_pump"), \
                 mock.patch.object(agent, "reap_async"), \
-                mock.patch.object(agent, "terminate_pid") as terminate:
+                mock.patch.object(agent, "terminate_pid", return_value=agent.TERMINATE_STOPPED) as terminate:
             with self.assertRaises(RuntimeError):
                 agent.action_cloudflared({})
         terminate.assert_called_once()
@@ -1007,6 +1037,7 @@ class TestCloudflaredAndTunnelResilience(unittest.TestCase):
         with mock.patch.object(agent, "read_json", return_value=state), \
                 mock.patch.object(agent, "pid_alive", return_value=True), \
                 mock.patch.object(agent, "pid_matches", return_value=True), \
+                mock.patch.object(agent, "_local_server_ready", return_value=(True, "")), \
                 mock.patch.object(agent, "_trusted_url", return_value=True), \
                 mock.patch.object(agent, "_url_works", side_effect=[False, True]), \
                 mock.patch.object(agent, "terminate_pid") as terminate, \
@@ -1130,17 +1161,19 @@ class TestStudioPart2(unittest.TestCase):
         self.assertFalse(w.has_gpu())
         self.assertIn("no longer active", w.hint.text())
 
-    def test_status_failures_clear_after_threshold(self):
+    def test_status_failures_with_unknown_session_keep_vm_until_absence_confirmed(self):
         w = self.window(active=True)
         w.result("recover", (self.state.return_value, {"gpu_name": "T4"}, True))
         self.assertEqual(w.page, 2)
-        for _ in range(2):
+        for _ in range(3):
             w.metrics({"generation": w.poll_generation, "page": 2, "status_ok": False,
                        "info": {}, "online": False})
         self.assertEqual(w.page, 2)
         self.assertEqual(w.info.get("gpu_name"), "T4")
+        self.assertTrue(w.has_gpu())
+        # Solo una ausencia confirmada por colab sessions marca la VM perdida.
         w.metrics({"generation": w.poll_generation, "page": 2, "status_ok": False,
-                   "info": {}, "online": False})
+                   "session_exists": False, "info": {}, "online": False})
         self.assertEqual(w.page, 0)
         self.assertIsNone(w.info)
         self.assertFalse(w.has_gpu())
