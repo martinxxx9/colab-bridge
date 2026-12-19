@@ -1,14 +1,26 @@
 """Perfiles estimados. Tamaños en GiB, coste de caché en KiB por token."""
 import json
+import math
+import os
+import io
 import re
 import hashlib
+import struct
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import backends
+
+# Si no se puede derivar la KV del modelo, margen conservador (KiB/token)
+# para no ofrecer un contexto que provoque OOM.
+UNKNOWN_KV_KIB = 512
+# Si un catalogo antiguo no trae el tamano real del proyector mmproj, se usa
+# un margen conservador explicito en vez de un 1.2 GiB silencioso.
+UNKNOWN_PROJECTION_GIB = 2.0
+GGUF_RANGE_BYTES = 2 * 1024 * 1024
 
 
 # Resolve filenames and sizes on demand, like a pasted Hugging Face URL.
@@ -54,6 +66,15 @@ class Model:
     gpu_requirement: str = ""
     vision: bool = False
     note: str = ""
+    # Tamano real del proyector mmproj (GiB) y campos de ficha/licencia.
+    projection_gib: float = 0.0
+    license: str = ""
+    gated: bool = False
+    requires_offload: bool = False
+    kv_known: bool = True
+    # Manifiesto por archivo (mismo orden que files) para verificar en la VM.
+    file_sizes: tuple = ()
+    file_hashes: tuple = ()
 
     @property
     def backend_label(self):
@@ -64,13 +85,21 @@ class Model:
     def format_label(self):
         return "Safetensors" if self.format == "safetensors" else "GGUF"
 
+    def _projection_memory(self):
+        return self.projection_gib if self.projection_gib > 0 else UNKNOWN_PROJECTION_GIB
+
     def memory(self, context, vision=False):
         if self.format == "gguf":
-            return self.size + max(2.4, self.size * .12) + context * self.kv / 1048576 + (1.2 if vision and self.projection else 0)
+            return (self.size + max(2.4, self.size * .12) + context * self.kv / 1048576
+                    + (self._projection_memory() if vision and self.projection else 0))
         # MoE: residen los parametros TOTALES aunque se activen pocos por token.
-        return backends.estimate_memory_gib(self.size, self.kv, context, self.backend)
+        return backends.estimate_memory_gib(
+            self.size, self.kv, context, self.backend,
+            vision=bool(vision and self.vision))
 
     def context(self, available, vision=False, requested=0):
+        if self.requires_offload:
+            return 0
         if self.projection and available < 48 and not requested and self.limit >= 32768:
             requested = 32768 if self.memory(32768, vision) <= available else 0
         if requested:
@@ -82,9 +111,21 @@ class Model:
         budget = available if self.format == "gguf" else available * .95
         return next((n for n in options if n <= self.limit and self.memory(n, vision) <= budget), 0)
 
-    def compatibility(self, gpu_name="", vram_gib=0, compute_capability=None, context=0):
-        return backends.compatibility(self.backend, gpu_name, vram_gib,
-                                      compute_capability, self.size, self.kv, context)
+    def compatibility(self, gpu_name="", vram_gib=0, compute_capability=None, context=0, vision=False):
+        if self.requires_offload:
+            return "incompatible", "requires-offload"
+        state, reason = backends.compatibility(self.backend, gpu_name, vram_gib,
+                                               compute_capability, self.size, self.kv, context)
+        vram = float(vram_gib or 0)
+        if (self.backend and vision and (self.projection or self.vision) and vram
+                and state != "incompatible"):
+            needed = self.memory(context, True)
+            if needed > vram:
+                floor = self.memory(4096, True)
+                return ("limited", "reduce-context") if floor <= vram else ("incompatible", "vram")
+            if needed > vram * .92:
+                return "limited", "tight-vram"
+        return state, reason
 
     def args(self, context, vision):
         alias = re.sub("[^a-z0-9]+", "-", self.name.lower()).strip("-")[:44] or "model"
@@ -98,19 +139,27 @@ class Model:
             extra = [*(["--quant", self.quant] if self.quant else [])]
             if self.files:
                 extra += ["--format", "gguf", "--model-files", ",".join(self.files)]
-            if self.download_gib:
-                extra += ["--download-gib", str(self.download_gib)]
+            download = self.download_gib or self.size
+            if vision and self.projection:
+                download += self._projection_memory()
+            if self.download_gib or (vision and self.projection):
+                extra += ["--download-gib", str(round(download, 2))]
             mmproj = (["--mmproj-file", self.projection] if vision and self.projection
                       else ["--no-mmproj"])
             return base + extra + mmproj
         # Safetensors: la cuantizacion Q4/Q6 no aplica; motor automatico ya
         # resuelto y archivos exactos a descargar en la VM.
-        return base + ["--backend", self.backend, "--format", self.format,
-                       "--architecture", self.architecture,
-                       "--model-files", ",".join(self.files),
-                       "--kv-kib", str(self.kv), "--context-limit", str(self.limit),
-                       "--download-gib", str(self.download_gib or self.size),
-                       *(["--vision"] if self.vision else []), "--no-mmproj"]
+        extra = ["--backend", self.backend, "--format", self.format,
+                 "--architecture", self.architecture,
+                 "--model-files", ",".join(self.files),
+                 "--kv-kib", str(self.kv), "--context-limit", str(self.limit),
+                 "--download-gib", str(self.download_gib or self.size),
+                 *(["--vision"] if self.vision else []), "--no-mmproj"]
+        if self.file_sizes:
+            extra += ["--model-sizes", ",".join(str(int(n)) for n in self.file_sizes)]
+        if self.file_hashes:
+            extra += ["--model-hashes", ",".join(str(h or "") for h in self.file_hashes)]
+        return base + extra
 
 
 @lru_cache(maxsize=4)
@@ -119,17 +168,44 @@ def _catalog_rows(source, mtime_ns, size, inode):
     return json.loads(source.read_text("utf-8-sig"))
 
 
+def _load_json_list(paths):
+    for source in paths:
+        if not source.is_file():
+            continue
+        try:
+            stat = source.stat()
+            rows = _catalog_rows(source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if isinstance(rows, list):
+            return rows
+    return []
+
+
+def _bundled(name):
+    return Path(__file__).with_name(name)
+
+
 def safetensors_catalog(path=None):
     """Catalogo Safetensors separado: catalog.json sigue siendo solo GGUF
     posicional para no romper sync_catalog ni clientes viejos."""
-    source = path if path and path.is_file() else Path(__file__).with_name("catalog_safetensors.json")
-    try:
-        rows = json.loads(source.read_text("utf-8-sig"))
-    except (OSError, ValueError):
-        return
-    for row in rows if isinstance(rows, list) else []:
+    bundled = _bundled("catalog_safetensors.json")
+    rows = []
+    if path is not None:
+        candidate = _load_json_list([Path(path)])
+        if _strict_rows(candidate, _strict_safetensors_row):
+            rows = candidate
+    if not rows:
+        candidate = _load_json_list([bundled])
+        if _strict_rows(candidate, _strict_safetensors_row):
+            rows = candidate
+    for row in rows:
         try:
             files = tuple(row["files"])
+            if not files:
+                continue
+            file_sizes = tuple(int(n) for n in (row.get("file_sizes") or ()))
+            file_hashes = tuple(str(h or "").lower() for h in (row.get("file_hashes") or ()))
             yield Model(row["name"], row["repo"], files[0], row.get("category", "General"),
                         float(row["size_gib"]), int(row.get("kv_kib", 128)),
                         int(row.get("context", 32768)),
@@ -140,32 +216,79 @@ def safetensors_catalog(path=None):
                         quant_label=row.get("quant", ""),
                         download_gib=float(row.get("download_gib", row["size_gib"])),
                         files=files, gpu_requirement=row.get("gpu_requirement", ""),
-                        vision=bool(row.get("vision")), note=row.get("note", ""))
+                        vision=bool(row.get("vision")), note=row.get("note", ""),
+                        license=str(row.get("license") or ""),
+                        gated=bool(row.get("gated")),
+                        requires_offload=bool(row.get("requires_offload", False)),
+                        file_sizes=file_sizes, file_hashes=file_hashes)
         except (KeyError, TypeError, ValueError, IndexError):
             continue
 
 
+def _gguf_model(row, quant):
+    if not isinstance(row, list) or not 7 <= len(row) <= 14:
+        return None
+    name, repo, category, q4, q6, kv, limit, *extras = row
+    if not (isinstance(name, str) and isinstance(repo, str) and isinstance(category, str)
+            and type(kv) is int and type(limit) is int):
+        return None
+    file_field = extras[1] if len(extras) > 1 and isinstance(extras[1], str) else ""
+    quant_label = extras[2] if len(extras) > 2 and isinstance(extras[2], str) else ""
+    display_quant = quant_label.split(" · ", 1)[0] if quant_label else quant
+    native_quant = bool(file_field and q6 is None)
+    if quant == "Q4_K_M":
+        size = q4
+    elif q6 is not None:
+        size = q6
+    elif native_quant and quant == "Q6_K":
+        # Quant nativa sin Q6_K: se muestra con su etiqueta real en vez de
+        # desaparecer de la lista. El quant del perfil es el real, no Q6_K.
+        size = q4
+    else:
+        return None
+    if type(size) not in (int, float) or size <= 0:
+        return None
+    projection = extras[0] if len(extras) > 0 and isinstance(extras[0], str) else ""
+    parts = [p for p in file_field.split(",") if p] if file_field else []
+    if not parts:
+        parts = [repo.split("/")[-1].removesuffix("-GGUF") + "-" + quant + ".gguf"]
+    file = parts[0]
+    files = tuple(parts) if len(parts) > 1 else ()
+    projection_gib = extras[3] if len(extras) > 3 and type(extras[3]) in (int, float) else 0.0
+    license_id = extras[4] if len(extras) > 4 and isinstance(extras[4], str) else ""
+    gated = bool(extras[5]) if len(extras) > 5 and extras[5] else False
+    requires_offload = bool(extras[6]) if len(extras) > 6 and extras[6] else False
+    model_quant = (display_quant or "") if native_quant else quant
+    return Model(name + " · " + display_quant, repo, file, category, size, kv, limit,
+                 projection, quant=model_quant, quant_label=quant_label,
+                 download_gib=0.0, files=files,
+                 projection_gib=float(projection_gib or 0), license=license_id,
+                 gated=gated, requires_offload=requires_offload)
+
+
 def catalog(quant, path=None):
-    source = path if path and path.is_file() else Path(__file__).with_name("catalog.json")
-    stat = source.stat()
-    rows = _catalog_rows(source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
-    for name, repo, category, q4, q6, kv, limit, *extras in rows:
-        size = q4 if quant == "Q4_K_M" else q6
-        if size:
-            projection = extras[0] if extras else ""
-            file = extras[1] if len(extras) > 1 and extras[1] else (
-                repo.split("/")[1].removesuffix("-GGUF") + "-" + quant + ".gguf")
-            quant_label = extras[2] if len(extras) > 2 else ""
-            display_quant = quant_label.split(" · ", 1)[0] if quant_label else quant
-            yield Model(name + " · " + display_quant, repo, file, category, size, kv, limit,
-                        projection, quant=quant, quant_label=quant_label)
+    bundled = _bundled("catalog.json")
+    source = Path(path) if path else bundled
+    rows = _load_json_list([source]) if source != bundled else []
+    if not _strict_rows(rows, _strict_gguf_row):
+        rows = _load_json_list([bundled])
+    if not _strict_rows(rows, _strict_gguf_row):
+        rows = []
+    for row in rows:
+        try:
+            model = _gguf_model(row, quant)
+        except (TypeError, ValueError, IndexError, AttributeError):
+            continue
+        if model is not None:
+            yield model
     # La cuantizacion Q4/Q6 solo aplica a GGUF; los Safetensors se listan
-    # siempre con su cuantizacion nativa.
-    yield from safetensors_catalog()
+    # siempre con su cuantizacion nativa (del catalogo sincronizado o del empaquetado).
+    st_path = Path(path).with_name("catalog_safetensors.json") if path else None
+    yield from safetensors_catalog(st_path)
 
 
 def hf_json(path):
-    with urlopen("https://huggingface.co/api/models" + path, timeout=18) as response:
+    with _hf_open("https://huggingface.co/api/models" + path, 18) as response:
         return json.loads(response.read(12000000))
 
 
@@ -182,9 +305,167 @@ SAFE_CONFIG_FILES = frozenset({
 SAFE_FILE_RE = re.compile(r"[\w.+/-]+\.(safetensors|json|txt|model|jinja)$", re.I)
 
 
+def _safe_model_filename(value):
+    return (isinstance(value, str) and 0 < len(value) <= 300
+            and not value.startswith(("/", "-", ".")) and ".." not in value
+            and "\\" not in value)
+
+
+_GGUF_FILE_RE = re.compile(r"[\w.+/-]+\.gguf$", re.I)
+_REPO_GGUF_RE = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+-GGUF")
+_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _finite_number(value, low=0.0, high=1024.0):
+    return (type(value) in (int, float) and math.isfinite(value)
+            and low <= value < high)
+
+
+def valid_gguf_row(row):
+    """Valida una fila posicional de catalog.json (usada al cargar y al sincronizar)."""
+    if not isinstance(row, list) or not 7 <= len(row) <= 14:
+        return False
+    name, repo, kind, q4, q6, kv, limit, *extra = row
+    if not (isinstance(name, str) and 0 < len(name) <= 90
+            and isinstance(kind, str) and 0 < len(kind) <= 40
+            and isinstance(repo, str) and ".." not in repo
+            and _REPO_GGUF_RE.fullmatch(repo)
+            and _finite_number(q4, 0.0, 1024.0)
+            and (q6 is None or (_finite_number(q6, 0.0, 1024.0) and q6 > q4))
+            and type(kv) is int and 0 < kv <= 4096
+            and type(limit) is int and 4096 <= limit <= 1048576):
+        return False
+    projection = extra[0] if len(extra) > 0 else ""
+    if projection not in ("", None) and not (
+            _safe_model_filename(projection) and _GGUF_FILE_RE.fullmatch(projection)):
+        return False
+    files = extra[1] if len(extra) > 1 else ""
+    if files not in ("", None):
+        if not isinstance(files, str) or len(files) > 1200 or not all(
+                _safe_model_filename(part) and _GGUF_FILE_RE.fullmatch(part)
+                for part in files.split(",")):
+            return False
+    # Un archivo explicito no puede declarar a la vez una columna q6 distinta:
+    # al elegir Q6_K se ofreceria el tamano q6 con el archivo explicito.
+    if q6 is not None and files not in ("", None):
+        return False
+    label = extra[2] if len(extra) > 2 else ""
+    if label not in ("", None) and not (isinstance(label, str) and len(label) <= 160):
+        return False
+    projection_gib = extra[3] if len(extra) > 3 else None
+    if projection_gib is not None and not _finite_number(projection_gib, 0.0, 1024.0):
+        return False
+    license_id = extra[4] if len(extra) > 4 else None
+    if license_id is not None and not (isinstance(license_id, str) and len(license_id) <= 120):
+        return False
+    gated = extra[5] if len(extra) > 5 else None
+    if gated is not None and not (isinstance(gated, bool) or gated in ("auto", "manual")):
+        return False
+    requires_offload = extra[6] if len(extra) > 6 else None
+    if requires_offload is not None and not isinstance(requires_offload, bool):
+        return False
+    return True
+
+
+def valid_gguf_rows(rows):
+    return (isinstance(rows, list) and 1 <= len(rows) <= 100
+            and all(valid_gguf_row(row) for row in rows))
+
+
+_SAFE_ST_BACKENDS = frozenset(
+    key for key, motor in backends.BACKENDS.items() if motor.format == "safetensors")
+
+
+def valid_safetensors_row(row):
+    """Valida una fila de catalog_safetensors.json (cargar == sincronizar)."""
+    if not isinstance(row, dict):
+        return False
+    name, repo, files = row.get("name"), row.get("repo"), row.get("files")
+    if not (isinstance(name, str) and 0 < len(name) <= 120
+            and isinstance(repo, str) and ".." not in repo
+            and _REPO_RE.fullmatch(repo)
+            and isinstance(files, list) and 1 <= len(files) <= 200
+            and all(_safe_model_filename(f) and SAFE_FILE_RE.fullmatch(f) for f in files)
+            and any(f.lower().endswith(".safetensors") for f in files)
+            and _finite_number(row.get("size_gib"), 0.0, 4096.0)):
+        return False
+    if "download_gib" in row and not _finite_number(row.get("download_gib"), 0.0, 10000.0):
+        return False
+    kv = row.get("kv_kib", 128)
+    context = row.get("context", 32768)
+    if not (type(kv) is int and 0 < kv <= 4096
+            and type(context) is int and 4096 <= context <= 2097152):
+        return False
+    backend = row.get("backend", "vllm")
+    if not (isinstance(backend, str) and backend in _SAFE_ST_BACKENDS):
+        return False
+    for key in ("architecture", "category", "quant", "gpu_requirement", "note", "license"):
+        value = row.get(key, "")
+        if value is not None and not (isinstance(value, str) and len(value) <= 400):
+            return False
+    for key in ("params_total_b", "params_active_b"):
+        value = row.get(key, 0)
+        if not _finite_number(value, 0.0, 10000.0):
+            return False
+    for key in ("vision", "requires_offload"):
+        if key in row and not isinstance(row[key], bool):
+            return False
+    gated = row.get("gated")
+    if gated is not None and not (isinstance(gated, bool) or gated in ("auto", "manual")):
+        return False
+    if "format" in row and row["format"] != "safetensors":
+        return False
+    for key, check in (("file_sizes", lambda n: type(n) is int and 0 < n < 10**15),
+                       ("file_hashes", lambda h: isinstance(h, str)
+                        and (h == "" or _SHA256_RE.fullmatch(h)))):
+        values = row.get(key)
+        if values is not None:
+            if (not isinstance(values, list) or len(values) != len(files)
+                    or not all(check(value) for value in values)):
+                return False
+    return True
+
+
+def valid_safetensors_rows(rows):
+    return (isinstance(rows, list) and 1 <= len(rows) <= 100
+            and all(valid_safetensors_row(row) for row in rows))
+
+
+def _strict_gguf_row(row):
+    return valid_gguf_row(row)
+
+
+def _strict_safetensors_row(row):
+    return valid_safetensors_row(row)
+
+
+def _strict_rows(rows, validator):
+    return isinstance(rows, list) and bool(rows) and all(validator(row) for row in rows)
+
+
+def _hf_headers(extra=None):
+    headers = {"User-Agent": "colab-bridge/models", "Accept": "*/*"}
+    if extra:
+        headers.update(extra)
+    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+             or "").strip()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    return headers
+
+
+def _hf_open(url, timeout, headers=None):
+    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+             or "").strip()
+    if headers is None and not token:
+        return urlopen(url, timeout=timeout)
+    return urlopen(Request(url, headers=_hf_headers(headers)), timeout=timeout)
+
+
 def hf_file_json(repo, filename):
     url = f"https://huggingface.co/{repo}/raw/main/{filename}"
-    with urlopen(url, timeout=18) as response:
+    with _hf_open(url, 18) as response:
         return json.loads(response.read(4000000))
 
 
@@ -207,7 +488,179 @@ def _gguf_sibling(item):
             and not f.startswith(("/", "-", ".")) and ".." not in f)
 
 
-def _gguf_results(repo, siblings):
+def _parse_gguf_metadata(data):
+    """Extrae metadatos basicos de la cabecera GGUF (tolerante a truncado)."""
+    stream = io.BytesIO(data)
+    if stream.read(4) != b"GGUF":
+        return {}
+
+    def read(fmt):
+        size = struct.calcsize(fmt)
+        chunk = stream.read(size)
+        if len(chunk) != size:
+            raise EOFError
+        return struct.unpack(fmt, chunk)[0]
+
+    def read_str():
+        length = read("<Q")
+        if length > len(data):
+            raise EOFError
+        raw = stream.read(length)
+        if len(raw) != length:
+            raise EOFError
+        return raw.decode("utf-8", "replace")
+
+    fixed = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+             6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+
+    def read_value(value_type):
+        if value_type in fixed:
+            return read(fixed[value_type])
+        if value_type == 8:
+            return read_str()
+        if value_type == 9:
+            element_type = read("<I")
+            count = read("<Q")
+            if element_type == 8:
+                for _ in range(count):
+                    length = read("<Q")
+                    if length > len(data):
+                        raise EOFError
+                    stream.seek(length, 1)
+                return None
+            if element_type in fixed:
+                if count <= 4096:
+                    return [read(fixed[element_type]) for _ in range(count)]
+                skip = struct.calcsize(fixed[element_type]) * count
+                if skip > len(data):
+                    raise EOFError
+                stream.seek(skip, 1)
+                return None
+            raise ValueError("array")
+        raise ValueError("tipo GGUF desconocido")
+
+    meta = {}
+    try:
+        read("<I")  # version
+        read("<Q")  # tensor_count
+        kv_count = read("<Q")
+        for _ in range(kv_count):
+            key = read_str()
+            if key.startswith("tokenizer."):
+                break
+            value_type = read("<I")
+            value = read_value(value_type)
+            if not key.startswith("general.tags"):
+                meta[key] = value
+    except (EOFError, ValueError, struct.error, OSError):
+        pass
+    return meta
+
+
+@lru_cache(maxsize=64)
+def _gguf_metadata(repo, filename):
+    if os.environ.get("BRIDGE_OFFLINE"):
+        return {}
+    url = f"https://huggingface.co/{repo}/resolve/main/{quote(str(filename), safe='/')}"
+    try:
+        request = Request(url, headers=_hf_headers({
+            "Range": f"bytes=0-{GGUF_RANGE_BYTES - 1}"}))
+        with urlopen(request, timeout=15) as response:
+            data = response.read(GGUF_RANGE_BYTES)
+        return _parse_gguf_metadata(data)
+    except Exception:
+        return {}
+
+
+def _gguf_profile(meta):
+    """-> (kv_kib, context_limit, kv_known) a partir de metadatos GGUF."""
+    if not isinstance(meta, dict) or not isinstance(meta.get("general.architecture"), str):
+        return UNKNOWN_KV_KIB, 8192, False
+    arch = meta["general.architecture"]
+
+    def get(name):
+        return meta.get(f"{arch}.{name}")
+
+    layers = get("block_count")
+    context = get("context_length")
+    heads = get("attention.head_count")
+    kv_heads = get("attention.head_count_kv")
+    key_length = get("attention.key_length")
+    embedding = get("embedding_length")
+    if (not isinstance(key_length, int) and isinstance(embedding, int)
+            and isinstance(heads, int) and heads > 0):
+        key_length = embedding // heads
+    limit = context if (isinstance(context, int) and not isinstance(context, bool)
+                        and 4096 <= context <= 1048576) else 8192
+    kv_kib = None
+    if isinstance(layers, int) and layers > 0:
+        units = None
+        if isinstance(kv_heads, list) and kv_heads and all(
+                isinstance(v, int) and v >= 0 for v in kv_heads):
+            units = sum(kv_heads[:layers]) if len(kv_heads) >= layers else sum(kv_heads)
+        elif isinstance(kv_heads, int) and kv_heads > 0:
+            units = layers * kv_heads
+        if units and isinstance(key_length, int) and key_length > 0:
+            # K y V en F16 (2 bytes por elemento y tensor).
+            kv_kib = int(math.ceil(2 * units * key_length * 2 / 1024))
+    if not kv_kib:
+        return UNKNOWN_KV_KIB, limit, False
+    return kv_kib, limit, True
+
+
+def kv_kib_from_config(config):
+    """Deriva KiB/token de KV cache (F16) desde un config.json estilo HF."""
+    if not isinstance(config, dict):
+        return None
+    if isinstance(config.get("text_config"), dict):
+        merged = dict(config)
+        merged.update(config["text_config"])
+        config = merged
+    layers = config.get("num_hidden_layers", config.get("n_layers", config.get("n_layer")))
+    heads = config.get("num_attention_heads", config.get("n_heads"))
+    kv_heads = config.get("num_key_value_heads", config.get("n_kv_heads", heads))
+    head_dim = config.get("head_dim")
+    hidden = config.get("hidden_size", config.get("n_embd", config.get("dim")))
+    if not isinstance(head_dim, int) and isinstance(hidden, int) and isinstance(heads, int):
+        if heads > 0 and hidden % heads == 0:
+            head_dim = hidden // heads
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0
+               for v in (layers, heads, kv_heads, head_dim)):
+        return None
+    dtype = str(config.get("torch_dtype", config.get("dtype", ""))).lower()
+    # Los motores usan KV en bf16/fp16 aunque los pesos sean fp8/int8: contar
+    # 2 bytes por elemento es conservador (no subestima a la mitad).
+    element_bytes = 4 if dtype in ("float32", "fp32") else 2
+    kv_bytes = 2 * layers * kv_heads * head_dim * element_bytes
+    return max(1, int(math.ceil(kv_bytes / 1024)))
+
+
+def _repo_metadata(data):
+    card = data.get("cardData") if isinstance(data.get("cardData"), dict) else {}
+    license_id = card.get("license") or ""
+    if isinstance(license_id, list):
+        license_id = ", ".join(str(x) for x in license_id)
+    if license_id == "other" and card.get("license_name"):
+        license_id = str(card["license_name"])
+    license_id = str(license_id)[:120]
+    gated = data.get("gated") in (True, "auto", "manual")
+    return license_id, gated
+
+
+def _gated_note(gated):
+    return "Requiere token de Hugging Face (repo gated)." if gated else ""
+
+
+def _sibling_hash(item):
+    lfs = item.get("lfs")
+    if not isinstance(lfs, dict):
+        return ""
+    # La API real de HF usa lfs.sha256; algunos mocks/pruebas usan lfs.oid.
+    oid = lfs.get("sha256") or lfs.get("oid") or ""
+    return oid.lower() if isinstance(oid, str) and re.fullmatch(r"[0-9a-fA-F]{64}", oid) else ""
+
+
+def _gguf_results(repo, siblings, *, license_id="", gated=False):
     items = [i for i in siblings if _gguf_sibling(i)]
     groups = {}
     standalone = []
@@ -222,6 +675,34 @@ def _gguf_results(repo, siblings):
         else:
             standalone.append(item)
 
+    gated_note = _gated_note(gated)
+
+    def projection_for(filename):
+        """Elige mmproj por carpeta/coincidencia de tokens; limitacion: si hay
+        varios proyectores compatibles en la misma carpeta decide por tamano."""
+        candidates = [i for i in items if re.search("mmproj", i["rfilename"], re.I)]
+        if not candidates:
+            return "", 0.0
+        model_dir = filename.rsplit("/", 1)[0] if "/" in filename else ""
+        same_dir = [i for i in candidates
+                    if (i["rfilename"].rsplit("/", 1)[0] if "/" in i["rfilename"] else "") == model_dir]
+        pool = same_dir or candidates
+        tokens = {t.lower() for t in re.findall(r"[A-Za-z0-9]+", filename)
+                  if len(t) >= 3 and not t.isdigit()}
+        ranked = []
+        for item in pool:
+            name = item["rfilename"]
+            lowered = name.lower()
+            score = sum(1 for token in tokens if token in lowered)
+            ranked.append((-score, item["size"], name, item))
+        ranked.sort(key=lambda row: (row[0], row[1], row[2]))
+        chosen = ranked[0][3]
+        return chosen["rfilename"], chosen["size"] / 2**30
+
+    def base_note(note=""):
+        parts = [part for part in (note, gated_note) if part]
+        return " ".join(parts)
+
     results = []
     for (prefix, total), shards in groups.items():
         ordered = sorted(shards, key=lambda pair: pair[0])
@@ -230,12 +711,15 @@ def _gguf_results(repo, siblings):
             continue
         names = tuple(item["rfilename"] for _, item in ordered)
         size = sum(item["size"] for _, item in ordered)
+        kv, limit, kv_known = _gguf_profile(_gguf_metadata(repo, names[0]))
+        projection, projection_gib = projection_for(names[0])
         results.append(Model(prefix.rsplit("/", 1)[-1], repo, names[0], "Externo",
-                             size / 2**30, 256, 8192, files=names,
-                             download_gib=size / 2**30))
-
-    projection = next((i["rfilename"] for i in items
-                       if re.search("mmproj", i["rfilename"], re.I)), "")
+                             size / 2**30, kv, limit, files=names,
+                             projection=projection, vision=bool(projection),
+                             projection_gib=projection_gib,
+                             download_gib=size / 2**30,
+                             license=license_id, gated=gated, kv_known=kv_known,
+                             note=base_note()))
     if repo == ABIRAY_GSQ_REPO:
         # Esta publicacion entrega el backbone como 00001 y la tabla PLE
         # como ngram/*.gguf. llama-server acepta ese shard por --shard,
@@ -250,6 +734,9 @@ def _gguf_results(repo, siblings):
             match = re.search(r"-((?:IQ|Q)[A-Za-z0-9_]+)-00001-of-00002\.gguf$",
                               main["rfilename"], re.I)
             quant = match.group(1) if match else "GGUF"
+            kv, meta_limit, kv_known = _gguf_profile(_gguf_metadata(repo, main["rfilename"]))
+            limit = min(meta_limit, 131072)
+            projection, projection_gib = projection_for(main["rfilename"])
             for ngram in ngrams:
                 ngram_name = ngram["rfilename"]
                 ngram_quant = ngram_name.rsplit("/", 1)[-1].removesuffix(".gguf").rsplit("-", 1)[-1]
@@ -257,11 +744,13 @@ def _gguf_results(repo, siblings):
                 download = (main["size"] + ngram["size"]) / 2**30
                 results.append(Model(
                     f"{prefix.rsplit('/', 1)[-1]} · {ngram_quant} engram",
-                    repo, names[0], "Externo", main["size"] / 2**30, 256, 131072,
-                    projection=projection, params_total_b=35, params_active_b=3,
+                    repo, names[0], "Externo", main["size"] / 2**30, kv, limit,
+                    projection=projection, projection_gib=projection_gib,
+                    params_total_b=35, params_active_b=3,
                     quant_label=f"{quant} · GSQ-RCO uncensored/abliterated",
                     download_gib=download, files=names, vision=bool(projection),
-                    note="El shard ngram se carga en RAM; se pasa como shard adicional."))
+                    license=license_id, gated=gated, kv_known=kv_known,
+                    note=base_note("El shard ngram se carga en RAM; se pasa como shard adicional.")))
 
     for item in standalone:
         f = item["rfilename"]
@@ -269,14 +758,26 @@ def _gguf_results(repo, siblings):
         # independiente; ofrecerlo como tal descargaria solo una tabla PLE.
         if groups and f.startswith("ngram/"):
             continue
+        kv, meta_limit, kv_known = _gguf_profile(_gguf_metadata(repo, f))
+        projection, projection_gib = projection_for(f)
         if repo == ABIRAY_I1_REPO:
             quant = f.rsplit("-", 1)[-1].removesuffix(".gguf")
             results.append(Model(f[:-5], repo, f, "Externo", item["size"] / 2**30,
-                                 256, 131072, projection=projection,
-                                 params_total_b=35, params_active_b=3,
-                                 quant_label=quant, vision=bool(projection)))
+                                 kv, min(meta_limit, 131072), projection=projection,
+                                 projection_gib=projection_gib, params_total_b=35,
+                                 params_active_b=3, quant_label=quant,
+                                 vision=bool(projection),
+                                 download_gib=item["size"] / 2**30,
+                                 license=license_id, gated=gated, kv_known=kv_known,
+                                 note=base_note()))
         else:
-            results.append(Model(f[:-5], repo, f, "Externo", item["size"] / 2**30, 256, 8192))
+            results.append(Model(
+                f[:-5], repo, f, "Externo", item["size"] / 2**30, kv, meta_limit,
+                projection=projection, projection_gib=projection_gib,
+                vision=bool(projection),
+                download_gib=item["size"] / 2**30,
+                license=license_id, gated=gated, kv_known=kv_known,
+                note=base_note()))
     return results
 
 
@@ -288,36 +789,105 @@ def inspect_repo(repo, data):
     lo muestra incompatible y no se descarga nada.
     """
     siblings = [i for i in data.get("siblings", []) if isinstance(i, dict)]
-    results = _gguf_results(repo, siblings)
-    shards = [i for i in siblings if _safe_sibling(i)
-              and i["rfilename"].lower().endswith(".safetensors")]
+    license_id, gated = _repo_metadata(data)
+    results = _gguf_results(repo, siblings, license_id=license_id, gated=gated)
+    safe = [i for i in siblings if _safe_sibling(i)]
+    shards = [i for i in safe if i["rfilename"].lower().endswith(".safetensors")]
     if not shards:
         return results
-    names = {i["rfilename"].rsplit("/", 1)[-1] for i in siblings
-             if isinstance(i.get("rfilename"), str)}
-    needed = [i for i in siblings if _safe_sibling(i) and (
-        i["rfilename"].lower().endswith(".safetensors")
-        or i["rfilename"].rsplit("/", 1)[-1] in SAFE_CONFIG_FILES
-        or i["rfilename"].lower().endswith(".safetensors.index.json"))]
-    files = tuple(sorted(i["rfilename"] for i in needed))
-    download = sum(i["size"] for i in needed) / 2**30
-    weights = sum(i["size"] for i in shards) / 2**30
-    config = data.get("config") or {}
+    if repo == backends.NEMOCHONK_REPO:
+        return results + list(safetensors_catalog())
+    root_items = [i for i in safe if "/" not in i["rfilename"]]
+    root_names = {i["rfilename"] for i in root_items}
+    root_shards = [i for i in root_items
+                   if i["rfilename"].lower().endswith(".safetensors")]
+    size_by_name = {i["rfilename"]: i["size"] for i in root_shards}
+    index_items = [i for i in safe
+                   if i["rfilename"].lower().endswith(".safetensors.index.json")]
+    root_index_items = [i for i in index_items if "/" not in i["rfilename"]]
+    index_item = (sorted(root_index_items, key=lambda i: i["rfilename"])[0]
+                  if root_index_items else None)
+    problem_note = ""
+    chosen_index = None
+    selected = []
+    if index_items and index_item is None:
+        problem_note = ("El índice Safetensors está en una subcarpeta; el conjunto "
+                        "debe estar en la raíz del repositorio.")
+    elif index_item is not None:
+        index_name = index_item["rfilename"]
+        try:
+            index_doc = (data.get("safetensors_index")
+                         if isinstance(data.get("safetensors_index"), dict)
+                         else hf_file_json(repo, index_name))
+            weight_map = index_doc.get("weight_map") if isinstance(index_doc, dict) else None
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError("index sin weight_map")
+            shard_names = sorted(set(weight_map.values()))
+            if not all(isinstance(name, str) and _safe_model_filename(name)
+                       and name.lower().endswith(".safetensors") for name in shard_names):
+                raise ValueError("index con shard no válido")
+            if any("/" in name for name in shard_names):
+                problem_note = ("El índice Safetensors apunta a subcarpetas; el "
+                                "conjunto debe estar en la raíz del repositorio.")
+            else:
+                missing = [name for name in shard_names if name not in size_by_name]
+                if missing:
+                    problem_note = "Falta un shard listado en el índice Safetensors; el modelo no es instalable."
+            selected = shard_names
+            chosen_index = index_item
+        except Exception:
+            problem_note = "Índice Safetensors ausente o ilegible; no se puede validar el conjunto de shards."
+    elif len(root_shards) > 1:
+        problem_note = "Varios .safetensors sin índice; no se puede validar qué archivos forman el modelo."
+        selected = sorted(i["rfilename"] for i in root_shards)
+    elif len(root_shards) == 1:
+        selected = [root_shards[0]["rfilename"]]
+    elif shards:
+        problem_note = ("Los pesos Safetensors están en una subcarpeta; el conjunto "
+                        "debe estar en la raíz del repositorio.")
+
+    mistral_native = {"params.json", "tekken.json"} <= root_names
+    tokenizer_names = {"tokenizer.json", "tokenizer.model", "tokenizer_config.json",
+                       "tekken.json", "vocab.json"}
+    if not problem_note and not ({"config.json"} <= root_names or mistral_native):
+        problem_note = "Falta config.json en la raíz; no se puede validar el modelo Safetensors."
+    if not problem_note and not (tokenizer_names & root_names):
+        problem_note = "Falta el tokenizador en la raíz; no se puede validar el modelo Safetensors."
+
+    needed_map = {}
+    for item in root_items:
+        name = item["rfilename"]
+        if (name in selected or name in SAFE_CONFIG_FILES
+                or (chosen_index is not None and name == chosen_index["rfilename"])):
+            needed_map[name] = item
+    files = tuple(sorted(needed_map))
+    download = sum(needed_map[name]["size"] for name in files) / 2**30
+    weights = sum(size_by_name.get(name, 0) for name in selected) / 2**30
+    config = dict(data.get("config") or {}) if isinstance(data.get("config"), dict) else {}
     architecture = ""
     model_type = str(config.get("model_type") or "")
     archs = config.get("architectures") or []
     if archs:
         architecture = str(archs[0])
-    if not architecture and "config.json" in names:
+    raw_config = None
+    offline = bool(os.environ.get("BRIDGE_OFFLINE"))
+    if "config.json" in root_names and (not architecture or (
+            not offline and kv_kib_from_config(config) is None)):
         try:
-            raw = hf_file_json(repo, "config.json")
-            model_type = model_type or str(raw.get("model_type") or "")
-            architecture = str((raw.get("architectures") or [""])[0])
-            if raw.get("auto_map"):
-                architecture = architecture or "auto_map"
+            raw_config = hf_file_json(repo, "config.json")
         except Exception:
-            pass
-    mistral_native = {"params.json", "tekken.json"} <= names
+            raw_config = None
+    if isinstance(raw_config, dict):
+        merged = dict(raw_config)
+        for key, value in config.items():
+            if value not in (None, "", [], {}):
+                merged[key] = value
+        config = merged
+        model_type = model_type or str(config.get("model_type") or "")
+        if not architecture:
+            architecture = str((config.get("architectures") or [""])[0])
+        if config.get("auto_map"):
+            architecture = architecture or "auto_map"
     if mistral_native:
         architecture = architecture or "MistralNative"
     backend, reason = backends.choose_backend(
@@ -325,7 +895,10 @@ def inspect_repo(repo, data):
     if config.get("auto_map") or architecture == "auto_map":
         backend, reason = "", "remote-code"
     note = ""
-    if not backend:
+    if problem_note:
+        backend = ""
+        note = problem_note
+    elif not backend:
         note = ("Arquitectura no verificada para vLLM; no se simula soporte."
                 if reason == "unknown-architecture" else
                 "Exige codigo remoto (auto_map/trust_remote_code); rechazado por seguridad."
@@ -334,16 +907,28 @@ def inspect_repo(repo, data):
     limit = 32768
     for key in ("max_position_embeddings", "max_model_len", "n_ctx"):
         value = config.get(key)
-        if isinstance(value, int) and 4096 <= value <= 2097152:
+        if isinstance(value, int) and not isinstance(value, bool) and 4096 <= value <= 2097152:
             limit = value
             break
-    if repo == backends.NEMOCHONK_REPO:
-        return results + list(safetensors_catalog())
+    kv = kv_kib_from_config(config)
+    kv_known = kv is not None
+    if kv is None:
+        kv = UNKNOWN_KV_KIB
+    if gated:
+        note = (note + " " if note else "") + _gated_note(gated)
+    vision = bool(
+        config.get("vision_config")
+        or any(tag in (architecture or "").lower()
+               for tag in ("vl", "vision", "pixtral", "conditionalgeneration"))
+        or bool({"preprocessor_config.json", "processor_config.json"} & root_names))
+    sizes = tuple(int(needed_map[name]["size"]) for name in files)
+    hashes = tuple(_sibling_hash(needed_map[name]) for name in files)
     results.append(Model(
         repo.split("/")[1], repo, files[0] if files else "", "Externo",
-        round(weights, 2), 128, limit, format="safetensors", backend=backend,
+        round(weights, 2), kv, limit, format="safetensors", backend=backend,
         architecture=architecture or model_type, download_gib=round(download, 2),
-        files=files, note=note))
+        files=files, note=note, license=license_id, gated=gated,
+        vision=vision, kv_known=kv_known, file_sizes=sizes, file_hashes=hashes))
     return results
 
 
@@ -377,18 +962,19 @@ def search(query):
             # sin necesidad de adivinar el propietario desde el nombre.
             for candidate in (ABIRAY_GSQ_REPO, ABIRAY_I1_REPO):
                 data = hf_json("/" + candidate + "?blobs=true")
-                if data.get("private") or data.get("gated"):
+                if data.get("private"):
                     continue
                 if any(isinstance(i, dict) and i.get("rfilename") == repo
                        for i in data.get("siblings", [])):
                     results = inspect_repo(candidate, data)
                     return [m for m in results if m.file == repo or repo in m.files]
         hits = hf_json("?limit=18&search=" + quote(repo))
-        return [r["id"] for r in hits if not r.get("private") and not r.get("gated")]
+        return [r["id"] for r in hits
+                if isinstance(r, dict) and r.get("id") and not r.get("private")]
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or ".." in repo:
         raise ValueError("Repositorio no válido")
     data = hf_json("/" + repo + "?blobs=true")
-    if data.get("private") or data.get("gated"):
+    if data.get("private"):
         return []
     results = inspect_repo(repo, data)
     if filename:
