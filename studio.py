@@ -92,16 +92,17 @@ def catalog_head_check(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
     if rows is None:
         return {"missing": [], "unverified": [], "checked": False, "source": str(source)}
     checks = []
+    def split_files(value):
+        return [part.strip() for part in str(value or "").split(",") if part.strip()]
     for row in rows if isinstance(rows, list) else []:
         try:
             _name, repo, _kind, _q4, _q6, _kv, _limit, *extras = row
             projection = extras[0] if extras and extras[0] else ""
             model_file = (extras[1] if len(extras) > 1 and extras[1]
                           else repo.split("/")[1].removesuffix("-GGUF") + "-Q4_K_M.gguf")
-            for filename in (model_file, projection):
-                if filename:
-                    checks.append((repo, filename,
-                                   f"https://huggingface.co/{repo}/resolve/main/{filename}"))
+            for filename in split_files(model_file) + split_files(projection):
+                checks.append((repo, filename,
+                               f"https://huggingface.co/{repo}/resolve/main/{filename}"))
         except (ValueError, TypeError, IndexError):
             continue
     check = head or (lambda url: _catalog_head_status(url, timeout=timeout))

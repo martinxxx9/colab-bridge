@@ -337,15 +337,47 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         env=env,
         **popen_kwargs,
     )
+    output_parts = []
+    output_size = [0]
+    output_lock = threading.Lock()
+
+    def drain():
+        stream = proc.stdout
+        try:
+            while stream is not None:
+                try:
+                    data = os.read(stream.fileno(), 4096)
+                except Exception:
+                    break
+                if not data:
+                    break
+                text = data.decode("utf-8", "replace")
+                with output_lock:
+                    output_parts.append(text)
+                    output_size[0] += len(text)
+                    while output_size[0] > 32768 and len(output_parts) > 1:
+                        output_size[0] -= len(output_parts.pop(0))
+                    while output_size[0] > 32768 and output_parts:
+                        excess = output_size[0] - 32768
+                        output_parts[0] = output_parts[0][excess:]
+                        output_size[0] = 32768
+        except Exception:
+            pass
+        finally:
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    drain_thread = threading.Thread(target=drain, daemon=True)
+    drain_thread.start()
     try:
         try:
-            proc.stdin.write(json.dumps(payload))
+            proc.stdin.write(json.dumps(payload).encode("utf-8"))
             proc.stdin.close()
         except Exception:
             pass
@@ -378,10 +410,9 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
                 progress(now, current, started)
         if failure is not None:
             _terminate_process_tree(proc)
-        try:
-            out, _ = proc.communicate(timeout=5)
-        except Exception:
-            out = ""
+        drain_thread.join(timeout=2)
+        with output_lock:
+            out = "".join(output_parts)
         if failure is not None:
             raise RuntimeError(failure)
         if proc.returncode != 0:

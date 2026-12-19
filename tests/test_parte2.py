@@ -59,6 +59,31 @@ class TestCatalog(unittest.TestCase):
         self.assertTrue(any("ggml-org" not in url for url in seen))
 
     @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
+    def test_head_splits_shard_lists_by_comma(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        row = ["Sharded", "org/sharded-GGUF", "General", 1.0, 2.0, 48, 4096,
+               "mm1.gguf, mm2.gguf", "shard1.gguf, shard2.gguf", "Q4_K_M"]
+        path = tmp / "catalog.json"
+        path.write_text(json.dumps([row]), encoding="utf-8")
+        seen = []
+        def all_ok(url):
+            seen.append(url)
+            return 200
+        report = studio.catalog_head_check(path, head=all_ok)
+        self.assertEqual(report["missing"], [])
+        self.assertEqual(report["unverified"], [])
+        self.assertEqual(len(seen), 4)
+        self.assertTrue(all("," not in url.rsplit("/", 1)[-1] for url in seen))
+        self.assertTrue(any(url.endswith("/shard1.gguf") for url in seen))
+        self.assertTrue(any(url.endswith("/shard2.gguf") for url in seen))
+        def one_missing(url):
+            return 404 if url.endswith("/shard2.gguf") else 200
+        report = studio.catalog_head_check(path, head=one_missing)
+        self.assertEqual(len(report["missing"]), 1)
+        self.assertEqual(report["missing"][0][1], "shard2.gguf")
+        self.assertEqual(report["unverified"], [])
+
+    @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
     def test_head_auth_or_network_errors_are_unverified_not_missing(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         rows = json.loads((ROOT / "catalog.json").read_text(encoding="utf-8-sig"))
@@ -222,6 +247,19 @@ class TestDownloadWatchdog(unittest.TestCase):
         time.sleep(0.4)
         self.assertEqual(progress_file.stat().st_size, size_after)
         self.assertFalse(marker.exists())
+
+    def test_worker_stdout_is_drained_without_blocking(self):
+        agent = load_agent_module()
+        worker = "import sys; sys.stdout.write('x' * 200000); sys.stdout.flush()\n"
+        with mock.patch.object(agent, "HF_STALL_TIMEOUT", 2.0), \
+                mock.patch.object(agent, "HF_DOWNLOAD_DEADLINE", 5.0):
+            started = time.monotonic()
+            out = agent._run_hf_download_worker(
+                "modelo", {"mode": "snapshot"}, lambda: 100,
+                interval=0.05, worker_code=worker)
+            self.assertLess(time.monotonic() - started, 2.0)
+        self.assertLessEqual(len(out), 32768)
+        self.assertTrue(out.endswith("x"))
 
     def test_safetensors_stall_propagates_to_ensure_safetensors(self):
         agent = load_agent_module()
