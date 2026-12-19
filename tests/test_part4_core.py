@@ -335,7 +335,13 @@ class AgentContractTests(unittest.TestCase):
                 return proc
 
             with mock.patch.object(agent.subprocess, "Popen", side_effect=fake_popen) as popen, \
+                    mock.patch.object(agent, "ensure_cloudflared_bin",
+                                      return_value=agent.CLOUDFLARED_BIN), \
+                    mock.patch.object(agent, "start_log_pump"), \
+                    mock.patch.object(agent, "reap_async"), \
                     mock.patch.object(agent, "pid_alive", return_value=True), \
+                    mock.patch.object(agent, "process_identity",
+                                      return_value={"starttime": "1", "cmdline": "cloudflared"}), \
                     mock.patch.object(agent.time, "sleep"):
                 result = agent.action_cloudflared({})
             self.assertEqual(result["tunnel_url"], "https://demo.trycloudflare.com")
@@ -346,6 +352,7 @@ class AgentContractTests(unittest.TestCase):
             self.assertEqual(state["tunnel_url"], "https://demo.trycloudflare.com")
             # Reutiliza un tunel cloudflared sano.
             with mock.patch.object(agent, "pid_alive", return_value=True), \
+                    mock.patch.object(agent, "pid_matches", return_value=True), \
                     mock.patch.object(agent, "_url_works", return_value=True):
                 again = agent.action_cloudflared({})
             self.assertTrue(again["reused"])
@@ -384,7 +391,7 @@ class AgentContractTests(unittest.TestCase):
             params = {"action": "bootstrap", "format": "gguf", "repo": "org/model",
                       "model_file": "m.gguf", "mmproj_file": "", "alias": "alias",
                       "context": 0, "context_limit": 32768, "output": 8192,
-                      "port": 8090, "api_key": "k", "llama_tag": "test",
+                      "port": 8090, "api_key": "k", "llama_tag": "b13335",
                       "temperature": 0.7, "top_p": 0.8, "top_k": 20,
                       "reasoning": True, "reasoning_parser": "qwen3"}
             proc = mock.Mock(pid=4321)
@@ -448,7 +455,7 @@ class AgentContractTests(unittest.TestCase):
             params = {"action": "bootstrap", "format": "gguf", "repo": "org/unknown-GGUF",
                       "model_file": "unknown.gguf", "mmproj_file": "", "alias": "alias",
                       "context": 0, "output": 16384, "port": 8090, "api_key": "k",
-                      "llama_tag": "test"}  # sin context_limit: externo desconocido
+                      "llama_tag": "b13335"}  # sin context_limit: externo desconocido
             proc = mock.Mock(pid=4444)
             with mock.patch.object(agent, "detect_gpu", return_value=gpu), \
                     mock.patch.object(agent, "ensure_llama", return_value=(base / "llama-server", base, {})), \
@@ -614,23 +621,30 @@ class CriticalPathTests(unittest.TestCase):
         with mock.patch.object(cli, "pid_alive", return_value=True), \
                 mock.patch.object(cli.os, "name", "nt"), \
                 mock.patch.object(cli, "run_capture") as run:
-            run.return_value = SimpleNamespace(stdout='"ssh.exe","321","Console","1","1 K"\n')
+            run.return_value = SimpleNamespace(
+                returncode=0,
+                stdout="ssh.exe\nssh -N colab-runtime --proxy-mode\n2026-01-01T00:00:00Z\n")
             self.assertTrue(cli._is_ssh_pid(321))
-            run.return_value = SimpleNamespace(stdout='"python.exe","321","Console","1","1 K"\n')
+            run.return_value = SimpleNamespace(
+                returncode=0,
+                stdout="python.exe\npython colab-runtime --proxy-mode\n2026-01-01T00:00:00Z\n")
             self.assertFalse(cli._is_ssh_pid(321))
         with mock.patch.object(cli, "pid_alive", return_value=True), \
                 mock.patch.object(cli.os, "name", "posix"), \
                 mock.patch.object(cli.sys, "platform", "linux"), \
-                mock.patch.object(cli.Path, "read_bytes", return_value=b"ssh -N colab-runtime"):
+                mock.patch.object(cli.Path, "read_bytes",
+                                  return_value=b"ssh\x00-N\x00colab-runtime\x00--proxy-mode\x00"):
             self.assertTrue(cli._is_ssh_pid(321))
 
     def test_kill_process_tree_escalates_after_grace(self):
+        ticks = iter([0.0, 0.5, 2.0, 2.5, 3.0, 6.0])
         with mock.patch.object(cli.os, "name", "posix"), \
                 mock.patch.object(cli.signal, "SIGKILL", 9, create=True), \
+                mock.patch.object(cli.os, "getpgid", create=True, return_value=4321), \
                 mock.patch.object(cli.os, "killpg", create=True) as killpg, \
                 mock.patch.object(cli.os, "kill", create=True) as kill, \
                 mock.patch.object(cli, "pid_alive", return_value=True), \
-                mock.patch.object(cli.time, "time", side_effect=[0, 0, 10]), \
+                mock.patch.object(cli.time, "monotonic", side_effect=lambda: next(ticks, 100.0)), \
                 mock.patch.object(cli.time, "sleep"):
             cli.kill_process_tree(4321, grace=1)
         signals = [call.args[1] for call in killpg.call_args_list]
@@ -646,8 +660,12 @@ class CriticalPathTests(unittest.TestCase):
             not_ok = {"ok": False}
             ok = {"ok": True}
             with mock.patch.object(cli, "check_endpoint", side_effect=[not_ok, ok]), \
+                    mock.patch.object(cli, "TUNNEL_RETRY_ATTEMPTS", 1), \
                     mock.patch.object(cli, "port_in_use", return_value=False), \
                     mock.patch.object(cli, "_ssh_exe", return_value="ssh"), \
+                    mock.patch.object(cli, "_kill_orphan_proxies"), \
+                    mock.patch.object(cli, "_local_process_identity",
+                                      return_value={"starttime": None, "cmdline": ""}), \
                     mock.patch.object(cli, "venv_python", return_value=Path("python")), \
                     mock.patch.object(cli, "save_state") as save, \
                     mock.patch.object(cli.subprocess, "Popen", return_value=fake_proc) as popen, \

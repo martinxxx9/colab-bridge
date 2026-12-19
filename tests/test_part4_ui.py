@@ -390,10 +390,10 @@ class Part4DesktopTests(unittest.TestCase):
         with patch.object(studio.bridge, "sync_catalog", return_value=7):
             w.sync(False)
             deadline = time.monotonic() + 3
-            while "catalog-manual" in w.tasks and time.monotonic() < deadline:
+            while "catalog" in w.tasks and time.monotonic() < deadline:
                 self.app.processEvents()
                 time.sleep(0.01)
-        self.assertNotIn("catalog-manual", w.tasks)
+        self.assertNotIn("catalog", w.tasks)
         self.assertIn("7", w.hint.text())
 
     def test_corrupt_ini_warns_and_future_wait_falls_back(self):

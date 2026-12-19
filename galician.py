@@ -260,4 +260,11 @@ TEXT = {
     'Retry': 'Reintentar',
     'Loading…': 'Cargando…',
     'Loading saved state…': 'Cargando estado gardado…',
+    'La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo.': 'A operación fallou e non hai ningunha VM activa en Colab. Corrixe o problema e téntao de novo.',
+    'Cerca del límite de sesión de Colab': 'Perto do límite de sesión de Colab',
+    'Llavero no disponible: la sesión anterior no se pudo recuperar automáticamente.': 'Chaveiro non dispoñible: a sesión anterior non se puido recuperar automaticamente.',
+    'La VM de Colab ya no está activa. Vuelve a buscar una GPU.': 'A VM de Colab xa non está activa. Volve buscar unha GPU.',
+    'No se pudo leer la clave de API del llavero. Desbloquéalo y vuelve a abrir.': 'Non se puido ler a chave de API do chaveiro. Desbloquéao e volve abrir.',
+    'Algunos archivos del catálogo devuelven 404. Actualiza el catálogo o elige otro modelo.': 'Algúns ficheiros do catálogo devolven 404. Actualiza o catálogo ou escolle outro modelo.',
+    'No se pudieron verificar algunos archivos del catálogo (red o acceso). Inténtalo más tarde.': 'Non se puideron verificar algúns ficheiros do catálogo (rede ou acceso). Téntao máis tarde.',
 }

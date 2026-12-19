@@ -109,10 +109,22 @@ class Launcher {
     static int Main() {
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string py = Path.Combine(root, @"runtime\pythonw.exe");
+        bool smoke = Environment.GetEnvironmentVariable("COLAB_BRIDGE_SMOKE") == "1";
         try {
             if (!File.Exists(py) || !File.Exists(Path.Combine(root, "studio.py"))) {
+                if (smoke) return 1;
                 ShowError("Extrae todo el ZIP antes de abrir Colab Bridge.", false);
                 return 1;
+            }
+            if (smoke) {
+                // Modo de verificacion del ZIP: arranca python y propaga su codigo.
+                string smokeArgs = "-B -c \"import studio, colab_t3; assert colab_t3.PORTABLE\"";
+                var smokeProc = Process.Start(new ProcessStartInfo(py, smokeArgs) {
+                    WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true
+                });
+                if (smokeProc == null || !smokeProc.WaitForExit(120000))
+                    return 2;
+                return smokeProc.ExitCode;
             }
             logPath = SetupLog();
             WriteLog("Iniciando Colab Bridge desde " + root);
@@ -156,6 +168,7 @@ class Launcher {
             try { child.CancelErrorRead(); } catch (Exception) { }
             return 0;
         } catch (Exception error) {
+            if (smoke) return 3;
             WriteLog("Error del lanzador: " + error.ToString());
             ShowError(error.Message, true);
             return 1;

@@ -1,4 +1,7 @@
+import contextlib
 import importlib.util
+import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,6 +50,8 @@ class BackendRegistryTests(unittest.TestCase):
         # 58.94 GiB de pesos totales aunque solo active 6.7B por token.
         self.assertGreater(model.memory(4096), 58.94)
         self.assertLess(model.memory(4096), 70)
+        self.assertGreater(model.memory(4096, vision=True), model.memory(4096))
+        self.assertEqual(model.license, "mistral-5-ecosystem-open-weight-license")
         self.assertEqual(model.context(79.6), 524288)  # H100: no 1M a la fuerza
         self.assertEqual(model.context(140), 1048576)  # H200
 
@@ -177,6 +182,9 @@ class SearchTests(unittest.TestCase):
         ])
         data["config"] = {"architectures": ["Qwen3ForCausalLM"],
                           "model_type": "qwen3", "max_position_embeddings": 131072}
+        data["safetensors_index"] = {"weight_map": {
+            "a": "model-00001-of-00002.safetensors",
+            "b": "model-00002-of-00002.safetensors"}}
         with patch.object(models, "hf_json", return_value=data):
             results = models.search("org/qwen3")
         self.assertEqual(len(results), 1)
@@ -186,6 +194,130 @@ class SearchTests(unittest.TestCase):
         self.assertAlmostEqual(model.size, 8.0, places=1)
         self.assertNotIn("modeling_evil.py", model.files)
         self.assertNotIn("README.md", model.files)
+        self.assertEqual(len(model.file_sizes), len(model.files))
+        self.assertTrue(all(size > 0 for size in model.file_sizes))
+        index = model.files.index("model.safetensors.index.json")
+        self.assertEqual(model.file_sizes[index], 10000)
+        # El config.json se pide para derivar KV/arquitectura si falta.
+        self.assertEqual(model.kv_known, False)  # offline sin config.json completo
+        self.assertEqual(model.kv, models.UNKNOWN_KV_KIB)
+
+    def test_safetensors_index_excludes_variants_and_rejects_missing_shards(self):
+        siblings = [
+            {"rfilename": "model-00001-of-00002.safetensors", "size": 4 * 2**30,
+             "lfs": {"sha256": "a" * 64}},
+            {"rfilename": "model-00002-of-00002.safetensors", "size": 4 * 2**30,
+             "lfs": {"sha256": "b" * 64}},
+            {"rfilename": "model-fp16.safetensors", "size": 16 * 2**30},
+            {"rfilename": "lora/adapter.safetensors", "size": 2**30},
+            {"rfilename": "model.safetensors.index.json", "size": 1000},
+            {"rfilename": "config.json", "size": 1000},
+            {"rfilename": "tokenizer.json", "size": 2000},
+        ]
+        data = {"siblings": siblings,
+                "safetensors_index": {"weight_map": {
+                    "a": "model-00001-of-00002.safetensors",
+                    "b": "model-00002-of-00002.safetensors"}},
+                "config": {"architectures": ["Qwen3ForCausalLM"],
+                           "model_type": "qwen3", "max_position_embeddings": 131072,
+                           "num_hidden_layers": 36, "num_attention_heads": 32,
+                           "num_key_value_heads": 8, "head_dim": 128}}
+        with patch.object(models, "hf_json", return_value=data):
+            model = models.search("org/qwen3")[0]
+        self.assertEqual(model.backend, "vllm")
+        self.assertEqual(model.files, (
+            "config.json", "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors", "model.safetensors.index.json",
+            "tokenizer.json"))
+        self.assertNotIn("model-fp16.safetensors", model.files)
+        self.assertNotIn("lora/adapter.safetensors", model.files)
+        self.assertEqual(model.kv, 144)
+        self.assertTrue(model.kv_known)
+        self.assertEqual(model.file_hashes[model.files.index("model-00001-of-00002.safetensors")],
+                         "a" * 64)
+        # Un shard ausente lo marca incompatible, nunca instalable.
+        broken = {"siblings": siblings[:1] + siblings[2:],
+                  "safetensors_index": data["safetensors_index"],
+                  "config": data["config"]}
+        with patch.object(models, "hf_json", return_value=broken):
+            bad = models.search("org/qwen3")[0]
+        self.assertEqual(bad.backend, "")
+        self.assertIn("shard", bad.note.lower())
+        args = cli.build_parser().parse_args(model.args(131072, False))
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["model_sizes"], list(model.file_sizes))
+        self.assertEqual(opts["model_hashes"], list(model.file_hashes))
+        # Sin indice y con varios safetensors no se adivina el conjunto.
+        ambiguous = {"siblings": [siblings[0], siblings[2], siblings[5], siblings[6]],
+                     "config": data["config"]}
+        with patch.object(models, "hf_json", return_value=ambiguous):
+            self.assertEqual(models.search("org/qwen3")[0].backend, "")
+
+    def test_safetensors_index_downloaded_from_hf_and_subfolders_rejected(self):
+        siblings = [
+            {"rfilename": "model-00001-of-00002.safetensors", "size": 4 * 2**30},
+            {"rfilename": "model-00002-of-00002.safetensors", "size": 4 * 2**30},
+            {"rfilename": "model.safetensors.index.json", "size": 1000},
+            {"rfilename": "config.json", "size": 1000},
+            {"rfilename": "tokenizer.json", "size": 2000},
+        ]
+        index = {"weight_map": {"a": "model-00001-of-00002.safetensors",
+                                "b": "model-00002-of-00002.safetensors"}}
+        config = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+                  "max_position_embeddings": 131072, "num_hidden_layers": 36,
+                  "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128}
+        # Camino real de produccion: el indice se descarga con hf_file_json.
+        with patch.object(models, "hf_json", return_value={
+                "siblings": siblings, "config": config}), \
+                patch.object(models, "hf_file_json", return_value=index) as fetch:
+            model = models.search("org/qwen3")[0]
+        fetch.assert_called_once_with("org/qwen3", "model.safetensors.index.json")
+        self.assertEqual(model.backend, "vllm")
+        self.assertEqual(model.kv, 144)
+        # Indice en subcarpeta o shards en subcarpeta: incompatible con nota clara.
+        nested_index = [dict(item, rfilename="variant/" + item["rfilename"])
+                        for item in siblings]
+        with patch.object(models, "hf_json", return_value={
+                "siblings": nested_index, "config": config}), \
+                patch.object(models, "hf_file_json") as fetch:
+            bad = models.search("org/qwen3")[0]
+            fetch.assert_not_called()
+        self.assertEqual(bad.backend, "")
+        self.assertIn("subcarpeta", bad.note.lower())
+        bad_index = {"weight_map": {"a": "variant/model-00001-of-00002.safetensors"}}
+        with patch.object(models, "hf_json", return_value={
+                "siblings": siblings, "config": config}), \
+                patch.object(models, "hf_file_json", return_value=bad_index):
+            bad2 = models.search("org/qwen3")[0]
+        self.assertEqual(bad2.backend, "")
+        self.assertIn("subcarpeta", bad2.note.lower())
+        # Config/tokenizer de otra variante en subcarpeta no cuentan como raiz.
+        mixed = [
+            {"rfilename": "model.safetensors", "size": 2 * 2**30},
+            {"rfilename": "variant/config.json", "size": 1000},
+            {"rfilename": "variant/tokenizer.json", "size": 2000},
+        ]
+        with patch.object(models, "hf_json", return_value={
+                "siblings": mixed, "config": {}}):
+            bad3 = models.search("org/mixed")[0]
+        self.assertEqual(bad3.backend, "")
+        self.assertIn("raíz", bad3.note.lower())
+        self.assertFalse(any("/" in f for f in bad3.files))
+
+    def test_safetensors_requires_config_and_tokenizer(self):
+        base = [{"rfilename": "model.safetensors", "size": 2 * 2**30}]
+        config = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}
+        with patch.object(models, "hf_json", return_value={
+                "siblings": base, "config": config}):
+            model = models.search("org/noconfig")[0]
+        self.assertEqual(model.backend, "")
+        self.assertIn("config", model.note.lower())
+        with patch.object(models, "hf_json", return_value={
+                "siblings": base + [{"rfilename": "config.json", "size": 100}],
+                "config": config}):
+            model = models.search("org/notokenizer")[0]
+        self.assertEqual(model.backend, "")
+        self.assertIn("tokenizador", model.note.lower())
 
     def test_search_mistral_native(self):
         data = self.siblings([
@@ -198,7 +330,8 @@ class SearchTests(unittest.TestCase):
         self.assertIn("tekken.json", model.files)
 
     def test_search_unknown_architecture_is_incompatible(self):
-        data = self.siblings([("model.safetensors", 2**31), ("config.json", 100)])
+        data = self.siblings([("model.safetensors", 2**31), ("config.json", 100),
+                              ("tokenizer.json", 2000)])
         data["config"] = {"architectures": ["InventadaForCausalLM"]}
         with patch.object(models, "hf_json", return_value=data):
             model = models.search("org/rara")[0]
@@ -227,6 +360,10 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(opts["mmproj_file"], "")
         self.assertTrue(opts["vision"])
         self.assertEqual(len(opts["model_files"]), 7)
+        self.assertEqual(len(opts["model_sizes"]), 7)
+        self.assertEqual(opts["model_sizes"][0], 19998636842)
+        self.assertEqual(len(opts["model_hashes"]), 7)
+        self.assertEqual(len(opts["model_hashes"][0]), 64)
 
 
 class RemoteAgentTests(unittest.TestCase):
@@ -290,6 +427,36 @@ class RemoteAgentTests(unittest.TestCase):
             hub.snapshot_download.assert_called_once()
             with self.assertRaises(RuntimeError):
                 agent.ensure_safetensors("org/model", ["evil.py"], 0)
+            # Cache remota: valida tamano exacto y SHA-256 (LFS OID) antes de reutilizar.
+            sizes = [2 * 1024 * 1024, 10, 10]
+            hashes = ["", __import__("hashlib").sha256(b"x" * 10).hexdigest(), ""]
+            self.assertTrue(agent.safetensors_cached(folder, files, sizes, hashes))
+            self.assertFalse(agent.safetensors_cached(folder, files, [2 * 1024 * 1024 + 1, 10, 10], hashes))
+            self.assertFalse(agent.safetensors_cached(folder, files, sizes,
+                                                      ["", "0" * 64, ""]))
+            (folder / "config.json").write_bytes(b"brokendata")
+            self.assertFalse(agent.safetensors_cached(folder, files, sizes, hashes))
+
+    def test_ensure_safetensors_rejects_wrong_hash_after_download(self):
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.MODELS = Path(tmp)
+            agent.WORK = Path(tmp) / "work"
+            hub = Mock()
+            def fake_snapshot(repo_id, local_dir, allow_patterns):
+                path = Path(local_dir) / "a.safetensors"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"x" * (2 * 1024 * 1024))
+            hub.snapshot_download.side_effect = fake_snapshot
+            agent.ensure_hf_hub = lambda: hub
+            with self.assertRaises(RuntimeError):
+                agent.ensure_safetensors("org/model", ["a.safetensors"], 0.01,
+                                         [2 * 1024 * 1024], ["0" * 64])
+            (Path(tmp) / "org" / "model" / "a.safetensors").unlink()
+            agent.ensure_safetensors("org/model", ["a.safetensors"], 0.01,
+                                     [2 * 1024 * 1024],
+                                     [__import__("hashlib").sha256(b"x" * (2 * 1024 * 1024)).hexdigest()])
+            self.assertEqual(hub.snapshot_download.call_count, 2)
 
     def test_download_error_propagates_for_resume(self):
         agent = load_agent()
@@ -298,8 +465,28 @@ class RemoteAgentTests(unittest.TestCase):
             hub = Mock()
             hub.snapshot_download.side_effect = ConnectionError("red caida")
             agent.ensure_hf_hub = lambda: hub
-            with self.assertRaises(ConnectionError):
-                agent.ensure_safetensors("org/model", ["a.safetensors"], 1)
+            with patch.object(agent, "_run_hf_download_worker", side_effect=ConnectionError("red caida")):
+                with self.assertRaises(ConnectionError):
+                    agent.ensure_safetensors("org/model", ["a.safetensors"], 1)
+
+    def test_hf_token_from_env_is_passed_without_logging(self):
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.MODELS = Path(tmp)
+            hub = Mock()
+            def fake_snapshot(repo_id, local_dir, allow_patterns, **kwargs):
+                for name in allow_patterns:
+                    path = Path(local_dir) / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"x" * (2 * 1024 * 1024))
+            hub.snapshot_download.side_effect = fake_snapshot
+            agent.ensure_hf_hub = lambda: hub
+            with patch.dict(os.environ, {"HF_TOKEN": "hf_secreto12345"}):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    agent.ensure_safetensors("org/gated", ["a.safetensors"], 0.01)
+            self.assertEqual(hub.snapshot_download.call_args.kwargs["token"], "hf_secreto12345")
+            self.assertNotIn("hf_secreto12345", output.getvalue())
 
     def test_gguf_command_passes_additional_shards(self):
         cmd = self.agent.gguf_command(
@@ -315,6 +502,31 @@ class RemoteAgentTests(unittest.TestCase):
         uncensored = {"model_file": "Qwen4-35B-A3B-Uncensored-i1-IQ3_M.gguf",
                       "context": 4096}
         self.assertEqual(self.agent.resolve_context(uncensored, {"vram_mib": 16384}), 4096)
+
+    def test_mmproj_is_not_treated_as_shard(self):
+        cfg = {"model_file": "main-Q4_K_M-00001-of-00002.gguf",
+               "model_files": ["main-Q4_K_M-00001-of-00002.gguf",
+                               "main-Q4_K_M-00002-of-00002.gguf"],
+               "mmproj_file": "mmproj-BF16.gguf"}
+        gguf_files = self.agent.gguf_files_for(cfg)
+        disk_files = self.agent.disk_files_for(cfg)
+        self.assertNotIn("mmproj-BF16.gguf", gguf_files)
+        self.assertIn("mmproj-BF16.gguf", disk_files)
+        model_paths = ["/models/" + name for name in gguf_files]
+        mmproj = "/models/mmproj-BF16.gguf"
+        cmd = self.agent.gguf_command("llama-server", model_paths, mmproj,
+                                      8192, 8090, "k", "m")
+        shard_values = [cmd[i + 1] for i, value in enumerate(cmd) if value == "--shard"]
+        self.assertEqual(shard_values, ["/models/main-Q4_K_M-00002-of-00002.gguf"])
+        self.assertNotIn(mmproj, shard_values)
+        self.assertEqual(cmd[cmd.index("--mmproj") + 1], mmproj)
+
+    def test_engine_env_strips_hf_token(self):
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_secreto12345", "OTRA": "1"}):
+            env = self.agent.engine_env()
+        self.assertNotIn("HF_TOKEN", env)
+        self.assertNotIn("HUGGING_FACE_HUB_TOKEN", env)
+        self.assertEqual(env.get("OTRA"), "1")
 
     def test_expected_config_gguf_unchanged_safetensors_extended(self):
         gguf = {"repo": "o/m", "alias": "m", "model_file": "f.gguf",
