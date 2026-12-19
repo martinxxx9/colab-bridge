@@ -13,6 +13,7 @@ solo cuando el modelo elegido los necesita. Nunca trust_remote_code.
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -73,6 +74,18 @@ SAFE_REPO_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 SAFE_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SAFE_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+MAX_CONTEXT_TOKENS = 1048576
+MAX_OUTPUT_TOKENS = 1048576
+BACKEND_FORMATS = {
+    "llamacpp": "gguf",
+    "vllm": "safetensors",
+    "vllm-mistral-fork": "safetensors",
+}
+REASONING_PARSERS = frozenset({
+    "deepseek_r1", "deepseek_v3", "ernie45", "glm45", "granite",
+    "hunyuan_a13b", "minimax_m2", "mistral", "openai_gptoss", "qwen3",
+    "seed_oss", "step3", "step3p5",
+})
 
 CUDA_FLAVOR = "ubuntu-cuda-12.8-x64"
 CLOUDFLARED_VERSION = "2026.12.2"
@@ -1853,7 +1866,10 @@ def reasoning_parser_for(backend, architecture="", model_type="", requested="", 
     if backend == "vllm-mistral-fork":
         return "mistral"
     if requested:
-        return str(requested)
+        parser = str(requested)
+        if parser not in REASONING_PARSERS:
+            raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
+        return parser
     # La arquitectura sola no decide: DeepSeek-V3, GLM-4 o Qwen3-Instruct no
     # razonan. Solo se infiere de marcadores explicitos de variante.
     text = f"{architecture} {model_type} {repo}".lower()
@@ -1902,10 +1918,29 @@ def tool_call_parser_for(architecture="", model_type="", repo=""):
 
 def _sampling_values(values):
     result = {}
-    for key in ("temperature", "top_p", "top_k", "min_p"):
-        value = (values or {}).get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            result[key] = value
+    for key, kind, low, high in (("temperature", float, 0.0, 5.0),
+                                 ("top_p", float, 0.0, 1.0),
+                                 ("top_k", int, 0, 1_000_000),
+                                 ("min_p", float, 0.0, 1.0)):
+        if not isinstance(values, dict) or key not in values:
+            continue
+        value = values.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            raise RuntimeError(f"{key} no valido.")
+        if kind is int:
+            if not isinstance(value, int):
+                raise RuntimeError(f"{key} no valido.")
+        else:
+            if not isinstance(value, (int, float)):
+                raise RuntimeError(f"{key} no valido.")
+            value = float(value)
+            if not math.isfinite(value):
+                raise RuntimeError(f"{key} no valido.")
+        if value < low or value > high:
+            raise RuntimeError(f"{key} fuera de rango ({low}-{high}).")
+        result[key] = value
     return result
 
 
@@ -2143,8 +2178,12 @@ def validate_bootstrap_params(params):
     if fmt not in ("gguf", "safetensors"):
         raise RuntimeError(f"Formato desconocido: {fmt!r}.")
     backend = str(params.get("backend") or "llamacpp")
-    if backend not in ("llamacpp", "vllm", "vllm-mistral-fork"):
+    if backend not in BACKEND_FORMATS:
         raise RuntimeError(f"Motor desconocido: {backend!r}.")
+    expected_format = BACKEND_FORMATS[backend]
+    if fmt != expected_format:
+        raise RuntimeError(
+            f"Motor {backend} incompatible con formato {fmt}; requiere {expected_format}.")
     if params.get("repo") is not None:
         validate_repo(params.get("repo"))
     alias = str(params.get("alias") or "")
@@ -2163,6 +2202,17 @@ def validate_bootstrap_params(params):
         raise RuntimeError("context no valido.")
     if context < 0:
         raise RuntimeError("context no puede ser negativo.")
+    if context > MAX_CONTEXT_TOKENS:
+        raise RuntimeError(f"context fuera de rango (0-{MAX_CONTEXT_TOKENS}): {context}.")
+    raw_limit = params.get("context_limit")
+    if raw_limit not in (None, ""):
+        try:
+            context_limit = int(raw_limit)
+        except (TypeError, ValueError):
+            raise RuntimeError("context_limit no valido.")
+        if context_limit < 0 or context_limit > MAX_CONTEXT_TOKENS:
+            raise RuntimeError(
+                f"context_limit fuera de rango (0-{MAX_CONTEXT_TOKENS}): {context_limit}.")
     raw_output = params.get("output")
     if raw_output not in (None, ""):
         try:
@@ -2171,6 +2221,13 @@ def validate_bootstrap_params(params):
             raise RuntimeError("output no valido.")
         if output < 0:
             raise RuntimeError("output no puede ser negativo.")
+        if output > MAX_OUTPUT_TOKENS:
+            raise RuntimeError(f"output fuera de rango (0-{MAX_OUTPUT_TOKENS}): {output}.")
+    raw_parser = params.get("reasoning_parser")
+    if raw_parser not in (None, ""):
+        if not isinstance(raw_parser, str) or raw_parser not in REASONING_PARSERS:
+            raise RuntimeError(f"Parser de razonamiento no permitido: {raw_parser!r}.")
+    _sampling_values(params)
     if fmt == "safetensors":
         validate_model_files(params.get("model_files") or [])
         if params.get("model_file"):

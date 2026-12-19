@@ -728,5 +728,68 @@ class ReconnectAndCloudflaredTests(unittest.TestCase):
         self.assertIsNone(disk["tunnel_url"])
 
 
+class AgentValidationTests(unittest.TestCase):
+    def _valid(self, **extra):
+        params = {
+            "format": "gguf", "backend": "llamacpp", "repo": "org/model",
+            "model_file": "model.gguf", "mmproj_file": "", "alias": "model",
+            "context": 4096, "output": 1024, "port": 8090, "llama_tag": "b13335",
+        }
+        params.update(extra)
+        return params
+
+    def test_parser_sampling_context_and_matrix_validation(self):
+        agent = load_agent_module()
+        agent.validate_bootstrap_params(self._valid(reasoning=True, reasoning_parser="qwen3"))
+        agent.validate_bootstrap_params(self._valid(
+            temperature=0, top_p=0, top_k=0, min_p=0))
+        agent.validate_bootstrap_params(self._valid(context=agent.MAX_CONTEXT_TOKENS))
+        bad = [
+            self._valid(reasoning=True, reasoning_parser="inventado"),
+            self._valid(reasoning=True, reasoning_parser="--trust-remote-code"),
+            self._valid(temperature=1e308),
+            self._valid(temperature=-0.1),
+            self._valid(temperature=5.1),
+            self._valid(temperature=float("nan")),
+            self._valid(temperature=float("inf")),
+            self._valid(top_p=1.5),
+            self._valid(top_p=-0.1),
+            self._valid(min_p=2.0),
+            self._valid(top_k=-1),
+            self._valid(top_k=1_000_001),
+            self._valid(top_k=1.5),
+            self._valid(temperature=True),
+            self._valid(context=10**12),
+            self._valid(context=agent.MAX_CONTEXT_TOKENS + 1),
+            self._valid(context_limit=10**12),
+            self._valid(output=agent.MAX_OUTPUT_TOKENS + 1),
+            self._valid(backend="vllm"),
+            self._valid(backend="vllm-mistral-fork"),
+            self._valid(format="safetensors", backend="llamacpp",
+                        model_file="a.safetensors", model_files=["a.safetensors"]),
+        ]
+        for case in bad:
+            with self.subTest(case={k: v for k, v in case.items()
+                                    if k in ("reasoning_parser", "temperature", "top_p",
+                                             "min_p", "top_k", "context", "context_limit",
+                                             "output", "format", "backend")}):
+                with self.assertRaises(RuntimeError):
+                    agent.validate_bootstrap_params(case)
+
+    def test_bad_parser_is_rejected_before_any_download(self):
+        agent = load_agent_module()
+        params = self._valid(reasoning=True, reasoning_parser="inventado")
+        with mock.patch.object(agent, "detect_gpu", side_effect=AssertionError("no gpu")), \
+                mock.patch.object(agent, "ensure_model", side_effect=AssertionError("no descargar")):
+            with self.assertRaisesRegex(RuntimeError, "Parser"):
+                agent.action_bootstrap(params)
+
+    def test_serve_command_rejects_unknown_parser_directly(self):
+        agent = load_agent_module()
+        with self.assertRaisesRegex(RuntimeError, "Parser"):
+            agent.serve_command("vllm", "/m", "a", 8090, "k", 4096,
+                                reasoning_parser="inventado")
+
+
 if __name__ == "__main__":
     unittest.main()
