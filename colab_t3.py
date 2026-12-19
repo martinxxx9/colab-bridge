@@ -50,7 +50,7 @@ try:
 except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None  # type: ignore[assignment]
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -81,7 +81,7 @@ DEFAULT_LOCAL_PORT = 18080
 # plataforma (comprobado en una sesion T4 real); 8090 esta libre.
 DEFAULT_REMOTE_PORT = 8090
 DEFAULT_OUTPUT = 16384
-DEFAULT_LLAMA_TAG = "b13335"
+DEFAULT_LLAMA_TAG = "b13489"
 DEFAULT_OPENCODE_MODEL = "colab/qwen4-35b-a3b-cyber"
 
 COLAB_CLI_SPEC = "google-colab-cli==0.8.1"
@@ -89,7 +89,7 @@ COLAB_CLI_SPEC = "google-colab-cli==0.8.1"
 # y el agente remoto lo consume y borra al iniciar el bootstrap.
 REMOTE_HF_TOKEN_UPLOAD = "/content/.colab-t3-hf-token"
 REMOTE_HF_TOKEN_FILE = "/content/.colab-t3-hf-token"
-KNOWN_LLAMA_TAGS = frozenset({"b13335"})
+KNOWN_LLAMA_TAGS = frozenset({"b13335", "b13489"})
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
 KEYRING_SERVICE = "Colab Bridge"
