@@ -9,12 +9,64 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import ZipFile
 
+import colab_t3 as cli
 import models
 
 REPO = "martinxxx9/colab-bridge"
+# Hosts de GitHub usados por el actualizador y el catalogo. Las redirecciones
+# solo se aceptan por https dentro de estos hosts.
+GITHUB_ASSET_HOSTS = ("github.com", ".github.com", ".githubusercontent.com")
+RAW_CATALOG_HOSTS = ("raw.githubusercontent.com",)
+RELEASE_API_HOSTS = ("api.github.com",)
+
+
+def _host_allowed(url, allowed):
+    try:
+        parts = urlsplit(str(url))
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.username or parts.password:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    for entry in allowed:
+        if entry.startswith("."):
+            if host.endswith(entry):
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    max_redirections = 5
+
+    def __init__(self, allowed):
+        super().__init__()
+        self.allowed = tuple(allowed)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _host_allowed(newurl, self.allowed):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def urlopen(url, timeout=12, *, allowed_hosts=GITHUB_ASSET_HOSTS):
+    """urlopen https con redirecciones limitadas a los hosts esperados."""
+    request = (url if isinstance(url, Request)
+               else Request(str(url), headers={"User-Agent": "colab-bridge/updater"}))
+    if not _host_allowed(request.full_url, allowed_hosts):
+        raise ValueError("URL remota no permitida")
+    opener = build_opener(_SafeRedirectHandler(allowed_hosts))
+    return opener.open(request, timeout=timeout)
 LANGUAGES = {"en": "English", "es": "Español", "gl": "Galego"}
 
 # Limites de la actualizacion: un asset erroneo nunca debe llenar el disco ni
@@ -229,8 +281,8 @@ _valid_gguf_rows = models.valid_gguf_rows
 _valid_safetensors_rows = models.valid_safetensors_rows
 
 
-def _read_limited(url, limit=CATALOG_MAX_BYTES):
-    with urlopen(url, timeout=12) as response:
+def _read_limited(url, limit=CATALOG_MAX_BYTES, allowed_hosts=RAW_CATALOG_HOSTS):
+    with urlopen(url, timeout=12, allowed_hosts=allowed_hosts) as response:
         raw = response.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("Catálogo demasiado grande")
@@ -339,7 +391,8 @@ def sync_catalog(path):
 
 
 def latest(version):
-    with urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=12) as r:
+    with urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=12,
+                 allowed_hosts=RELEASE_API_HOSTS) as r:
         release = json.load(r)
     tag = release["tag_name"]
     if re.fullmatch(r"v\d+\.\d+\.\d+", tag) and tuple(map(int, tag[1:].split("."))) > tuple(map(int, version.split("."))):
@@ -496,7 +549,7 @@ def download(release, root=None):
     deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
     total = 0
     with tempfile.TemporaryFile() as out:
-        with urlopen(url, timeout=60) as response:
+        with urlopen(url, timeout=60, allowed_hosts=GITHUB_ASSET_HOSTS) as response:
             headers = getattr(response, "headers", None)
             length = headers.get("Content-Length") if headers is not None else None
             if length not in (None, ""):
@@ -529,6 +582,7 @@ def download(release, root=None):
                              "Poco espacio en el destino de instalación para la actualización")
                 folder = Path(tempfile.mkdtemp(prefix="ColabBridge-", dir=home))
                 try:
+                    _mark_staging(folder)
                     z.extractall(folder)
                     if not _verify_package(folder / "Colab-Bridge", require_manifest=True):
                         raise ValueError("Paquete incompleto o dañado")
@@ -595,10 +649,33 @@ def _running_install_version(root):
 
 
 DOWNLOAD_STAGING_MAX_AGE = 24 * 3600
+INSTALL_LOCK_TIMEOUT = 300.0
+STAGING_MARKER = ".colab-bridge-staging"
+STAGING_MARKER_VALUE = "colab-bridge-staging-v1"
+
+
+def _mark_staging(folder):
+    folder = Path(folder)
+    (folder / STAGING_MARKER).write_text(STAGING_MARKER_VALUE + "\n", encoding="ascii")
+
+
+def _is_marked_staging(folder):
+    """Solo es nuestro el staging que lleva el marcador esperado."""
+    folder = Path(folder)
+    try:
+        if not folder.is_dir() or folder.is_symlink():
+            return False
+        marker = folder / STAGING_MARKER
+        if not marker.is_file() or marker.is_symlink():
+            return False
+        with marker.open("r", encoding="ascii", errors="ignore") as stream:
+            return stream.read(128).strip() == STAGING_MARKER_VALUE
+    except OSError:
+        return False
 
 
 def _cleanup_staging(root):
-    """Elimina staging huerfano propio (.<version>-*) de instalaciones interrumpidas."""
+    """Elimina staging propio marcado (.<version>-*) de instalaciones interrumpidas."""
     if not root.is_dir():
         return
     for version_dir in _version_folders(root):
@@ -608,13 +685,12 @@ def _cleanup_staging(root):
         except OSError:
             continue
         for entry in entries:
-            if (pattern.fullmatch(entry.name) and entry.is_dir()
-                    and not entry.is_symlink()):
+            if (pattern.fullmatch(entry.name) and _is_marked_staging(entry)):
                 shutil.rmtree(entry, ignore_errors=True)
 
 
 def _cleanup_download_staging(max_age=DOWNLOAD_STAGING_MAX_AGE):
-    """Elimina extracciones ColabBridge-* antiguas (proceso muerto hace > 1 dia)."""
+    """Elimina extracciones propias marcadas y antiguas (nunca carpetas del usuario)."""
     home = Path.home()
     now = time.time()
     try:
@@ -622,8 +698,8 @@ def _cleanup_download_staging(max_age=DOWNLOAD_STAGING_MAX_AGE):
     except OSError:
         return
     for entry in entries:
-        if (not entry.name.startswith("ColabBridge-") or not entry.is_dir()
-                or entry.is_symlink()):
+        if (not entry.name.startswith("ColabBridge-")
+                or not _is_marked_staging(entry)):
             continue
         try:
             if now - entry.stat().st_mtime > max_age:
@@ -639,8 +715,23 @@ def _previous_version(root, current):
     return max(candidates, key=lambda value: tuple(map(int, value.split("."))), default=None)
 
 
+def _recognizable_install(folder):
+    """True solo si la version contiene una instalacion reconocible de Colab Bridge."""
+    folder = Path(folder)
+    install = folder / "Colab-Bridge"
+    if not install.is_dir() or install.is_symlink():
+        return False
+    if not (install / "Colab-Bridge.exe").is_file():
+        return False
+    return bool(_version_from_install(install)) and (install / "studio.py").is_file()
+
+
 def _cleanup_old_installs(root, current, previous):
-    """Keep the new version, one valid rollback and the running version."""
+    """Keep the new version, one valid rollback and the running version.
+
+    Solo elimina versiones con una instalacion reconocible; si el usuario
+    guardo archivos propios dentro de una version, se conservan.
+    """
     keep = {current}
     if previous:
         keep.add(previous)
@@ -648,8 +739,13 @@ def _cleanup_old_installs(root, current, previous):
     if running:
         keep.add(running)
     for folder in _version_folders(root):
-        if folder.name not in keep:
-            shutil.rmtree(folder, ignore_errors=True)
+        if folder.name in keep or not _recognizable_install(folder):
+            continue
+        shutil.rmtree(folder / "Colab-Bridge", ignore_errors=True)
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
 
 
 def install(release, root=None):
@@ -657,11 +753,18 @@ def install(release, root=None):
     tag = release.get("tag_name", "")
     if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
         raise ValueError("Release no válida")
-    version = tag[1:]
     if root is None:
         root = _default_install_root()
     else:
         root = Path(root)
+    # El mutex cubre limpieza, descarga y staging: dos instalaciones no pueden
+    # borrarse el staging ni pisar la misma version a la vez.
+    with cli.file_lock(root / ".install.lock", timeout=INSTALL_LOCK_TIMEOUT):
+        return _install_locked(release, root)
+
+
+def _install_locked(release, root):
+    version = release["tag_name"][1:]
     _cleanup_staging(root)
     _cleanup_download_staging()
     destination = root / version / "Colab-Bridge"
@@ -678,6 +781,7 @@ def install(release, root=None):
             raise ValueError("Package version does not match release")
         destination.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{version}-", dir=destination.parent))
+        _mark_staging(staging)
         shutil.copytree(extracted, staging, dirs_exist_ok=True)
         if not _valid_install(staging, version, require_manifest=True):
             raise ValueError("Installed package failed verification")
@@ -691,6 +795,7 @@ def install(release, root=None):
             else:
                 destination.unlink()
         staging.replace(destination)
+        (destination / STAGING_MARKER).unlink(missing_ok=True)
         if not _valid_install(destination, version, require_manifest=True):
             shutil.rmtree(destination, ignore_errors=True)
             raise ValueError("Installed package failed verification")
@@ -699,9 +804,9 @@ def install(release, root=None):
     finally:
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
-        # download() creates this private staging directory; never remove a
-        # caller-supplied or pre-existing installation during cleanup.
-        if extracted.parent.name.startswith("ColabBridge-"):
+        # download() creates this private marked staging directory; never remove
+        # a caller-supplied or pre-existing installation during cleanup.
+        if _is_marked_staging(extracted.parent):
             shutil.rmtree(extracted.parent, ignore_errors=True)
 
 

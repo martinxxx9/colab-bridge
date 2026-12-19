@@ -5,13 +5,14 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 from functools import lru_cache
-import urllib.error
-import urllib.request
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from math import cos, tau
@@ -51,6 +52,18 @@ STATUS_FAILURE_THRESHOLD = 3
 POLL_INTERVAL = 60
 POLL_DEADLINE = 150
 TASK_DEADLINE = 300
+# Multiplicadores por kind: una tarea colgada caduca y libera su kind.
+TASK_DEADLINE_SCALE = {
+    "catalog": 0.2, "catalog-health": 0.2, "version": 0.2, "probe": 0.2,
+    "recover": 0.2, "state": 0.2, "connection-key": 0.2, "orphan": 0.4,
+    "chat": 1.2, "download": 4.0,
+}
+
+
+def task_deadline(kind):
+    return TASK_DEADLINE * TASK_DEADLINE_SCALE.get(kind, 1.0)
+
+
 SESSION_WARNING_SECONDS = 11 * 3600
 CATALOG_HEALTH_INTERVAL = 6 * 3600
 CATALOG_HEAD_TIMEOUT = 8
@@ -61,16 +74,110 @@ def remote_status_note(rc=1, out=""):
     return rows[-1][:200] if rows else f"status failed (codigo {rc})"
 
 
-def _catalog_head_status(url, timeout=CATALOG_HEAD_TIMEOUT):
-    req = urllib.request.Request(url, method="HEAD",
-                                 headers={"User-Agent": "colab-t3/" + cli.VERSION})
+def _head_redirect_allowed(old_url, new_url):
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return int(getattr(response, "status", 200))
-    except urllib.error.HTTPError as exc:
-        return int(exc.code)
+        old = urllib.parse.urlsplit(str(old_url))
+        new = urllib.parse.urlsplit(str(new_url))
+    except ValueError:
+        return False
+    if new.scheme not in ("http", "https") or new.username or new.password:
+        return False
+    if old.scheme == "https" and new.scheme != "https":
+        return False
+    old_host = (old.hostname or "").lower()
+    new_host = (new.hostname or "").lower()
+    if old_host in ("huggingface.co", "www.huggingface.co"):
+        if new.scheme != "https":
+            return False
+        return (new_host == "huggingface.co"
+                or new_host.endswith(".huggingface.co")
+                or new_host == "hf.co" or new_host.endswith(".hf.co"))
+    return new_host == old_host
+
+
+def _head_request_once(url, deadline):
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None, None
+    if parts.scheme not in ("http", "https") or not host:
+        return None, None
+    port = port or (443 if parts.scheme == "https" else 80)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None, None
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout=max(0.05, remaining))
+        if parts.scheme == "https":
+            context = ssl.create_default_context()
+            sock = context.wrap_socket(sock, server_hostname=host)
+        path = urllib.parse.quote(parts.path or "/",
+                                  safe="/%:@!$&'()*+,;=-._~")
+        if parts.query:
+            path += "?" + urllib.parse.quote(parts.query,
+                                             safe="=&%:@!$'()*+,;/-._~?")
+        formatted = f"[{host}]" if ":" in host else host
+        host_header = formatted if port in (80, 443) else f"{formatted}:{port}"
+        request = (f"HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\n"
+                   f"User-Agent: colab-t3/{cli.VERSION}\r\n"
+                   "Connection: close\r\n\r\n").encode("ascii")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, None
+        sock.settimeout(max(0.05, remaining))
+        sock.sendall(request)
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 65536:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, None
+            sock.settimeout(max(0.05, remaining))
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        lines = data.split(b"\r\n")
+        pieces = lines[0].decode("latin-1", "replace").split() if lines else []
+        status = int(pieces[1]) if len(pieces) >= 2 and pieces[1].isdigit() else None
+        location = None
+        for line in lines[1:]:
+            if b":" not in line:
+                continue
+            key, value = line.split(b":", 1)
+            if key.strip().lower() == b"location":
+                location = value.strip().decode("latin-1", "replace")
+                break
+        return status, location
     except Exception:
-        return None
+        return None, None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _catalog_head_status(url, timeout=CATALOG_HEAD_TIMEOUT):
+    """HEAD con deadline total y redirects https controlados (anti-slowloris)."""
+    timeout = max(0.05, float(timeout))
+    deadline = time.monotonic() + timeout
+    current = str(url)
+    for _ in range(6):
+        status, location = _head_request_once(current, deadline)
+        if status is None:
+            return None
+        if status in (301, 302, 303, 307, 308) and location:
+            target = urllib.parse.urljoin(current, location)
+            if not _head_redirect_allowed(current, target):
+                return None
+            current = target
+            continue
+        return status
+    return None
 
 
 def catalog_head_check(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
@@ -983,6 +1090,7 @@ class Studio(QWidget):
     found = Signal(int, object)
     stats = Signal(dict)
     completed = Signal(str, object)
+    task_completed = Signal(str, int, object)
 
     def __init__(self, defer=False):
         super().__init__()
@@ -1051,7 +1159,9 @@ class Studio(QWidget):
         self.tasks = set()
         self.task_started = {}
         self.task_finished = {}
+        self.task_generations = {}
         self.completed.connect(self.result)
+        self.task_completed.connect(self._task_completed)
         self.catalog_path = cli.state_dir() / "catalog.json"
         self.remote, self.serial, self.polling = None, 0, False
         self.poll_generation = 0
@@ -1790,6 +1900,8 @@ class Studio(QWidget):
     def background(self, kind, fn):
         if kind in self.tasks:
             return False
+        generation = self.task_generations.get(kind, 0) + 1
+        self.task_generations[kind] = generation
         self.tasks.add(kind)
         self.task_started[kind] = time.monotonic()
         self.task_finished.pop(kind, None)
@@ -1800,10 +1912,28 @@ class Studio(QWidget):
             except Exception as exc:
                 data = exc
             finally:
-                self.task_finished[kind] = True
-                self.completed.emit(kind, data)
+                # El resultado lleva generacion: si la tarea caduco o se
+                # reemplazo, el hilo viejo no pisa el estado nuevo.
+                self.task_completed.emit(kind, generation, data)
         threading.Thread(target=worker, daemon=True).start()
         return True
+
+    def _expire_task(self, kind):
+        self.tasks.discard(kind)
+        self.task_started.pop(kind, None)
+        self.task_finished.pop(kind, None)
+        self.task_generations[kind] = self.task_generations.get(kind, 0) + 1
+        if kind == "chat" and hasattr(self, "chat_send"):
+            self.chat_send.setEnabled(True)
+
+    def _task_completed(self, kind, generation, data):
+        if self.task_generations.get(kind) != generation:
+            return
+        started = self.task_started.get(kind)
+        if started is not None and time.monotonic() - started >= task_deadline(kind):
+            self._expire_task(kind)
+            return
+        self.result(kind, data)
 
     def sync(self, silent):
         if not silent:
@@ -1916,7 +2046,11 @@ class Studio(QWidget):
 
     @staticmethod
     def mask_log(text, secrets=()):
-        redacted = backends.redact(text, secrets)
+        values = list(secrets)
+        token = models.hf_token()
+        if token:
+            values.append(token)
+        redacted = backends.redact(text, values)
         return re.sub(r"https://accounts\.google\.com/\S+", "[Google OAuth]", redacted)
 
     def _insert_log_lines(self, lines):
@@ -2742,6 +2876,9 @@ class Studio(QWidget):
                              (self.t("   ·   Vision", "   ·   Visión")
                               if (m.projection or m.vision) and self.vision.isChecked() else "") +
                              (self.t("   ·   Limited", "   ·   Limitado") if state == "limited" else ""))
+                if m.gated:
+                    badge += self.t("   ·   Gated (HF token)", "   ·   Gated (token HF)",
+                                    "   ·   Gated (token HF)")
                 is_previous = bool(previous and ctx and
                                    getattr(previous[0], "repo", None) == m.repo and
                                    getattr(previous[0], "file", None) == m.file)
@@ -2751,8 +2888,10 @@ class Studio(QWidget):
                         badge = self.t("Suggested   ·   ", "Sugerido   ·   ") + badge
                 if is_previous:
                     chosen = (len(self.tiles), m, ctx)
-                t = Tile(m.name, f"{m.size:.2f} GiB   ·   {self.category_label(m.category)}"
-                                 f"   ·   {m.format_label}   ·   {m.backend_label}", badge=badge)
+                detail = f"{m.size:.2f} GiB   ·   {self.category_label(m.category)}   ·   {m.format_label}   ·   {m.backend_label}"
+                if m.license:
+                    detail += f"   ·   {m.license}"
+                t = Tile(m.name, detail, badge=badge)
                 t.model_ref = (m.repo, m.file)
                 t.model_ctx = (m, ctx)
                 t.setEnabled(bool(ctx))
@@ -2773,17 +2912,17 @@ class Studio(QWidget):
                     "Ningún modelo cabe. Proba Auto, un modelo máis pequeno ou outra categoría."))
         self.reflow()
 
-    def model_details(self, model, ctx):
-        dialog = QDialog(self)
-        dialog.setWindowTitle(self.t("Model details", "Ficha del modelo"))
-        dialog.resize(min(560, self.width() - 40), 480)
-        layout = QVBoxLayout(dialog)
-        view = QTextBrowser()
-        view.setObjectName("guideBody")
+    def model_detail_fields(self, model, ctx):
         vision = bool((model.projection or model.vision) and self.vision.isChecked())
         fields = [
             ("Hugging Face", model.repo),
             (self.t("File", "Archivo"), model.file),
+            (self.t("License", "Licencia"), model.license or self.t(
+                "Not specified", "Sin especificar", "Sen especificar")),
+            (self.t("Access", "Acceso"), self.t(
+                "Gated — requires Hugging Face token", "Gated — requiere token de Hugging Face",
+                "Gated — require token de Hugging Face") if model.gated else
+             self.t("Public", "Público", "Público")),
             (self.t("Weights", "Pesos"), f"{model.size:.2f} GiB"),
             (self.t("Profile context limit", "Límite de contexto del perfil"), f"{model.limit:,} tokens"),
             (self.t("Available VRAM", "VRAM disponible"), f"{self.available():.1f} GiB"),
@@ -2828,6 +2967,16 @@ class Studio(QWidget):
             fields.append((self.t("External profile", "Perfil externo"),
                            self.t("Estimated limits. Check compatibility and license.",
                                   "Límites estimados. Revisa la compatibilidad y la licencia.")))
+        return fields
+
+    def model_details(self, model, ctx):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.t("Model details", "Ficha del modelo"))
+        dialog.resize(min(560, self.width() - 40), 480)
+        layout = QVBoxLayout(dialog)
+        view = QTextBrowser()
+        view.setObjectName("guideBody")
+        fields = self.model_detail_fields(model, ctx)
         view.setHtml(f"<h2>{html.escape(model.name)}</h2>" + "".join(
             f"<p><b>{key}</b><br>{html.escape(value)}</p>" for key, value in fields))
         layout.addWidget(view)
@@ -2844,9 +2993,15 @@ class Studio(QWidget):
         self.selected = m, ctx
         for n, t in enumerate(self.tiles):
             t.setChecked(n == i)
-        self.hint.setText(f"{m.name}   ·   {m.format_label}   ·   {m.backend_label}   ·   "
-                          f"{m.memory(ctx, self.vision.isChecked()):.1f} GiB " +
-                          self.t("estimated with context", "estimados con contexto"))
+        hint = (f"{m.name}   ·   {m.format_label}   ·   {m.backend_label}   ·   "
+                f"{m.memory(ctx, self.vision.isChecked()):.1f} GiB " +
+                self.t("estimated with context", "estimados con contexto"))
+        if m.gated:
+            hint += "   ·   " + self.t(
+                "Gated model: set HF_TOKEN before installing",
+                "Modelo gated: define HF_TOKEN antes de instalar",
+                "Modelo gated: define HF_TOKEN antes de instalar")
+        self.hint.setText(hint)
         self.action.setEnabled(not self.job)
 
     def reflow(self, force=False):
@@ -3144,12 +3299,10 @@ class Studio(QWidget):
         now = time.monotonic()
         if self.task_started:
             for kind, started in list(self.task_started.items()):
-                # Solo caducan tareas cuyo hilo ya termino pero cuyo resultado
-                # se perdio; una tarea aun viva no se borra ni permite duplicados.
-                if self.task_finished.get(kind) and now - started >= TASK_DEADLINE:
-                    self.tasks.discard(kind)
-                    self.task_started.pop(kind, None)
-                    self.task_finished.pop(kind, None)
+                # Deadline por kind: una tarea colgada (hilo que nunca vuelve)
+                # caduca e invalida su generacion para no bloquear el kind.
+                if now - started >= task_deadline(kind):
+                    self._expire_task(kind)
         if self.polling and self.poll_started and now - self.poll_started >= POLL_DEADLINE:
             # Un poll colgado no debe desactivar los siguientes para siempre.
             # La generacion invalida el resultado viejo sin pisar el flag de uno nuevo.
@@ -3230,6 +3383,12 @@ class Studio(QWidget):
                                   "Este modelo ya no es compatible con el estado actual de la GPU.",
                                   "Este modelo xa non é compatible co estado actual da GPU."))
                 self.refresh()
+                return
+            if m.gated and not models.hf_token():
+                self.error(self.t(
+                    "Gated model: set HF_TOKEN in the environment before installing.",
+                    "Modelo gated: define HF_TOKEN en el entorno antes de instalar.",
+                    "Modelo gated: define HF_TOKEN no contorno antes de instalar."))
                 return
             self.selected = (m, ctx)
             args = m.args(ctx, self.vision.isChecked())
@@ -3376,7 +3535,7 @@ class Studio(QWidget):
         def worker():
             code = 1
             try:
-                process_env = cli.colab_env()
+                process_env = cli.colab_env(keep_hf_token=True)
                 # EN conserva el diccionario EN parcial; ES/GL usan el log en espanol.
                 process_env["COLAB_T3_LANG"] = self.lang if self.lang in ("en", "es") else "es"
                 cancelled_before_start = False

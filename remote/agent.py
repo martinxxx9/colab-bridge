@@ -42,6 +42,7 @@ CLOUDFLARED_BIN = WORK / "cloudflared"
 API_KEY_FILE = WORK / ".api-key"
 _DEFAULT_API_KEY_FILE = API_KEY_FILE
 AGENT_LOCK = WORK / ".agent.lock"
+HF_TOKEN_FILE = Path("/content/.colab-t3-hf-token")
 RESULT_PREFIX = "COLAT3_RESULT="
 HF_STALL_TIMEOUT = 300.0
 HF_DOWNLOAD_DEADLINE = 6 * 3600.0
@@ -63,6 +64,24 @@ MISTRAL_FORK_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
 # vLLM 0.35.0: ultima version de PyPI que declara torch==2.14.0 y
 # flashinfer-python==0.7.6.post1 (consultado 2026-12-19).
 VLLM_VERSION = "0.35.0"
+TORCH_VERSION = "2.14.0"
+FLASHINFER_VERSION = "0.7.6.post1"
+HF_HUB_VERSION = "2.8.0"
+HF_XET_VERSION = "1.8.2"
+SETUPTOOLS_VERSION = "80.9.0"
+SETUPTOOLS_RUST_VERSION = "1.13.0"
+MISTRAL_COMMON_VERSION = "2.0.0rc1"
+HF_HUB_PINS = (f"huggingface_hub[hf_xet]=={HF_HUB_VERSION}",
+               f"hf-xet=={HF_XET_VERSION}")
+VLLM_PINS = (f"vllm=={VLLM_VERSION}", f"torch=={TORCH_VERSION}",
+             f"flashinfer-python=={FLASHINFER_VERSION}",
+             f"huggingface_hub=={HF_HUB_VERSION}")
+MISTRAL_FORK_BUILD_PINS = (f"setuptools=={SETUPTOOLS_VERSION}",
+                           f"setuptools-rust=={SETUPTOOLS_RUST_VERSION}",
+                           f"mistral-common=={MISTRAL_COMMON_VERSION}")
+MISTRAL_FORK_RUNTIME_PINS = (f"torch=={TORCH_VERSION}",
+                             f"flashinfer-python=={FLASHINFER_VERSION}",
+                             f"huggingface_hub=={HF_HUB_VERSION}")
 BACKEND_COMPUTE_CAPABILITIES = {"vllm-mistral-fork": ((9, 0), (10, 0), (10, 3))}
 BACKEND_MIN_VRAM_GIB = {"vllm-mistral-fork": 70.0}
 KNOWN_GPU_CC = {"T4": (7, 5), "L4": (8, 9), "A100": (8, 0), "H100": (9, 0),
@@ -122,6 +141,53 @@ LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # ---------------------------------------------------------------------------
 # Utilidades
 # ---------------------------------------------------------------------------
+
+_HF_DOWNLOAD_TOKEN = ""
+
+
+def validate_hf_token(value):
+    token = str(value or "").strip()
+    if (not token or len(token) > 512
+            or any(ch.isspace() or ord(ch) < 32 for ch in token)):
+        raise RuntimeError("Token de Hugging Face no valido.")
+    return token
+
+
+def set_hf_download_token(value):
+    """Token cargado en memoria para la descarga (nunca argv/estado/logs)."""
+    global _HF_DOWNLOAD_TOKEN
+    token = str(value or "").strip()
+    if token:
+        token = validate_hf_token(token)
+    _HF_DOWNLOAD_TOKEN = token
+    remember_secrets(token)
+    return token
+
+
+def _consume_hf_token_file(path=None):
+    """Lee y borra el archivo temporal subido por `colab upload`."""
+    path = Path(path or HF_TOKEN_FILE)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("No se encontro el archivo temporal del token HF en la VM.")
+    try:
+        raw = path.read_text(encoding="utf-8")[:1024].strip()
+    except OSError as exc:
+        raise RuntimeError("No se pudo leer el archivo temporal del token HF en la VM.") from exc
+    try:
+        return set_hf_download_token(raw)
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _hf_download_token():
+    if _HF_DOWNLOAD_TOKEN:
+        return _HF_DOWNLOAD_TOKEN
+    return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+            or "").strip()
+
 
 def remember_secrets(*values):
     for value in values:
@@ -232,7 +298,19 @@ def _thread_locks():
     return depths
 
 
+# En el kernel de Colab el PID es el mismo entre ejecuciones: el token incluye
+# una generacion de ejecucion y el lock mantiene un heartbeat en su mtime.
 LOCK_MAX_AGE = 24 * 3600
+LOCK_RUN_ID = secrets.token_hex(16)
+LOCK_HEARTBEAT_INTERVAL = 5.0
+LOCK_HEARTBEAT_STALE = 30.0
+_ACTIVE_LOCK_TOKENS: set[str] = set()
+_ACTIVE_LOCK_GUARD = threading.Lock()
+
+
+def _lock_run_id(raw):
+    parts = str(raw or "").split(":")
+    return parts[4] if len(parts) >= 5 else ""
 
 
 def _lock_snapshot(path):
@@ -266,13 +344,25 @@ def _lock_is_stale(path):
     if snapshot is None:
         return False
     raw, pid, created = snapshot
-    if created is not None and time.time() - created > LOCK_MAX_AGE:
-        return True
     if pid is None:
         return bool(raw) or (created is not None and time.time() - created > 5)
     if pid == os.getpid():
+        run_id = _lock_run_id(raw)
+        if run_id == LOCK_RUN_ID:
+            with _ACTIVE_LOCK_GUARD:
+                return raw not in _ACTIVE_LOCK_TOKENS
+        try:
+            mtime = Path(path).stat().st_mtime
+        except OSError:
+            return False
+        now = time.time()
+        if now - mtime > LOCK_HEARTBEAT_STALE:
+            return True
+        # Token legado sin run_id: si nacio hace demasiado, caducado.
+        return not run_id and created is not None and now - created > LOCK_HEARTBEAT_STALE
+    if pid_alive(pid):
         return False
-    return not pid_alive(pid)
+    return True
 
 
 def _try_break_stale_lock(path):
@@ -334,7 +424,8 @@ def file_lock(path, timeout=5.0):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    token = f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:{time.time():.6f}"
+    token = (f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:"
+             f"{time.time():.6f}:{LOCK_RUN_ID}")
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -352,11 +443,29 @@ def file_lock(path, timeout=5.0):
                     "Otra operacion remota en curso; reintenta cuando termine. "
                     f"Bloqueo: {path}")
             time.sleep(0.05)
+    with _ACTIVE_LOCK_GUARD:
+        _ACTIVE_LOCK_TOKENS.add(token)
     depths[key] = 1
+    stop_beat = threading.Event()
+
+    def heartbeat():
+        while not stop_beat.wait(LOCK_HEARTBEAT_INTERVAL):
+            try:
+                if path.read_text(encoding="ascii", errors="ignore").strip() == token:
+                    os.utime(str(path), None)
+            except OSError:
+                pass
+
+    beat_thread = threading.Thread(target=heartbeat, daemon=True)
+    beat_thread.start()
     try:
         yield
     finally:
+        stop_beat.set()
+        beat_thread.join(timeout=1)
         depths.pop(key, None)
+        with _ACTIVE_LOCK_GUARD:
+            _ACTIVE_LOCK_TOKENS.discard(token)
         try:
             if path.read_text(encoding="ascii", errors="ignore").strip() == token:
                 path.unlink()
@@ -570,7 +679,7 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
     stall_timeout = float(HF_STALL_TIMEOUT)
     deadline_seconds = float(HF_DOWNLOAD_DEADLINE)
     code = worker_code or HF_DOWNLOAD_WORKER
-    env = os.environ.copy()
+    env = _env_without_hf_token()
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     popen_kwargs = {}
@@ -679,7 +788,8 @@ def _terminate_process_tree(proc, grace=4.0):
     if os.name == "nt":
         try:
             subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                           env=_env_without_hf_token())
         except Exception:
             pass
         try:
@@ -730,10 +840,11 @@ def run(cmd, env=None, cwd=None, check=True, quiet=False, timeout=None, secrets=
     command = [str(c) for c in cmd]
     known = list(secrets)
     result = None
+    safe_env = _env_without_hf_token(env)
     try:
         proc = subprocess.Popen(
             command,
-            env=env,
+            env=safe_env,
             cwd=str(cwd) if cwd else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -747,7 +858,7 @@ def run(cmd, env=None, cwd=None, check=True, quiet=False, timeout=None, secrets=
         # se delega en subprocess.run conservando la misma salida/redaccion.
         result = subprocess.run(
             command,
-            env=env,
+            env=safe_env,
             cwd=str(cwd) if cwd else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1353,7 +1464,7 @@ def build_runtime_env(tag_dir):
         key = str(folder)
         if key not in lib_dirs:
             lib_dirs.append(key)
-    env = os.environ.copy()
+    env = _env_without_hf_token()
     previous = env.get("LD_LIBRARY_PATH", "")
     if previous:
         lib_dirs.append(previous)
@@ -1383,6 +1494,52 @@ def tail_file_text(text, lines=10):
     return "\n".join(rows[-lines:])
 
 
+def _extract_llama(tag_dir, archives):
+    """Extrae siempre los archivos verificados en un directorio nuevo y lo reemplaza."""
+    tag_dir = Path(tag_dir)
+    parent = tag_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix=f".llama-{tag_dir.name}-", dir=str(parent)))
+    backup = None
+    try:
+        for archive, filename in archives:
+            log(f"Extrayendo {filename}...")
+            run(["tar", "-xzf", str(archive), "-C", temp_dir], timeout=300)
+        if find_llama_server(temp_dir) is None:
+            raise RuntimeError("No se encontro llama-server tras extraer.")
+        if tag_dir.exists() or tag_dir.is_symlink():
+            backup = parent / f"{tag_dir.name}.old-{secrets.token_hex(4)}"
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+            os.replace(str(tag_dir), str(backup))
+        try:
+            os.replace(str(temp_dir), str(tag_dir))
+        except BaseException:
+            if backup is not None and backup.exists() and not tag_dir.exists():
+                try:
+                    os.replace(str(backup), str(tag_dir))
+                    backup = None
+                except OSError:
+                    pass
+            raise
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+            backup = None
+        return tag_dir
+    finally:
+        if temp_dir.exists():
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        if backup is not None and backup.exists():
+            # Restaurar si algo fallo antes del reemplazo definitivo.
+            if not tag_dir.exists():
+                try:
+                    os.replace(str(backup), str(tag_dir))
+                except OSError:
+                    pass
+            else:
+                shutil.rmtree(backup, ignore_errors=True)
+
+
 def ensure_llama(tag):
     tag = str(tag or "b13335")
     if not SAFE_TAG_RE.fullmatch(tag):
@@ -1393,51 +1550,48 @@ def ensure_llama(tag):
             f"Release de llama.cpp no fijada: {tag!r}. Este cliente solo admite "
             "releases con SHA-256 conocido.")
     tag_dir = WORK / f"llama-{tag}"
-    server = find_llama_server(tag_dir)
-    # llama-server alone can be left behind when the CUDA download fails.
+    DOWNLOADS.mkdir(parents=True, exist_ok=True)
+    archives = []
     for filename, label in llama_assets(tag):
         expected_hash = hashes.get(filename)
         if not expected_hash:
             raise RuntimeError(f"Sin SHA-256 fijado para {filename}.")
-        complete = tag_dir / f".{filename}.complete"
-        if complete.is_file() and server is not None:
-            try:
-                marker_ok = complete.read_text(encoding="ascii").strip() == expected_hash.lower()
-            except OSError:
-                marker_ok = False
-            if marker_ok:
-                continue
-        complete.unlink(missing_ok=True)
-        DOWNLOADS.mkdir(parents=True, exist_ok=True)
-        tag_dir.mkdir(parents=True, exist_ok=True)
         archive = DOWNLOADS / filename
-        url = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{filename}"
-        log(f"Descargando {label} ({filename})...")
-        try:
-            with Heartbeat(f"Descargando {filename}"):
-                run(["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3",
-                     "--connect-timeout", "20", "-sS", "-o", archive, url],
-                    quiet=True, timeout=900)
-        except Exception as exc:
-            raise RuntimeError(
-                f"No se pudo descargar {filename} del release {tag} de llama.cpp: {exc}"
-            )
-        actual_hash = sha256_file(archive).lower()
-        if actual_hash != expected_hash.lower():
+        archive_ok = False
+        if archive.is_file() and not archive.is_symlink():
             try:
-                archive.unlink()
+                archive_ok = sha256_file(archive).lower() == expected_hash.lower()
+            except OSError:
+                archive_ok = False
+        if not archive_ok:
+            try:
+                archive.unlink(missing_ok=True)
             except OSError:
                 pass
-            raise RuntimeError(
-                f"SHA-256 no coincide para {filename}: esperado {expected_hash}, "
-                f"obtenido {actual_hash}.")
-        log(f"Extrayendo {filename}...")
-        run(["tar", "-xzf", archive, "-C", tag_dir], timeout=300)
-        try:
-            archive.unlink()
-        except OSError:
-            pass
-        complete.write_text(expected_hash.lower(), encoding="ascii")
+            url = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{filename}"
+            log(f"Descargando {label} ({filename})...")
+            try:
+                with Heartbeat(f"Descargando {filename}"):
+                    run(["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3",
+                         "--connect-timeout", "20", "-sS", "-o", archive, url],
+                        quiet=True, timeout=900)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"No se pudo descargar {filename} del release {tag} de llama.cpp: {exc}"
+                )
+            actual_hash = sha256_file(archive).lower()
+            if actual_hash != expected_hash.lower():
+                try:
+                    archive.unlink()
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"SHA-256 no coincide para {filename}: esperado {expected_hash}, "
+                    f"obtenido {actual_hash}.")
+        archives.append((archive, filename))
+    # Los binarios extraidos nunca se reutilizan sin re-extraer desde los
+    # archivos fijados por SHA-256 (un binario corrupto se repara siempre).
+    _extract_llama(tag_dir, archives)
     server = find_llama_server(tag_dir)
     if server is None:
         raise RuntimeError(f"No se encontro llama-server tras extraer el release {tag}.")
@@ -1465,8 +1619,8 @@ def ensure_hf_hub():
         pass
     log("Instalando huggingface_hub[hf_xet] (para descargar el GGUF)...")
     with Heartbeat("Instalando huggingface_hub"):
-        run([sys.executable, "-m", "pip", "install", "-q", "-U",
-             "--disable-pip-version-check", "huggingface_hub[hf_xet]>=0.36"], timeout=600)
+        run([sys.executable, "-m", "pip", "install", "-q",
+             "--disable-pip-version-check", *HF_HUB_PINS], timeout=600)
     import importlib
     importlib.invalidate_caches()
     import huggingface_hub
@@ -1500,7 +1654,7 @@ def ensure_model(repo, filename):
     if isinstance(hub, types.ModuleType):
         payload = {"mode": "gguf", "repo_id": str(repo), "filename": filename,
                    "local_dir": str(folder)}
-        token = os.environ.get("HF_TOKEN")
+        token = _hf_download_token()
         if token:
             payload["token"] = token
         _run_hf_download_worker(
@@ -1510,7 +1664,7 @@ def ensure_model(repo, filename):
         )
         path = folder / filename
     else:
-        token = os.environ.get("HF_TOKEN")
+        token = _hf_download_token()
         extra = {"token": token} if token else {}
         path = Path(hub.hf_hub_download(repo_id=str(repo), filename=filename,
                                         local_dir=str(folder), **extra))
@@ -1640,7 +1794,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
     if isinstance(hub, types.ModuleType):
         payload = {"mode": "snapshot", "repo_id": str(repo), "local_dir": str(folder),
                    "allow_patterns": files}
-        token = os.environ.get("HF_TOKEN")
+        token = _hf_download_token()
         if token:
             payload["token"] = token
         _run_hf_download_worker(
@@ -1649,7 +1803,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
             progress=progress, interval=5.0,
         )
     else:
-        token = os.environ.get("HF_TOKEN")
+        token = _hf_download_token()
         extra = {"token": token} if token else {}
         hub.snapshot_download(repo_id=str(repo), local_dir=str(folder),
                               allow_patterns=files, **extra)
@@ -1691,14 +1845,22 @@ def mistral_fork_install_commands(workdir):
          MISTRAL_FORK_WHEEL_COMMIT],
         ["git", "-C", target, "checkout", "--detach", MISTRAL_FORK_WHEEL_COMMIT],
         [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
-         "setuptools>=78.1.1,<81.0.0", "setuptools-rust>=1.9.0,<1.14",
-         "mistral-common>=2.0.0rc1"],
+         *MISTRAL_FORK_BUILD_PINS],
         [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
-         "-e", target, "--no-build-isolation"],
+         "-e", target, "--no-build-isolation", *MISTRAL_FORK_RUNTIME_PINS],
     ]
 
 
-def _git_clone_valid(target):
+def _is_build_artifact(path):
+    path = path.replace("\\", "/").strip().strip('"')
+    parts = [part for part in path.split("/") if part]
+    if any(part.endswith(".egg-info") or part in ("build", ".eggs", "__pycache__")
+           for part in parts):
+        return True
+    return path.endswith((".pyc", ".pyo"))
+
+
+def _git_clone_valid(target, allow_build_artifacts=False):
     target = Path(target)
     if not (target / ".git").is_dir():
         return False
@@ -1718,7 +1880,23 @@ def _git_clone_valid(target):
             return False
         clean = run(["git", "-C", str(target), "diff-index", "--quiet", "HEAD", "--"],
                     quiet=True, check=False, timeout=30)
-        return clean.returncode == 0
+        if clean.returncode != 0:
+            return False
+        status = run(["git", "-C", str(target), "status", "--porcelain",
+                      "--untracked-files=all"], quiet=True, check=False, timeout=30)
+        if status.returncode != 0:
+            return False
+        for line in (status.stdout or "").splitlines():
+            if not line.strip():
+                continue
+            code, path = line[:2], line[3:].strip() if len(line) > 3 else ""
+            if code != "??":
+                return False
+            # Un clon editable solo puede tener artefactos de build de pip;
+            # cualquier archivo untracked (codigo incluido) invalida el clon.
+            if not (allow_build_artifacts and _is_build_artifact(path)):
+                return False
+        return True
     except Exception:
         return False
 
@@ -1731,6 +1909,7 @@ def _run_vllm_version_process(exe, timeout=30):
         popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         [str(exe), "--version"],
+        env=_env_without_hf_token(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -1760,6 +1939,66 @@ def _vllm_version_status(timeout=30):
         return "unknown", ""
 
 
+def _vllm_package_roots():
+    roots = []
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("vllm")
+        if spec is not None:
+            for location in spec.submodule_search_locations or ():
+                path = Path(location)
+                if path.is_dir():
+                    roots.append(path)
+            if not roots and spec.origin:
+                path = Path(spec.origin).parent
+                if path.is_dir():
+                    roots.append(path)
+    except Exception:
+        pass
+    return roots
+
+
+def _vllm_content_digest(extra_roots=()):
+    """SHA-256 del arbol de codigo vLLM (ficheros clave, no solo el launcher)."""
+    roots = []
+    for root in list(extra_roots) + _vllm_package_roots():
+        path = Path(root)
+        if not path.is_dir():
+            continue
+        resolved = str(path.resolve())
+        if resolved not in roots:
+            roots.append(resolved)
+    digest = hashlib.sha256()
+    files = 0
+    for root in sorted(roots):
+        root_path = Path(root)
+        try:
+            entries = sorted(root_path.rglob("*"),
+                             key=lambda p: p.relative_to(root_path).as_posix())
+        except OSError:
+            return ""
+        for path in entries:
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(root_path)
+            if any(part in (".git", "__pycache__", "build") or part.endswith(".egg-info")
+                   for part in rel.parts):
+                continue
+            if path.suffix in (".pyc", ".pyo"):
+                continue
+            digest.update(rel.as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            try:
+                with path.open("rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+            except OSError:
+                return ""
+            digest.update(b"\0")
+            files += 1
+    return digest.hexdigest() if files else ""
+
+
 def _vllm_works():
     status, _ = _vllm_version_status(timeout=30)
     return status == "ok"
@@ -1776,23 +2015,29 @@ def ensure_vllm(backend):
             bin_hash = sha256_file(bin_path)
         except OSError:
             bin_hash = ""
-    if (bin_path and bin_hash and isinstance(marker_data, dict)
-            and marker_data.get("backend") == backend
-            and marker_data.get("vllm_bin_sha256") == bin_hash
-            and (backend != "vllm-mistral-fork"
-                 or marker_data.get("wheel_commit") == MISTRAL_FORK_WHEEL_COMMIT)
-            and (backend != "vllm"
-                 or marker_data.get("vllm_version") == VLLM_VERSION)):
+    target = WORK / "mistral5-vllm"
+    extra_roots = (target,) if backend == "vllm-mistral-fork" else ()
+    package_hash = _vllm_content_digest(extra_roots)
+    marker_ok = bool(
+        bin_path and bin_hash and isinstance(marker_data, dict)
+        and marker_data.get("backend") == backend
+        and marker_data.get("vllm_bin_sha256") == bin_hash
+        and marker_data.get("vllm_package_sha256") == package_hash
+        and (backend != "vllm-mistral-fork"
+             or marker_data.get("wheel_commit") == MISTRAL_FORK_WHEEL_COMMIT)
+        and (backend != "vllm"
+             or marker_data.get("vllm_version") == VLLM_VERSION))
+    if marker_ok and backend == "vllm-mistral-fork":
+        marker_ok = _git_clone_valid(target, allow_build_artifacts=True)
+    if marker_ok:
         status, current = _vllm_version_status(timeout=30)
         stored = marker_data.get("version_output")
         if status == "ok" and (not stored or stored == current):
             log(f"Motor {backend} ya instalado en la VM; se reutiliza.")
             return
-        if status == "timeout" or status == "unknown":
-            # Un timeout/fallo de ejecucion de --version no demuestra que la
-            # instalacion este rota; no reinstalar en bucle.
-            log(f"Aviso: `vllm --version` no respondio; se conserva {backend}.")
-            return
+        # Un timeout/error de `vllm --version` con marker valido no demuestra
+        # que el motor este sano: se reinstala en lugar de reutilizarlo.
+        log(f"Aviso: `vllm --version` devolvio {status}; se reinstala {backend}.")
     # Cualquier instalacion previa de otro backend comparte el binario `vllm`:
     # se invalidan todos los markers antes de reinstalar.
     for old_marker in Path(WORK).glob(".backend-*.json"):
@@ -1811,7 +2056,6 @@ def ensure_vllm(backend):
         commands = mistral_fork_install_commands(WORK)
         env = dict(os.environ, VLLM_USE_PRECOMPILED="1",
                    VLLM_PRECOMPILED_WHEEL_COMMIT=MISTRAL_FORK_WHEEL_COMMIT)
-        target = Path(commands[0][-1])
         if not _git_clone_valid(target):
             if target.is_dir():
                 shutil.rmtree(target, ignore_errors=True)
@@ -1839,7 +2083,7 @@ def ensure_vllm(backend):
         log(f"Instalando vLLM {VLLM_VERSION} en la VM (puede tardar varios minutos)...")
         with Heartbeat("Instalando vLLM"):
             run([sys.executable, "-m", "pip", "install", "-q",
-                 "--disable-pip-version-check", f"vllm=={VLLM_VERSION}"], timeout=3600)
+                 "--disable-pip-version-check", *VLLM_PINS], timeout=3600)
     else:
         raise RuntimeError(f"Motor Safetensors desconocido: {backend!r}")
     if not shutil.which("vllm"):
@@ -1853,12 +2097,14 @@ def ensure_vllm(backend):
     status, version_output = _vllm_version_status(timeout=120)
     if status not in ("ok", "unknown"):
         raise RuntimeError(f"La instalacion de {backend} no dejo un comando vllm funcional.")
+    installed_package = _vllm_content_digest(extra_roots)
     write_json(marker, {"backend": backend,
                         "version_output": version_output,
                         "wheel_commit": MISTRAL_FORK_WHEEL_COMMIT
                         if backend == "vllm-mistral-fork" else "",
                         "vllm_version": VLLM_VERSION if backend == "vllm" else "",
                         "vllm_bin_sha256": installed_hash,
+                        "vllm_package_sha256": installed_package,
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
@@ -2244,6 +2490,12 @@ def validate_bootstrap_params(params):
                 f"Release de llama.cpp no fijada: {tag!r}.")
     if "api_key" in params and params.get("api_key") is not None:
         validate_api_key(params.get("api_key"))
+    if params.get("hf_token") not in (None, ""):
+        raise RuntimeError("El token HF no se envia en PARAMS; usa el archivo temporal de la VM.")
+    token_file = params.get("hf_token_file")
+    if token_file not in (None, ""):
+        if not isinstance(token_file, str) or token_file != str(HF_TOKEN_FILE):
+            raise RuntimeError("Ruta de token HF no permitida.")
     return params
 
 def gguf_files_for(cfg):
@@ -2261,12 +2513,17 @@ def disk_files_for(cfg):
     return files
 
 
+def _env_without_hf_token(env=None):
+    """Entorno de subproceso sin credenciales HF (no descargan de HF)."""
+    clean = dict(os.environ if env is None else env)
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        clean.pop(key, None)
+    return clean
+
+
 def engine_env():
     """Entorno del motor sin credenciales HF (solo hacen falta para descargar)."""
-    env = dict(os.environ)
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-        env.pop(key, None)
-    return env
+    return _env_without_hf_token()
 
 
 def bootstrap_result(state, served, context, output, reused):
@@ -2644,6 +2901,8 @@ def _wait_port_free(port, timeout=5.0):
 def action_bootstrap(params):
     global MODELS
     validate_bootstrap_params(params)
+    if params.get("hf_token_file"):
+        _consume_hf_token_file(params.get("hf_token_file"))
     if params.get("drive"):
         drive = Path("/content/drive/MyDrive")
         if not drive.is_dir() or not os.path.ismount("/content/drive"):
@@ -3206,6 +3465,7 @@ def action_cloudflared(params):
     proc = subprocess.Popen(
         [str(CLOUDFLARED_BIN), "tunnel", "--no-autoupdate", "--protocol", "http2",
          "--http-host-header", f"localhost:{port}", "--url", f"http://127.0.0.1:{port}"],
+        env=_env_without_hf_token(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -3432,6 +3692,11 @@ def main():
         # No relanzamos como SystemExit: en Jupyter/IPython eso ensucia la
         # salida con un traceback de ultratb. El orquestador detecta ok=false.
         log("ERROR: " + message.replace("\n", "\n[colab-t3] "))
+        if action == "bootstrap" and params.get("hf_token_file") == str(HF_TOKEN_FILE):
+            try:
+                HF_TOKEN_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
         payload = {"action": action, "error": redact(message)}
         if nonce:
             payload["_nonce"] = nonce

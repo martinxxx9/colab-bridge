@@ -272,4 +272,12 @@ TEXT = {
     'No se pudo leer la clave de API del llavero. Desbloquéalo y vuelve a abrir.': 'Non se puido ler a chave de API do chaveiro. Desbloquéao e volve abrir.',
     'Algunos archivos del catálogo devuelven 404. Actualiza el catálogo o elige otro modelo.': 'Algúns ficheiros do catálogo devolven 404. Actualiza o catálogo ou escolle outro modelo.',
     'No se pudieron verificar algunos archivos del catálogo (red o acceso). Inténtalo más tarde.': 'Non se puideron verificar algúns ficheiros do catálogo (rede ou acceso). Téntao máis tarde.',
+    'Licencia': 'Licenza',
+    'Acceso': 'Acceso',
+    'Sin especificar': 'Sen especificar',
+    'Público': 'Público',
+    'Gated — requiere token de Hugging Face': 'Gated — require token de Hugging Face',
+    '   ·   Gated (token HF)': '   ·   Gated (token HF)',
+    'Modelo gated: define HF_TOKEN antes de instalar': 'Modelo gated: define HF_TOKEN antes de instalar',
+    'Modelo gated: define HF_TOKEN en el entorno antes de instalar.': 'Modelo gated: define HF_TOKEN no contorno antes de instalar.',
 }

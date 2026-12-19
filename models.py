@@ -9,10 +9,14 @@ import struct
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import quote, unquote, urlparse, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import backends
+
+# Hosts de Hugging Face (API, raw y CDN firmado) por los que puede redirigir
+# una peticion. La autorizacion va como cabecera no redirigida.
+HF_TRUSTED_HOSTS = ("huggingface.co", ".huggingface.co", "hf.co", ".hf.co")
 
 # Si no se puede derivar la KV del modelo, margen conservador (KiB/token)
 # para no ofrecer un contexto que provoque OOM.
@@ -241,6 +245,8 @@ class Model:
                 "--repo", self.repo, "--model-file", self.file, "--alias", alias,
                 "--display-name", self.name + " · Colab", "--context", str(context),
                 "--output", str(min(16384, context // 2)), "--size-gib", str(self.size)]
+        if self.gated:
+            base.append("--needs-hf-token")
         sampling = []
         if self.temperature is not None:
             sampling += ["--temperature", f"{self.temperature:g}"]
@@ -618,23 +624,68 @@ def _strict_rows(rows, validator):
     return isinstance(rows, list) and bool(rows) and all(validator(row) for row in rows)
 
 
+def _host_allowed(url, allowed):
+    """Solo https, sin credenciales en la URL y en un host esperado."""
+    try:
+        parts = urlsplit(str(url))
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.username or parts.password:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    for entry in allowed:
+        if entry.startswith("."):
+            if host.endswith(entry):
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    max_redirections = 5
+
+    def __init__(self, allowed):
+        super().__init__()
+        self.allowed = tuple(allowed)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _host_allowed(newurl, self.allowed):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def hf_token():
+    return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+            or "").strip()
+
+
 def _hf_headers(extra=None):
     headers = {"User-Agent": "colab-bridge/models", "Accept": "*/*"}
     if extra:
         headers.update(extra)
-    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-             or "").strip()
+    token = hf_token()
     if token:
         headers["Authorization"] = "Bearer " + token
     return headers
 
 
 def _hf_open(url, timeout, headers=None):
-    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-             or "").strip()
-    if headers is None and not token:
-        return urlopen(url, timeout=timeout)
-    return urlopen(Request(url, headers=_hf_headers(headers)), timeout=timeout)
+    if not _host_allowed(url, HF_TRUSTED_HOSTS):
+        raise ValueError("URL de Hugging Face no permitida")
+    all_headers = _hf_headers(headers)
+    auth = all_headers.pop("Authorization", None)
+    request = Request(url, headers=all_headers)
+    if auth:
+        # El token pertenece a huggingface.co, nunca al destino de un redirect.
+        request.add_unredirected_header("Authorization", auth)
+    opener = build_opener(_SafeRedirectHandler(HF_TRUSTED_HOSTS))
+    return opener.open(request, timeout=timeout)
 
 
 def hf_file_json(repo, filename):
@@ -737,9 +788,7 @@ def _gguf_metadata(repo, filename):
         return {}
     url = f"https://huggingface.co/{repo}/resolve/main/{quote(str(filename), safe='/')}"
     try:
-        request = Request(url, headers=_hf_headers({
-            "Range": f"bytes=0-{GGUF_RANGE_BYTES - 1}"}))
-        with urlopen(request, timeout=15) as response:
+        with _hf_open(url, 15, {"Range": f"bytes=0-{GGUF_RANGE_BYTES - 1}"}) as response:
             data = response.read(GGUF_RANGE_BYTES)
         return _parse_gguf_metadata(data)
     except Exception:

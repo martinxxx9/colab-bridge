@@ -118,6 +118,94 @@ class TestWatchdogsLocal(unittest.TestCase):
         self.assertEqual(rc, 124)
         self.assertLess(time.monotonic() - started, 5)
 
+    @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
+    def test_catalog_head_follows_redirect_and_quotes_utf8_path(self):
+        import socket
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(4)
+        server.settimeout(0.5)
+        port = server.getsockname()[1]
+        stop = threading.Event()
+        seen = []
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = server.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    data = conn.recv(4096)
+                    line = data.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+                    seen.append(line)
+                    path = line.split()[1] if len(line.split()) > 1 else ""
+                    if path.startswith("/start/"):
+                        conn.sendall(b"HTTP/1.1 302 Found\r\nLocation: /final/caf%C3%A9.gguf\r\n"
+                                     b"Connection: close\r\n\r\n")
+                    else:
+                        conn.sendall(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            status = studio._catalog_head_status(
+                f"http://127.0.0.1:{port}/start/archivo ñ.gguf", timeout=2)
+        finally:
+            stop.set()
+            server.close()
+        self.assertEqual(status, 404)
+        self.assertTrue(any("/start/archivo%20%C3%B1.gguf" in line for line in seen), seen)
+        self.assertTrue(any("/final/caf%C3%A9.gguf" in line for line in seen), seen)
+        self.assertFalse(studio._head_redirect_allowed(
+            "https://huggingface.co/x", "http://cdn-lfs.huggingface.co/x"))
+        self.assertTrue(studio._head_redirect_allowed(
+            "https://huggingface.co/x", "https://cdn-lfs.huggingface.co/x"))
+
+    @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
+    def test_catalog_head_total_deadline_stops_slowloris(self):
+        import socket
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        stop = threading.Event()
+
+        def slow():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                while not stop.is_set():
+                    conn.sendall(b"X-Slow: 1\r\n")
+                    time.sleep(0.05)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=slow, daemon=True)
+        thread.start()
+        started = time.monotonic()
+        try:
+            status = studio._catalog_head_status(
+                f"http://127.0.0.1:{port}/catalog.json", timeout=0.3)
+        finally:
+            stop.set()
+            server.close()
+        elapsed = time.monotonic() - started
+        self.assertIsNone(status)
+        self.assertLess(elapsed, 2.0)
+
     def test_run_stream_idle_timeout(self):
         started = time.monotonic()
         rc, _ = ct.run_stream(
@@ -343,16 +431,67 @@ class TestSecureRotation(unittest.TestCase):
         prev = {"session": ct.DEFAULT_SESSION, "api_key": "old-key", "active": False,
                 "secure": True, "tunnel_mode": "ssh", "tunnel_pref": "ssh"}
         args = self._run_up(
-            ["--secure"], prev,
+            ["--secure", "--needs-hf-token"], prev,
             [{}, {ct.DEFAULT_SESSION: {"hardware": "A100"}}],
             [self._ok_result("new-key")], save_state=mock.Mock())
-        ct.cmd_up(args)
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_pc_token_123"}), \
+                mock.patch.object(ct, "_upload_hf_token") as upload:
+            ct.cmd_up(args)
+        upload.assert_called_once_with(Path("colab.exe"), ct.DEFAULT_SESSION,
+                                       "hf_pc_token_123")
         params = ct.run_remote.call_args.args[2]
         self.assertTrue(params["rotate_key"])
         self.assertNotIn("api_key", params)
+        self.assertNotIn("hf_token", params)
+        self.assertEqual(params["hf_token_file"], ct.REMOTE_HF_TOKEN_FILE)
         save = ct.save_state
         self.assertNotIn("api_key", save.call_args_list[0].args[0])
         self.assertEqual(save.call_args_list[-1].args[0]["api_key"], "new-key")
+        self.assertNotIn("hf_pc_token_123", json.dumps([c.args[0] for c in save.call_args_list]))
+
+    def test_needs_hf_token_without_token_blocks_before_reserving(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {
+            "COLAB_T3_HOME": str(tmp / "state"),
+            "HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text("{}", encoding="utf-8")
+        args = ct.build_parser().parse_args([
+            "up", "--needs-hf-token", "--opencode-config", str(cfg), "--no-configure"])
+        with mock.patch.object(ct, "load_state", return_value={}), \
+                mock.patch.object(ct, "ensure_colab_cli",
+                                  side_effect=AssertionError("no debe reservar")), \
+                mock.patch.object(ct, "grab_gpu") as grab:
+            with self.assertRaises(ct.ToolError) as caught:
+                ct.cmd_up(args)
+        self.assertIn("HF_TOKEN", str(caught.exception))
+        grab.assert_not_called()
+
+    def test_upload_hf_token_uses_private_temp_file_and_cleans_it(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state"),
+                                           "HF_TOKEN": "hf_env_should_not_pass"})
+        env.start()
+        self.addCleanup(env.stop)
+        captured = {}
+
+        def fake_capture(cmd, **kwargs):
+            captured["cmd"] = [str(c) for c in cmd]
+            local = Path(captured["cmd"][captured["cmd"].index("upload") + 3])
+            captured["local"] = local
+            captured["content"] = local.read_text(encoding="utf-8")
+            captured["env"] = kwargs.get("env") or {}
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(ct, "run_capture", side_effect=fake_capture):
+            ct._upload_hf_token(Path("colab.exe"), "sess", "hf_upload_secret_123")
+        self.assertEqual(captured["content"], "hf_upload_secret_123\n")
+        self.assertEqual(captured["cmd"][-1], ct.REMOTE_HF_TOKEN_UPLOAD)
+        self.assertNotIn("hf_upload_secret_123", " ".join(captured["cmd"]))
+        self.assertNotIn("HF_TOKEN", captured["env"])
+        self.assertFalse(captured["local"].exists())
 
     def test_failed_bootstrap_does_not_overwrite_keyring(self):
         vault = mock.Mock()
@@ -436,11 +575,13 @@ class TestRemoteCaches(unittest.TestCase):
         marker = tmp / ".backend-vllm.json"
         marker.write_text(json.dumps({
             "backend": "vllm", "version_output": "0.9", "vllm_version": agent.VLLM_VERSION,
-            "vllm_bin_sha256": "hash", "wheel_commit": ""}), encoding="utf-8")
+            "vllm_bin_sha256": "hash", "vllm_package_sha256": "pkg-hash",
+            "wheel_commit": ""}), encoding="utf-8")
         def fake_run(cmd, **kwargs):
             raise AssertionError("no debe reinstalar")
         with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
                 mock.patch.object(agent, "sha256_file", return_value="hash"), \
+                mock.patch.object(agent, "_vllm_content_digest", return_value="pkg-hash"), \
                 mock.patch.object(agent, "run", side_effect=fake_run), \
                 mock.patch.object(agent, "_vllm_version_status", return_value=("ok", "0.9")) as version:
             agent.ensure_vllm("vllm")
@@ -449,20 +590,63 @@ class TestRemoteCaches(unittest.TestCase):
                 mock.patch.object(agent, "_vllm_version_status", return_value=("error", "")):
             self.assertFalse(agent._vllm_works())
 
-    def test_vllm_version_timeout_does_not_reinstall_loop(self):
+    def test_vllm_package_tamper_forces_reinstall(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        bin_file = self._fake_vllm_bin(tmp)
+        package_dir = tmp / "site" / "vllm"
+        package_dir.mkdir(parents=True)
+        (package_dir / "__init__.py").write_text("v1", encoding="utf-8")
+        marker = tmp / ".backend-vllm.json"
+        marker.write_text(json.dumps({
+            "backend": "vllm", "version_output": "0.9", "vllm_version": agent.VLLM_VERSION,
+            "vllm_bin_sha256": "hash",
+            "vllm_package_sha256": agent.VLLM_VERSION, "wheel_commit": ""}), encoding="utf-8")
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append([str(c) for c in cmd])
+            return subprocess.CompletedProcess(cmd, 0, "", None)
+        with mock.patch.object(agent, "_vllm_package_roots", return_value=[package_dir]), \
+                mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
+                mock.patch.object(agent, "sha256_file", return_value="hash"), \
+                mock.patch.object(agent, "run", side_effect=fake_run), \
+                mock.patch.object(agent, "_vllm_version_status",
+                                  side_effect=[("ok", "0.9"), ("ok", "0.9")]):
+            # Contenido correcto y version ok: reutiliza sin reinstalar.
+            marker.write_text(json.dumps({
+                "backend": "vllm", "version_output": "0.9", "vllm_version": agent.VLLM_VERSION,
+                "vllm_bin_sha256": "hash",
+                "vllm_package_sha256": agent._vllm_content_digest(), "wheel_commit": ""}),
+                encoding="utf-8")
+            agent.ensure_vllm("vllm")
+            self.assertEqual(calls, [])
+            # Manipular el paquete invalida el marker y reinstala.
+            (package_dir / "__init__.py").write_text("tampered", encoding="utf-8")
+            agent.ensure_vllm("vllm")
+        self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
+
+    def test_vllm_version_timeout_repairs_installation(self):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
         bin_file = self._fake_vllm_bin(tmp)
         (tmp / ".backend-vllm.json").write_text(json.dumps({
             "backend": "vllm", "vllm_version": agent.VLLM_VERSION,
-            "vllm_bin_sha256": "hash"}), encoding="utf-8")
+            "vllm_bin_sha256": "hash", "vllm_package_sha256": "pkg-hash"}),
+            encoding="utf-8")
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append([str(c) for c in cmd])
+            return subprocess.CompletedProcess(cmd, 0, "", None)
         with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
                 mock.patch.object(agent, "sha256_file", return_value="hash"), \
-                mock.patch.object(agent, "run", side_effect=AssertionError("no reinstalar")), \
-                mock.patch.object(agent, "_vllm_version_status", return_value=("timeout", "")) as version:
+                mock.patch.object(agent, "_vllm_content_digest", return_value="pkg-hash"), \
+                mock.patch.object(agent, "run", side_effect=fake_run), \
+                mock.patch.object(agent, "_vllm_version_status",
+                                  side_effect=[("timeout", ""), ("ok", "0.35")]):
             agent.ensure_vllm("vllm")
-        version.assert_called_once_with(timeout=30)
+        self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
 
     def test_vllm_other_backend_marker_cleared(self):
         agent = load_agent_module()
@@ -484,7 +668,7 @@ class TestRemoteCaches(unittest.TestCase):
         self.assertEqual(written["backend"], "vllm")
         self.assertEqual(written["version_output"], "vanilla 1.0")
 
-    def test_vllm_version_timeout_keeps_install(self):
+    def test_vllm_version_error_repairs_installation(self):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
@@ -492,13 +676,20 @@ class TestRemoteCaches(unittest.TestCase):
         marker = tmp / ".backend-vllm.json"
         marker.write_text(json.dumps({
             "backend": "vllm", "vllm_version": agent.VLLM_VERSION,
-            "vllm_bin_sha256": "hash"}), encoding="utf-8")
+            "vllm_bin_sha256": "hash", "vllm_package_sha256": "pkg-hash"}),
+            encoding="utf-8")
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append([str(c) for c in cmd])
+            return subprocess.CompletedProcess(cmd, 0, "", None)
         with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
                 mock.patch.object(agent, "sha256_file", return_value="hash"), \
-                mock.patch.object(agent, "run", side_effect=AssertionError("no reinstalar")), \
-                mock.patch.object(agent, "_vllm_version_status", return_value=("timeout", "")) as version:
+                mock.patch.object(agent, "_vllm_content_digest", return_value="pkg-hash"), \
+                mock.patch.object(agent, "run", side_effect=fake_run), \
+                mock.patch.object(agent, "_vllm_version_status",
+                                  side_effect=[("error", ""), ("ok", "0.35")]):
             agent.ensure_vllm("vllm")
-        version.assert_called_once_with(timeout=30)
+        self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
 
     def test_progress_bytes_dedupes_nested_roots(self):
         agent = load_agent_module()
@@ -584,6 +775,19 @@ class TestRemoteCaches(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "setup.py\n", None)
         with mock.patch.object(agent, "run", side_effect=wrong_commit):
             self.assertFalse(agent._git_clone_valid(tmp))
+        def with_untracked(text):
+            def fake(cmd, **kwargs):
+                if "status" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, text, None)
+                return ok_run(cmd, **kwargs)
+            return fake
+        with mock.patch.object(agent, "run", side_effect=with_untracked("?? evil.py\n")):
+            self.assertFalse(agent._git_clone_valid(tmp))
+            self.assertFalse(agent._git_clone_valid(tmp, allow_build_artifacts=True))
+        with mock.patch.object(agent, "run",
+                               side_effect=with_untracked("?? pkg.egg-info/PKG-INFO\n")):
+            self.assertFalse(agent._git_clone_valid(tmp))
+            self.assertTrue(agent._git_clone_valid(tmp, allow_build_artifacts=True))
 
 
 class TestReservationAndOrder(unittest.TestCase):
@@ -1206,19 +1410,25 @@ class TestStudioPart2(unittest.TestCase):
         self.assertLessEqual(w.next_poll, time.monotonic() + 6)
         poll.assert_not_called()
 
-    def test_running_task_is_not_discarded_or_duplicated(self):
+    def test_hanging_task_expires_and_stale_result_is_ignored(self):
         w = self.window()
         w.tasks = {"download"}
-        w.task_started = {"download": time.monotonic() - studio.TASK_DEADLINE - 1}
+        w.task_generations = {"download": 1}
+        w.task_started = {"download": time.monotonic() - studio.task_deadline("download") - 1}
         w.task_finished = {}
         w.tick()
-        self.assertIn("download", w.tasks)
+        self.assertNotIn("download", w.tasks)
+        self.assertEqual(w.task_generations["download"], 2)
         with mock.patch.object(studio.Studio, "background", REAL_STUDIO_BACKGROUND), \
                 mock.patch.object(studio.threading.Thread, "start"):
-            w.tasks = {"download"}
-            w.task_started = {"download": time.monotonic()}
-            w.task_finished = {}
-            self.assertFalse(w.background("download", lambda: None))
+            self.assertTrue(w.background("download", lambda: None))
+            current = w.task_generations["download"]
+            self.assertIn("download", w.tasks)
+            w._task_completed("download", 1, RuntimeError("viejo"))
+            self.assertIn("download", w.tasks)
+            w._expire_task("download")
+            self.assertNotIn("download", w.tasks)
+            self.assertGreater(w.task_generations["download"], current)
 
     def test_stale_poll_serial_does_not_clobber_new_poll_or_info(self):
         w = self.window(active=True)

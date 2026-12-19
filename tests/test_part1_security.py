@@ -290,7 +290,7 @@ class TestValidationAndLocks(unittest.TestCase):
         prev["tunnel_pref"] = "ssh"
         self.assertEqual(ct.resolve_up_options(args, prev)["tunnel"], "ssh")
 
-    def test_stale_lock_break_is_atomic_and_has_age_limit(self):
+    def test_stale_lock_break_is_atomic_and_live_owner_is_never_broken(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent = load_agent_module()
         for client in (ct, agent):
@@ -325,15 +325,32 @@ class TestValidationAndLocks(unittest.TestCase):
                 self.assertEqual(len(acquired), 2)
                 self.assertEqual(peak, 1)
                 self.assertFalse(lock.exists())
-                # Un lock con PID vivo pero demasiado antiguo tambien es stale.
+                # Un dueño vivo nunca pierde su lock por superar LOCK_MAX_AGE.
                 old = lock.with_name(lock.name + ".old")
                 old.write_text(f"{os.getpid() + 777}:1:x:{time.time() - client.LOCK_MAX_AGE - 5}",
                                encoding="ascii")
                 with mock.patch.object(client, "pid_alive", return_value=True):
-                    self.assertTrue(client._lock_is_stale(old))
-                    with client.file_lock(old, timeout=1):
+                    self.assertFalse(client._lock_is_stale(old))
+                    with self.assertRaises(Exception):
+                        with client.file_lock(old, timeout=0.1):
+                            pass
+                old.unlink()
+                # El lock remoto con otro run_id solo se rompe si el heartbeat
+                # caduco; si sigue fresco no se pisa una accion concurrente.
+                if client is agent:
+                    prev = tmp / "agent-prev.lock"
+                    prev.write_text(f"{os.getpid()}:1:x:{time.time():.6f}:{'0' * 32}",
+                                    encoding="ascii")
+                    self.assertFalse(agent._lock_is_stale(prev))
+                    with self.assertRaises(Exception):
+                        with agent.file_lock(prev, timeout=0.1):
+                            pass
+                    stale_ts = time.time() - agent.LOCK_HEARTBEAT_STALE - 5
+                    os.utime(prev, (stale_ts, stale_ts))
+                    self.assertTrue(agent._lock_is_stale(prev))
+                    with agent.file_lock(prev, timeout=1):
                         pass
-                self.assertFalse(old.exists())
+                    self.assertFalse(prev.exists())
                 # El mensaje de timeout incluye la ruta del lock.
                 held = lock.with_name(lock.name + ".held")
                 held.write_text(f"{os.getpid()}:1:x:{time.time():.6f}", encoding="ascii")
@@ -341,6 +358,29 @@ class TestValidationAndLocks(unittest.TestCase):
                     with client.file_lock(held, timeout=0.1):
                         pass
                 self.assertIn(str(held), str(ctx.exception))
+
+    def test_remote_lock_heartbeat_refreshes_mtime_only_for_own_token(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = load_agent_module()
+        lock = tmp / "heartbeat.lock"
+        with mock.patch.object(agent, "LOCK_HEARTBEAT_INTERVAL", 0.05):
+            with agent.file_lock(lock, timeout=1):
+                before = lock.stat().st_mtime
+                time.sleep(0.25)
+                after = lock.stat().st_mtime
+        self.assertGreater(after, before)
+        self.assertFalse(lock.exists())
+        foreign = tmp / "foreign.lock"
+        with mock.patch.object(agent, "LOCK_HEARTBEAT_INTERVAL", 0.05):
+            with agent.file_lock(foreign, timeout=1):
+                foreign.write_text(f"{os.getpid()}:x:y:z:{agent.LOCK_RUN_ID}",
+                                   encoding="ascii")
+                old = time.time() - 120
+                os.utime(foreign, (old, old))
+                before = foreign.stat().st_mtime
+                time.sleep(0.2)
+                self.assertEqual(foreign.stat().st_mtime, before)
+        foreign.unlink(missing_ok=True)
 
     def test_replace_json_preserves_symlink(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -692,10 +732,31 @@ class TestRemoteAgentHardening(unittest.TestCase):
         flat = " ".join(" ".join(map(str, c)) for c in commands)
         self.assertIn(self.agent.MISTRAL_FORK_WHEEL_COMMIT, flat)
         self.assertIn("checkout", flat)
+        for pin in ("setuptools==80.9.0", "setuptools-rust==1.13.0",
+                    "mistral-common==2.0.0rc1", "torch==2.14.0",
+                    "flashinfer-python==0.7.6.post1", "huggingface_hub==2.8.0"):
+            self.assertIn(pin, flat)
+        self.assertNotIn(">=", flat)
+        self.assertNotIn("-U", flat)
+        for pins in (self.agent.HF_HUB_PINS, self.agent.VLLM_PINS):
+            self.assertTrue(pins)
+            for pin in pins:
+                self.assertIn("==", pin)
+                self.assertNotIn(">=", pin)
         mirror = " ".join(" ".join(map(str, c))
                           for c in backends.mistral_fork_install_commands("/content/colab-t3"))
         self.assertIn(backends.MISTRAL_FORK_WHEEL_COMMIT, mirror)
         self.assertIn("checkout", mirror)
+        self.assertEqual(self.agent.HF_HUB_VERSION, backends.HF_HUB_VERSION)
+        self.assertEqual(self.agent.VLLM_VERSION, backends.VLLM_VERSION)
+        self.assertEqual(self.agent.TORCH_VERSION, backends.TORCH_VERSION)
+        self.assertEqual(self.agent.MISTRAL_FORK_BUILD_PINS,
+                         backends.MISTRAL_FORK_BUILD_PINS)
+        self.assertEqual(self.agent.MISTRAL_FORK_RUNTIME_PINS,
+                         backends.MISTRAL_FORK_RUNTIME_PINS)
+        self.assertIn("==", ct.COLAB_CLI_SPEC)
+        self.assertNotIn(">=", ct.COLAB_CLI_SPEC)
+        self.assertNotIn("<", ct.COLAB_CLI_SPEC)
 
     def test_ensure_vllm_pins_version(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -704,9 +765,39 @@ class TestRemoteAgentHardening(unittest.TestCase):
         self.agent.run = lambda cmd, **kwargs: calls.append([str(c) for c in cmd])
         with mock.patch.object(self.agent.shutil, "which", return_value="vllm"):
             self.agent.ensure_vllm("vllm")
-        self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
+        command = next(cmd for cmd in calls if "vllm==0.35.0" in cmd)
+        self.assertIn("torch==2.14.0", command)
+        self.assertIn("flashinfer-python==0.7.6.post1", command)
+        self.assertIn("huggingface_hub==2.8.0", command)
+        self.assertNotIn("-U", command)
         marker = json.loads((tmp / ".backend-vllm.json").read_text(encoding="utf-8"))
         self.assertEqual(marker["vllm_version"], "0.35.0")
+
+    def test_ensure_hf_hub_uses_exact_pins_and_no_upgrade(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.agent.WORK = tmp
+        calls = []
+        self.agent.run = lambda cmd, **kwargs: calls.append([str(c) for c in cmd])
+        with mock.patch.dict(sys.modules, {"huggingface_hub": None, "hf_xet": None}):
+            with mock.patch("builtins.__import__", side_effect=ImportError):
+                with self.assertRaises(Exception):
+                    self.agent.ensure_hf_hub()
+        command = next(cmd for cmd in calls if "pip" in cmd)
+        self.assertIn("huggingface_hub[hf_xet]==2.8.0", command)
+        self.assertIn("hf-xet==1.8.2", command)
+        self.assertNotIn("-U", command)
+        self.assertFalse(any(">=" in part for part in command))
+
+    def test_colab_env_strips_hf_token_by_default(self):
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_secreto12345",
+                                          "HUGGING_FACE_HUB_TOKEN": "hf_otro12345",
+                                          "OTRA": "1"}):
+            clean = ct.colab_env()
+            kept = ct.colab_env(keep_hf_token=True)
+        self.assertNotIn("HF_TOKEN", clean)
+        self.assertNotIn("HUGGING_FACE_HUB_TOKEN", clean)
+        self.assertEqual(clean.get("OTRA"), "1")
+        self.assertEqual(kept.get("HF_TOKEN"), "hf_secreto12345")
 
     def test_ensure_vllm_rejects_modified_binary(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -715,7 +806,9 @@ class TestRemoteAgentHardening(unittest.TestCase):
         binary.write_text("v1", encoding="utf-8")
         calls = []
         self.agent.run = lambda cmd, **kwargs: calls.append([str(c) for c in cmd])
-        with mock.patch.object(self.agent.shutil, "which", return_value=str(binary)):
+        with mock.patch.object(self.agent.shutil, "which", return_value=str(binary)), \
+                mock.patch.object(self.agent, "_vllm_content_digest", return_value="pkg"), \
+                mock.patch.object(self.agent, "_vllm_version_status", return_value=("ok", "0.35")):
             self.agent.ensure_vllm("vllm")
             self.assertEqual(len(calls), 1)
             self.agent.ensure_vllm("vllm")
@@ -1017,7 +1110,7 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
         self.addCleanup(env.stop)
 
         def fake_stream(cmd, **kwargs):
-            seen.append(kwargs)
+            seen.append((cmd, kwargs))
             path = Path(cmd[cmd.index("-f") + 1])
             source = path.read_text(encoding="utf-8")
             nonce = re.search(r'"_nonce": "([0-9a-f]+)"', source).group(1)
@@ -1031,12 +1124,37 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
                                             Path("colab.exe"), echo=True)
         self.assertEqual(result["api_key"], "NEWSECRET")
         self.assertNotIn("NEWSECRET", out)
-        self.assertIn("COLAT3_RESULT=", seen[0]["hide_prefixes"])
+        self.assertIn("COLAT3_RESULT=", seen[0][1]["hide_prefixes"])
         with mock.patch.object(ct, "run_stream",
                                return_value=(0, 'COLAT3_RESULT={"ok":true,"fake":true}\n')):
             _rc, _out, result2 = ct.run_remote(ct.REMOTE_AGENT, "s", {"action": "bootstrap"},
                                                Path("colab.exe"), echo=False)
         self.assertIsNone(result2)
+
+    def test_run_remote_rejects_hf_token_in_params_and_only_passes_file_path(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp)})
+        env.start()
+        self.addCleanup(env.stop)
+        with self.assertRaises(ValueError):
+            ct.run_remote(
+                ct.REMOTE_AGENT, "s", {"action": "bootstrap", "hf_token": "hf_param_token_999"},
+                Path("colab.exe"), echo=False)
+        seen = {}
+
+        def fake_stream(cmd, **kwargs):
+            seen["cmd"] = list(cmd)
+            seen["source"] = Path(cmd[cmd.index("-f") + 1]).read_text(encoding="utf-8")
+            return 0, "salida sin secretos\n"
+
+        with mock.patch.object(ct, "run_stream", side_effect=fake_stream):
+            _rc, _out, _result = ct.run_remote(
+                ct.REMOTE_AGENT, "s",
+                {"action": "bootstrap", "hf_token_file": ct.REMOTE_HF_TOKEN_FILE},
+                Path("colab.exe"), echo=False)
+        self.assertNotIn('"hf_token":', seen["source"])
+        self.assertIn('"hf_token_file"', seen["source"])
+        self.assertNotIn("hf_param_token_999", " ".join(seen["cmd"]))
 
     def test_run_stream_hides_prefixed_lines(self):
         out = io.StringIO()
