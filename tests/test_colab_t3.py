@@ -347,11 +347,16 @@ class TestRemoteAgent(unittest.TestCase):
     def test_auto_context_by_vram(self):
         f = "Qwen4-35B-A3B-Cyber-Q4_K_M.gguf"
         rc = self.agent.resolve_context
-        self.assertEqual(rc({"model_file": f, "context": 0}, {"vram_mib": 81920}), 131072)  # A100 80 GB
-        self.assertEqual(rc({"model_file": f, "context": 0}, {"vram_mib": 40960}), 32768)   # A100 40 GB
-        self.assertEqual(rc({"model_file": f, "context": 65536}, {"vram_mib": 81920}), 65536)
+        base = {"model_file": f, "size_gib": 30.63, "kv_kib": 80,
+                "context_limit": 131072}
+        self.assertEqual(rc(dict(base, context=0), {"vram_mib": 81920}), 131072)  # A100 80 GB
+        self.assertEqual(rc(dict(base, context=0), {"vram_mib": 40960}), 16384)   # A100 40 GB (0.92)
+        self.assertEqual(rc(dict(base, context=65536), {"vram_mib": 81920}), 65536)
         with self.assertRaises(RuntimeError):
-            rc({"model_file": f, "context": 0}, {"vram_mib": 23028})  # L4 24 GB: no cabe
+            rc(dict(base, context=0), {"vram_mib": 23028})  # L4 24 GB: no cabe
+        # Sin tamano no se adivina un tier ciego.
+        with self.assertRaisesRegex(RuntimeError, "--size-gib"):
+            rc({"model_file": f, "context": 0}, {"vram_mib": 81920})
 
     def test_expected_config(self):
         params = {"repo": "org/model", "alias": "m", "model_file": "f.gguf", "mmproj_file": "mm.gguf",

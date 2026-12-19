@@ -1,6 +1,8 @@
 """Pruebas offline de la parte 3 de la auditoría 1.5.0 (API, visión y rendimiento)."""
 import hashlib
 import importlib.util
+import json
+import os
 import tempfile
 import types
 import unittest
@@ -71,12 +73,34 @@ class VisionAuditTests(unittest.TestCase):
         self.assertTrue(models.config_vision({"vision_config": {}}, "Custom"))
         self.assertTrue(models.config_vision({}, "Qwen2_5_VLForConditionalGeneration"))
         self.assertTrue(models.config_vision({}, "Gemma3ForConditionalGeneration"))
+        self.assertTrue(models.config_vision({"model_type": "qwen2_vl"}, "Custom"))
+        self.assertFalse(models.config_vision({"model_type": "qwen2_vl_audio"}, "Custom"))
+        self.assertFalse(models.config_vision({"model_type": "vision_encoder"}, "Custom"))
         data = self._safetensors_data({
             "architectures": ["Qwen3VLForConditionalGeneration"],
             "model_type": "qwen3_vl", "max_position_embeddings": 131072})
         with mock.patch.object(models, "hf_json", return_value=data):
             model = models.search("org/vl")[0]
         self.assertTrue(model.vision)
+
+    def test_smoke_vision_timeout_is_capped_leaving_time_for_text(self):
+        captured = {}
+        body = {"choices": [{"message": {"content": "OK"}}]}
+
+        def fake_vision(base, key, model, timeout=600, backend="llamacpp"):
+            captured["timeout"] = timeout
+            return False, "vision: timeout"
+
+        with mock.patch.object(cli, "smoke_vision", side_effect=fake_vision), \
+                mock.patch.object(cli, "http_json", return_value=(200, body, "")):
+            report = {}
+            good, detail = cli.smoke_chat("http://localhost", "k", "m", timeout=600,
+                                          has_vision=True, vision_report=report)
+        self.assertTrue(good, detail)
+        self.assertLessEqual(captured["timeout"], cli.VISION_SMOKE_TIMEOUT)
+        self.assertGreater(captured["timeout"], 0)
+        self.assertFalse(report["ok"])
+        self.assertIn("aviso: vision", detail)
 
 
 class ToolParserAuditTests(unittest.TestCase):
@@ -105,16 +129,27 @@ class ToolParserAuditTests(unittest.TestCase):
         self.assertEqual(parser("LlamaForCausalLM", "llama", "meta-llama/Llama-3.1-8B-Instruct"),
                          "llama3_json")
         self.assertEqual(parser("LlamaForCausalLM", "llama", "meta-llama/Llama-2-7b-chat-hf"), "")
-        self.assertEqual(parser("MistralForCausalLM", "mistral", "org/Mistral-7B-Instruct"), "mistral")
+        self.assertEqual(parser("LlamaForCausalLM", "llama", "meta-llama/Llama-4-Scout"), "llama4_json")
+        self.assertEqual(parser("LlamaForCausalLM", "llama", "org/CodeLlama-7b"), "")
+        self.assertEqual(parser("LlamaForCausalLM", "llama", "org/Vicuna-7b"), "")
+        self.assertEqual(parser("LlamaForCausalLM", "llama", ""), "")
+        self.assertEqual(parser("MistralForCausalLM", "mistral", "org/Mistral-7B-Instruct-v0.3"),
+                         "mistral")
+        self.assertEqual(parser("MistralForCausalLM", "mistral", "mistralai/Mistral-7B-v0.1"), "")
+        self.assertEqual(parser("MistralForCausalLM", "mistral",
+                                "mistralai/Mistral-7B-Instruct-v0.2"), "")
         self.assertEqual(parser("PixtralForConditionalGeneration", "pixtral", "org/Pixtral"), "mistral")
         self.assertEqual(parser("MixtralForCausalLM", "mixtral", "mistralai/Mixtral-8x7B"), "")
         self.assertEqual(parser("DeepseekV3ForCausalLM", "deepseek_v3", "org/DeepSeek-V3"),
                          "deepseek_v3")
+        self.assertEqual(parser("DeepseekV3ForCausalLM", "deepseek_v3", "org/DeepSeek-V3.1"),
+                         "deepseek_v31")
         self.assertEqual(parser("DeepseekV3ForCausalLM", "deepseek_v3", "org/DeepSeek-R1"), "")
         self.assertEqual(parser("DeepseekV3ForCausalLM", "deepseek_v3",
                                 "org/DeepSeek-R1-Distill-Qwen-32B"), "")
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4-9B-Instruct"), "")
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4.5-Air"), "glm45")
+        self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-5"), "")
         self.assertEqual(parser("GraniteForCausalLM", "granite", "org/granite"), "granite")
         self.assertEqual(parser("GptOssForCausalLM", "gpt_oss", "org/gpt-oss-20b"), "openai")
 
@@ -166,6 +201,41 @@ class DownloadProgressAuditTests(unittest.TestCase):
         self.assertGreaterEqual(seen["gguf"][1], 1024 * 1024)
         self.assertEqual(seen["snapshot"][0], 0)
         self.assertEqual(seen["snapshot"][1], 2 * 1024 * 1024)
+
+    def test_progress_counts_real_hashed_incomplete_under_download_cache(self):
+        agent = load_agent()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = tmp / "models" / "org" / "model"
+        download = folder / ".cache" / "huggingface" / "download"
+        download.mkdir(parents=True)
+        temp_file = download / "a1b2c3d4.e5f60708.incomplete"
+        temp_file.write_bytes(b"x" * 1234)
+        (folder / "unrelated.incomplete").write_bytes(b"u" * 999)
+        self.assertEqual(agent._download_progress_bytes(folder, ["model.gguf"]), 1234)
+        temp_file.write_bytes(b"x" * 5000)
+        self.assertEqual(agent._download_progress_bytes(folder, ["model.gguf"]), 5000)
+
+    def test_growing_hashed_incomplete_does_not_trigger_false_stall(self):
+        agent = load_agent()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = tmp / "models" / "org" / "model"
+        download = folder / ".cache" / "huggingface" / "download"
+        download.mkdir(parents=True)
+        temp_file = download / "abcdef0123.aabbccdd.incomplete"
+        worker = (
+            "import time, pathlib\n"
+            f"p = pathlib.Path({str(temp_file)!r})\n"
+            "for _ in range(20):\n"
+            "    with p.open('ab') as f: f.write(b'x' * 1024)\n"
+            "    time.sleep(0.04)\n"
+        )
+        with mock.patch.object(agent, "HF_STALL_TIMEOUT", 0.35), \
+                mock.patch.object(agent, "HF_DOWNLOAD_DEADLINE", 5.0):
+            agent._run_hf_download_worker(
+                "modelo", {"mode": "snapshot"},
+                lambda: agent._download_progress_bytes(folder, ["model.gguf"]),
+                interval=0.05, worker_code=worker)
+        self.assertGreaterEqual(temp_file.stat().st_size, 20 * 1024)
 
 
 class HashAndHeartbeatAuditTests(unittest.TestCase):
@@ -255,13 +325,17 @@ class HashAndHeartbeatAuditTests(unittest.TestCase):
         self.assertEqual(len(tar_timeouts), 2)
         self.assertTrue(all(value is None or value > 300 for value in tar_timeouts))
 
-    def test_cmd_login_has_timeout_and_idle_watchdog(self):
+    def test_cmd_login_has_generous_timeout_and_idle_watchdog(self):
         with mock.patch.object(cli, "ensure_colab_cli", return_value=Path("colab.exe")), \
                 mock.patch.object(cli, "colab_command", return_value=["colab.exe", "sessions"]), \
-                mock.patch.object(cli, "run_stream", return_value=(0, "")) as run:
+                mock.patch.object(cli, "run_stream", return_value=(0, "OK")) as run:
             self.assertEqual(cli.cmd_login(SimpleNamespace()), 0)
-        self.assertEqual(run.call_args.kwargs.get("timeout"), cli.SESSION_TIMEOUT)
-        self.assertEqual(run.call_args.kwargs.get("idle_timeout"), cli.SESSION_TIMEOUT)
+        idle = run.call_args.kwargs.get("idle_timeout")
+        total = run.call_args.kwargs.get("timeout")
+        self.assertIsNotNone(idle)
+        self.assertGreaterEqual(idle, 600)
+        self.assertTrue(total is None or total >= 900)
+        self.assertGreaterEqual(total if total is not None else 900, idle)
 
 
 class ContextAndKvAuditTests(unittest.TestCase):
@@ -380,6 +454,161 @@ class ContextAndKvAuditTests(unittest.TestCase):
         mla = {"num_hidden_layers": 60, "num_attention_heads": 128,
                "kv_lora_rank": 512, "qk_rope_head_dim": 64, "torch_dtype": "bfloat16"}
         self.assertEqual(models.kv_kib_from_config(mla), 68)
+
+    def test_unknown_size_or_vram_is_rejected_instead_of_blind_tiers(self):
+        resolve = self.agent.resolve_context
+        with self.assertRaisesRegex(RuntimeError, "--size-gib"):
+            resolve({"format": "gguf", "model_file": "manual-70b.gguf", "context": 32768},
+                    {"name": "NVIDIA A100", "vram_mib": 40960})
+        with self.assertRaisesRegex(RuntimeError, "--size-gib"):
+            resolve({"format": "gguf", "model_file": "x.gguf", "size_gib": 0, "context": 0},
+                    {"name": "NVIDIA A100", "vram_mib": 40960})
+        with self.assertRaises(RuntimeError):
+            resolve({"format": "gguf", "model_file": "x.gguf", "size_gib": 20,
+                     "kv_kib": 128, "context": 0}, {"name": "NVIDIA A100", "vram_mib": 0})
+
+    def test_catalog_fallback_only_lends_limit_not_kv_or_size(self):
+        args = cli.build_parser().parse_args([
+            "up", "--repo", "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF",
+            "--model-file", "otro-archivo-Q8_0.gguf", "--no-mmproj"])
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["context_limit"], 32768)
+        self.assertEqual(opts["kv_kib"], 128)
+        self.assertEqual(opts["size_gib"], 0.0)
+        self.assertEqual(opts["projection_gib"], 0.0)
+
+    def test_inherited_kv_size_projection_require_same_repo(self):
+        args = cli.build_parser().parse_args([
+            "up", "--repo", "org/nuevo", "--model-file", "n.gguf", "--no-mmproj"])
+        previous = {"session": cli.DEFAULT_SESSION, "repo": "org/viejo",
+                    "kv_kib": 999, "size_gib": 12.0, "projection_gib": 0.5}
+        opts = cli.resolve_up_options(args, previous)
+        self.assertEqual(opts["kv_kib"], 128)
+        self.assertEqual(opts["size_gib"], 0.0)
+        self.assertEqual(opts["projection_gib"], 0.0)
+        same_args = cli.build_parser().parse_args([
+            "up", "--repo", "org/viejo", "--model-file", "n.gguf", "--no-mmproj"])
+        same = cli.resolve_up_options(same_args, previous)
+        self.assertEqual(same["kv_kib"], 999)
+        self.assertAlmostEqual(same["size_gib"], 12.0)
+
+    def test_unknown_context_limit_caps_gguf_auto_to_conservative_limit(self):
+        resolve = self.agent.resolve_context
+        params = {"format": "gguf", "model_file": "x.gguf", "size_gib": 14.61,
+                  "kv_kib": 52, "context_limit": 0, "context": 0, "mmproj_file": ""}
+        gpu = {"name": "NVIDIA H200", "vram_mib": 140 * 1024}
+        self.assertEqual(resolve(dict(params), gpu), 32768)
+        self.assertEqual(resolve(dict(params, context=1048576), gpu), 32768)
+
+    def test_remote_sliding_kv_does_not_underestimate_intermediate_context(self):
+        agent = self.agent
+        # sliding 128 KiB/tok con ventana 8192: a 4096 tokens ocupa 0,5 GiB,
+        # no los 0,125 GiB del promedio lineal.
+        params = {"format": "gguf", "model_file": "sliding.gguf", "size_gib": 10.0,
+                  "kv_kib": 32, "kv_full_kib": 0, "kv_sliding_kib": 128, "kv_window": 8192,
+                  "context_limit": 32768, "context": 0, "mmproj_file": ""}
+        self.assertAlmostEqual(
+            agent.estimate_memory_gib(10.0, 32, 4096, "llamacpp", 0.0, 0, 128, 8192),
+            12.9, places=2)
+        with self.assertRaises(RuntimeError):
+            agent.resolve_context(dict(params), {"name": "NVIDIA A100", "vram_mib": 14000})
+        # El pipeline CLI/modelo transmite el desglose sliding.
+        model = models.Model("H", "org/h.gguf", "h.gguf", "General", 10.0, 32, 32768,
+                             kv_full=0, kv_sliding=128, kv_window=8192)
+        opts = cli.resolve_up_options(
+            cli.build_parser().parse_args(model.args(8192, False)), {})
+        self.assertEqual((opts["kv_full_kib"], opts["kv_sliding_kib"], opts["kv_window"]),
+                         (0, 128, 8192))
+
+    def test_gpu_compatibility_classifies_with_092_budget(self):
+        params = {"format": "gguf", "backend": "llamacpp", "model_file": "x.gguf",
+                  "size_gib": 10.0, "kv_kib": 0, "mmproj_file": ""}
+        state, reason = self.agent.gpu_compatibility(
+            params, {"name": "NVIDIA A100", "vram_mib": 13312}, context=0)
+        self.assertEqual((state, reason), ("incompatible", "vram"))
+        reducing = {"format": "gguf", "backend": "llamacpp", "model_file": "x.gguf",
+                    "size_gib": 10.0, "kv_kib": 128, "mmproj_file": ""}
+        state, reason = self.agent.gpu_compatibility(
+            reducing, {"name": "NVIDIA A100", "vram_mib": 20480}, context=65536)
+        self.assertEqual((state, reason), ("limited", "reduce-context"))
+
+    def test_bootstrap_validation_accepts_and_bounds_new_resource_params(self):
+        valid = {"format": "gguf", "backend": "llamacpp", "repo": "org/model",
+                 "model_file": "model.gguf", "mmproj_file": "mmproj.gguf", "alias": "model",
+                 "context": 4096, "output": 1024, "port": 8090, "llama_tag": "b13335",
+                 "size_gib": 30.63, "projection_gib": 0.84, "download_gib": 31.47,
+                 "kv_kib": 80, "kv_full_kib": 2, "kv_sliding_kib": 2, "kv_window": 1024}
+        self.agent.validate_bootstrap_params(valid)
+        bad = [
+            dict(valid, size_gib=-1), dict(valid, size_gib=float("nan")),
+            dict(valid, projection_gib=-0.1), dict(valid, projection_gib=float("inf")),
+            dict(valid, kv_kib=-1), dict(valid, kv_full_kib="x"),
+            dict(valid, kv_sliding_kib=-2), dict(valid, kv_window=1048577),
+            dict(valid, kv_window=True),
+        ]
+        for case in bad:
+            with self.subTest(case=case), self.assertRaises(RuntimeError):
+                self.agent.validate_bootstrap_params(case)
+
+
+class UpStateAuditTests(unittest.TestCase):
+    def _run_up(self, smoke_side_effect, bootstrap_extra=None, args_extra=()):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        bootstrap = {"ok": True, "reused": False, "gpu_name": "NVIDIA A100",
+                     "vram_gib": 40.0, "driver": "1", "context": 8192, "output": 4096,
+                     "alias": cli.DEFAULT_ALIAS, "served_model_id": cli.DEFAULT_ALIAS,
+                     "port": 8090, "api_key": "k", "instance_id": "i", "config_hash": "h"}
+        bootstrap.update(bootstrap_extra or {})
+        args = cli.build_parser().parse_args([
+            "up", "--session", "s", "--no-configure", "--tunnel", "ssh", *args_extra])
+        patches = [
+            mock.patch.object(cli, "ensure_colab_cli", return_value=Path("colab.exe")),
+            mock.patch.object(cli, "get_sessions", return_value={"s": {"hardware": "A100"}}),
+            mock.patch.object(cli, "ensure_ssh_identity", return_value=Path("key")),
+            mock.patch.object(cli, "port_in_use", return_value=False),
+            mock.patch.object(cli, "run_remote", return_value=(0, "", bootstrap)),
+            mock.patch.object(cli, "open_ssh_tunnel",
+                              return_value=("http://127.0.0.1:18080/v1", 123)),
+            mock.patch.object(cli, "check_endpoint",
+                              return_value={"ok": True, "health_status": 200,
+                                            "models_status": 200,
+                                            "models": [cli.DEFAULT_ALIAS], "detail": ""}),
+            mock.patch.object(cli, "smoke_chat", side_effect=smoke_side_effect),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.assertEqual(cli.cmd_up(args), 0)
+        state = json.loads(cli.state_path().read_text(encoding="utf-8"))
+        self.last_tmp = tmp
+        return state
+
+    def test_up_degrades_vision_and_uses_vision_report_for_state(self):
+        def smoke(base, key, model, backend="llamacpp", has_vision=False, vision_report=None):
+            if isinstance(vision_report, dict):
+                vision_report.update(ok=False, detail="vision: wrong color")
+            return True, "0.2s; aviso: vision no disponible (vision: wrong color)"
+
+        state = self._run_up(smoke)
+        self.assertTrue(state["chat_ok"])
+        self.assertFalse(state["vision_ok"])
+        self.assertTrue(state["active"])
+
+    def test_up_declares_tools_unsupported_without_testing_them(self):
+        def smoke(base, key, model, backend="llamacpp", has_vision=False, vision_report=None):
+            if isinstance(vision_report, dict):
+                vision_report["ok"] = True
+            return True, "0.2s"
+
+        with mock.patch.object(cli, "test_tools", return_value=True) as test_tools:
+            state = self._run_up(smoke, {"tools_supported": False},
+                                 args_extra=["--test-tools"])
+        self.assertFalse(state["tools_supported"])
+        self.assertFalse(state["tools_ok"])
+        test_tools.assert_not_called()
 
 
 if __name__ == "__main__":

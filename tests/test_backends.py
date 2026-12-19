@@ -559,7 +559,7 @@ class RemoteAgentTests(unittest.TestCase):
         cfg = self.agent.expected_config(params, 8192)
         self.assertEqual(cfg["model_files"], ["main.gguf", "ngram.gguf"])
         uncensored = {"model_file": "Qwen4-35B-A3B-Uncensored-i1-IQ3_M.gguf",
-                      "context": 4096}
+                      "size_gib": 10.0, "kv_kib": 64, "context": 4096}
         self.assertEqual(self.agent.resolve_context(uncensored, {"vram_mib": 16384}), 4096)
 
     def test_mmproj_is_not_treated_as_shard(self):

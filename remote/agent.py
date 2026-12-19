@@ -629,32 +629,37 @@ else:
 def _download_progress_bytes(folder, files=None):
     """Bytes de progreso de la descarga en curso.
 
-    Con `files` solo cuentan esos destinos y sus archivos incompletos conocidos
-    (en el destino o en .cache/huggingface/download). Nunca recorre las caches
-    globales HF/Xet: escrituras ajenas no deben simular progreso ni competir
-    con la descarga.
+    Con `files` solo cuentan esos destinos finales, los `.incomplete` directos
+    y los temporales `*.incomplete` bajo `.cache/huggingface/download/**`
+    (huggingface_hub los nombra `<hash>.<etag>.incomplete` y solo renombra al
+    destino al completar). Nunca recorre las caches globales HF/Xet: escrituras
+    ajenas no deben simular progreso ni competir con la descarga.
     """
     root = Path(folder)
     names = [str(name) for name in (files or ()) if name]
     if names:
         total = 0
         for name in names:
-            candidates = (
-                root / name,
-                root / (name + ".incomplete"),
-                root / ".cache" / "huggingface" / "download" / (name + ".incomplete"),
-            )
-            seen = set()
-            for candidate in candidates:
-                key = str(candidate)
-                if key in seen:
-                    continue
-                seen.add(key)
+            for candidate in (root / name, root / (name + ".incomplete")):
                 try:
                     if candidate.is_file():
                         total += candidate.stat().st_size
                 except OSError:
                     pass
+        download_cache = root / ".cache" / "huggingface" / "download"
+        try:
+            has_cache = download_cache.is_dir()
+        except OSError:
+            has_cache = False
+        if has_cache:
+            for dirpath, _dirnames, filenames in os.walk(download_cache):
+                for filename in filenames:
+                    if not filename.endswith(".incomplete"):
+                        continue
+                    try:
+                        total += os.path.getsize(os.path.join(dirpath, filename))
+                    except OSError:
+                        pass
         return total
     try:
         if not root.is_dir():
@@ -1324,13 +1329,33 @@ def parse_compute_capability(value, gpu_name=""):
     return None
 
 
-def estimate_memory_gib(size_gib, kv_kib, context, backend="llamacpp", projection_gib=0.0):
+def estimate_memory_gib(size_gib, kv_kib, context, backend="llamacpp", projection_gib=0.0,
+                        kv_full_kib=0, kv_sliding_kib=0, kv_window=0):
     size = float(size_gib or 0)
     overhead = (max(2.4, size * .12) if backend == "llamacpp" else
                 max(4.0, size * .07) if backend == "vllm-mistral-fork" else
                 max(3.0, size * .08))
-    kv = (max(0, int(context or 0)) * max(0, float(kv_kib or 0)) / 1048576)
+    ctx = max(0, int(context or 0))
+    window = int(kv_window or 0)
+    sliding = max(0.0, float(kv_sliding_kib or 0))
+    if window and sliding:
+        full = max(0.0, float(kv_full_kib or 0))
+        kv_total_kib = full * ctx + sliding * min(ctx, window)
+        kv = kv_total_kib / 1048576
+    else:
+        kv = ctx * max(0, float(kv_kib or 0)) / 1048576
     return size + overhead + kv + max(0.0, float(projection_gib or 0))
+
+
+def _estimate_for_params(params, context, backend=None, projection=None):
+    if backend is None:
+        backend = str(params.get("backend") or "llamacpp")
+    if projection is None:
+        projection = _projection_reserve(params) if backend == "llamacpp" else 0.0
+    return estimate_memory_gib(
+        params.get("size_gib"), params.get("kv_kib") or 128, context, backend, projection,
+        params.get("kv_full_kib") or 0, params.get("kv_sliding_kib") or 0,
+        params.get("kv_window") or 0)
 
 
 def _projection_reserve(params):
@@ -1360,14 +1385,11 @@ def gpu_compatibility(params, gpu, context=0):
     size = float(params.get("size_gib") or 0)
     projection = _projection_reserve(params) if backend == "llamacpp" else 0.0
     if vram and size:
-        needed = estimate_memory_gib(size, params.get("kv_kib") or 128, context,
-                                     backend, projection)
-        if needed > vram:
-            floor = estimate_memory_gib(size, params.get("kv_kib") or 128, 4096,
-                                        backend, projection)
-            return ("limited", "reduce-context") if floor <= vram else ("incompatible", "vram")
-        if needed > vram * MEMORY_UTILIZATION:
-            return "limited", "tight-vram"
+        needed = _estimate_for_params(params, context, backend, projection)
+        budget = vram * MEMORY_UTILIZATION
+        if needed > budget:
+            floor = _estimate_for_params(params, 4096, backend, projection)
+            return ("limited", "reduce-context") if floor <= budget else ("incompatible", "vram")
     return "compatible", ""
 
 
@@ -1401,6 +1423,14 @@ def resolve_context(params, gpu):
         raise RuntimeError("context no valido.")
     if requested < 0:
         raise RuntimeError("context no puede ser negativo.")
+    size_gib = float(params.get("size_gib") or 0)
+    if size_gib <= 0:
+        raise RuntimeError(
+            "Tamano del modelo desconocido; indica --size-gib para calcular el "
+            "contexto sin riesgo de OOM.")
+    if vram_mib <= 0:
+        raise RuntimeError(
+            "VRAM de la GPU desconocida; no se puede calcular el contexto con seguridad.")
     if str(params.get("format") or "gguf") == "safetensors":
         # Gating ANTES de instalar/descargar: una GPU incompatible no debe
         # provocar la descarga de decenas de GB.
@@ -1410,55 +1440,38 @@ def resolve_context(params, gpu):
         limit = int(params.get("context_limit") or 32768)
         options = ([requested] + [n for n in CONTEXT_OPTIONS if n < requested]) if requested else list(CONTEXT_OPTIONS)
         for option in options:
-            if option <= limit and (not requested or option <= requested) and estimate_memory_gib(
-                    params.get("size_gib"), params.get("kv_kib") or 128,
-                    option, str(params.get("backend") or "vllm")) <= vram_mib / 1024 * MEMORY_UTILIZATION:
-                log(f"Contexto Safetensors: {option} (limite {limit}, "
-                    f"VRAM {vram_mib / 1024:.1f} GiB, estimacion "
-                    f"{estimate_memory_gib(params.get('size_gib'), params.get('kv_kib') or 128, option, str(params.get('backend') or 'vllm')):.1f} GiB)")
-                return option
+            if option <= limit and (not requested or option <= requested):
+                needed = _estimate_for_params(params, option, str(params.get("backend") or "vllm"))
+                if needed <= vram_mib / 1024 * MEMORY_UTILIZATION:
+                    log(f"Contexto Safetensors: {option} (limite {limit}, "
+                        f"VRAM {vram_mib / 1024:.1f} GiB, estimacion {needed:.1f} GiB)")
+                    return option
         raise RuntimeError(incompatible_message(params, gpu, "vram"))
     limit = int(params.get("context_limit") or 0)
-    if requested > 0 and limit and requested > limit:
-        log(f"Contexto solicitado {requested} supera el limite del modelo {limit}; se ajusta a {limit}.")
-        requested = limit
-    size = float(params.get("size_gib") or 0)
-    kv_kib = params.get("kv_kib") or 128
+    effective_limit = limit if limit > 0 else 32768
+    if requested > 0 and requested > effective_limit:
+        log(f"Contexto solicitado {requested} supera el limite del modelo {effective_limit}; se ajusta a {effective_limit}.")
+        requested = effective_limit
     projection = _projection_reserve(params)
-    if size > 0 and vram_mib > 0:
+    if size_gib > 0 and vram_mib > 0:
         # GGUF con la misma reserva 0.92 que el motor: peso + runtime + KV + mmproj.
         budget = vram_mib / 1024 * MEMORY_UTILIZATION
         options = ([requested] + [n for n in CONTEXT_OPTIONS if n < requested]
                    if requested > 0 else list(CONTEXT_OPTIONS))
-        floor = estimate_memory_gib(size, kv_kib, 4096, "llamacpp", projection)
+        floor = _estimate_for_params(params, 4096, "llamacpp", projection)
         if floor > budget:
             raise RuntimeError(incompatible_message(params, gpu, "vram"))
         for option in options:
-            if limit and option > limit:
+            if option > effective_limit:
                 continue
-            needed = estimate_memory_gib(size, kv_kib, option, "llamacpp", projection)
+            needed = _estimate_for_params(params, option, "llamacpp", projection)
             if needed <= budget:
                 log(f"Contexto {'solicitado' if requested > 0 else 'automatico'} GGUF: {option} "
-                    f"(limite {limit or 'n/d'}, VRAM {vram_mib / 1024:.1f} GiB, "
+                    f"(limite {effective_limit}, VRAM {vram_mib / 1024:.1f} GiB, "
                     f"estimacion {needed:.1f} GiB)")
                 return option
         raise RuntimeError(incompatible_message(params, gpu, "vram"))
-    if requested > 0:
-        log(f"Contexto solicitado: {requested}")
-        return requested
-    if vram_mib >= 70000:
-        context = 131072
-    elif vram_mib >= 35000:
-        context = 32768
-    elif vram_mib >= 20000:
-        context = 16384
-    else:
-        context = 8192
-    if limit and context > limit:
-        log(f"Contexto automatico {context} supera el limite del modelo {limit}; se ajusta a {limit}.")
-        context = limit
-    log(f"Contexto automatico para {vram_mib / 1024:.1f} GiB de VRAM: {context}")
-    return context
+    raise RuntimeError("No se pudo calcular un contexto valido.")
 
 
 def resolve_output(requested_output, context):
@@ -2217,33 +2230,42 @@ def tool_call_parser_for(architecture="", model_type="", repo=""):
         if "qwen3" in text and "coder" in text:
             return "qwen3_coder"
         return "hermes"
-    # Llama 3/4 usan llama3_json; Llama-2/antiguos no tienen parser equivalente.
+    # Llama: version explicita; Llama-4 tiene parser propio y Llama 2/Vicuna/
+    # CodeLlama o un LlamaForCausalLM sin version no asumen llama3_json.
     if "llama" in text or arch == "llamaforcausallm":
         if any(tag in text for tag in ("llama-2", "llama2", "llama_2",
                                        "llama-1", "llama1", "llama_1")):
             return ""
-        if any(tag in text for tag in ("llama-3", "llama3", "llama_3",
-                                       "llama-4", "llama4", "llama_4")):
+        if any(tag in text for tag in ("llama-4", "llama4", "llama_4")):
+            return "llama4_json"
+        if any(tag in text for tag in ("llama-3", "llama3", "llama_3")):
             return "llama3_json"
-        return "llama3_json" if arch == "llamaforcausallm" else ""
+        return ""
     # Mixtral antiguo no usa el formato mistral de tools.
     if "mixtral" in text:
         return ""
     if "mistral" in text or "pixtral" in text:
+        # Mistral-7B v0.1/v0.2 no declaran tools; v0.3+ y modelos nuevos si.
+        if "pixtral" not in text and any(tag in text for tag in (
+                "v0.1", "v0.2", "v0_1", "v0_2")):
+            return ""
         return "mistral"
-    # DeepSeek V2/V3 usan deepseek_v3; variantes no verificadas quedan sin parser.
+    # DeepSeek V3.1/V3.2 usan su parser propio; V2/V3 base usan deepseek_v3.
     if "deepseek" in text:
-        if arch in ("deepseekv2forcausallm", "deepseekv3forcausallm",
-                    "deepseekv32forcausallm") or any(tag in text for tag in (
-                        "deepseek-v2", "deepseek_v2", "deepseekv2",
-                        "deepseek-v3", "deepseek_v3", "deepseekv3",
-                        "deepseek-v32", "deepseek_v32", "deepseekv32")):
+        if any(tag in text for tag in ("deepseek-v3.1", "deepseek_v3.1", "deepseek_v31",
+                                       "deepseek-v3_1", "deepseekv31", "deepseek-v3.2",
+                                       "deepseek_v3.2", "deepseek_v32", "deepseekv32",
+                                       "deepseek-v3_2")):
+            return "deepseek_v31"
+        if arch in ("deepseekv2forcausallm", "deepseekv3forcausallm") or any(tag in text for tag in (
+                "deepseek-v2", "deepseek_v2", "deepseekv2",
+                "deepseek-v3", "deepseek_v3", "deepseekv3")):
             return "deepseek_v3"
         return ""
-    # GLM-4.5/4.6/4.7/5 usan glm45; GLM-4 antiguo no.
+    # GLM-4.5/4.6/4.7 usan glm45; GLM-4 antiguo y GLM-5 (sin verificar) no.
     if "glm" in text:
         if any(tag in text for tag in ("glm-4.5", "glm-4.6", "glm-4.7",
-                                       "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
+                                       "glm4.5", "glm4.6", "glm4.7")):
             return "glm45"
         return ""
     if "granite" in text:
@@ -2411,6 +2433,10 @@ def expected_config(params, context):
         cfg["reasoning"] = True
         if params.get("reasoning_parser"):
             cfg["reasoning_parser"] = str(params["reasoning_parser"])
+    for key in ("kv_full_kib", "kv_sliding_kib", "kv_window"):
+        value = params.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0 and value:
+            cfg[key] = value
     for key, kind in (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float)):
         value = params.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -2570,6 +2596,41 @@ def validate_bootstrap_params(params):
     if raw_parser not in (None, ""):
         if not isinstance(raw_parser, str) or raw_parser not in REASONING_PARSERS:
             raise RuntimeError(f"Parser de razonamiento no permitido: {raw_parser!r}.")
+    for key in ("size_gib", "projection_gib", "download_gib"):
+        raw_value = params.get(key)
+        if raw_value in (None, ""):
+            continue
+        if isinstance(raw_value, bool):
+            raise RuntimeError(f"{key} no valido.")
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"{key} no valido.")
+        if not math.isfinite(value) or value < 0 or value > 10000:
+            raise RuntimeError(f"{key} fuera de rango (0-10000): {raw_value!r}.")
+    for key in ("kv_kib", "kv_full_kib", "kv_sliding_kib"):
+        raw_value = params.get(key)
+        if raw_value in (None, ""):
+            continue
+        if isinstance(raw_value, bool):
+            raise RuntimeError(f"{key} no valido.")
+        try:
+            value = int(raw_value)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"{key} no valido.")
+        if value < 0 or value > 65536:
+            raise RuntimeError(f"{key} fuera de rango (0-65536): {value}.")
+    raw_window = params.get("kv_window")
+    if raw_window not in (None, ""):
+        if isinstance(raw_window, bool):
+            raise RuntimeError("kv_window no valido.")
+        try:
+            window = int(raw_window)
+        except (TypeError, ValueError):
+            raise RuntimeError("kv_window no valido.")
+        if window < 0 or window > MAX_CONTEXT_TOKENS:
+            raise RuntimeError(
+                f"kv_window fuera de rango (0-{MAX_CONTEXT_TOKENS}): {window}.")
     _sampling_values(params)
     if fmt == "safetensors":
         validate_model_files(params.get("model_files") or [])
@@ -2650,6 +2711,7 @@ def bootstrap_result(state, served, context, output, reused):
         "api_key": cfg.get("api_key", ""),
         "instance_id": state.get("instance_id"),
         "config_hash": state.get("config_hash"),
+        "tools_supported": bool(state.get("tools_supported", True)),
     }
 
 
@@ -3261,6 +3323,11 @@ def action_bootstrap(params):
     )
     start_log_pump(proc, SERVER_LOG)
     reap_async(proc)
+    tools_supported = True
+    if backend == "vllm":
+        tools_supported = bool(tool_call_parser_for(
+            cfg.get("architecture", ""), str(params.get("model_type") or ""),
+            str(params.get("repo") or "")))
     try:
         pid_identity = process_identity(proc.pid)
         state = {
@@ -3268,6 +3335,7 @@ def action_bootstrap(params):
             "pid_identity": pid_identity,
             "ready": False,
             "config": cfg,
+            "tools_supported": tools_supported,
             "instance_id": secrets.token_hex(16),
             "config_hash": config_hash(cfg),
             "gpu": gpu["name"],

@@ -74,10 +74,17 @@ _VISION_ARCHITECTURES = frozenset({
     "idefics3forconditionalgeneration", "internvlforconditionalgeneration",
     "minicpmvforconditionalgeneration", "mllamaforconditionalgeneration",
 })
+# model_type VL exactos (nunca coincidencias por substring).
+_VISION_MODEL_TYPES = frozenset({
+    "qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe",
+    "pixtral", "llava", "llava_next",
+    "idefics2", "idefics3", "internvl", "mllama", "minicpmv",
+})
 
 
 def config_vision(config, architecture="", model_type=""):
-    """Vision solo por vision_config/vision_tower o arquitectura VL conocida.
+    """Vision solo por vision_config/vision_tower, arquitectura VL conocida
+    o model_type VL exacto.
 
     preprocessor_config.json, processor_config.json o un sufijo generico
     ForConditionalGeneration (audio, texto, etc.) no declaran vision.
@@ -92,7 +99,10 @@ def config_vision(config, architecture="", model_type=""):
             if isinstance(text_config.get(key), dict) or text_config.get(key):
                 return True
     arch = str(architecture or ((config.get("architectures") or [""])[0]) or "").lower()
-    return arch in _VISION_ARCHITECTURES
+    if arch in _VISION_ARCHITECTURES:
+        return True
+    kind = str(model_type or config.get("model_type") or "").strip().lower()
+    return kind in _VISION_MODEL_TYPES
 
 
 def _reasoning_profile(repo, name, category, architecture="", model_type="", backend="llamacpp"):
@@ -266,12 +276,16 @@ class Model:
             sampling += ["--top-k", str(self.top_k)]
         if self.min_p is not None:
             sampling += ["--min-p", f"{self.min_p:g}"]
+        sliding = (["--kv-full-kib", str(self.kv_full),
+                    "--kv-sliding-kib", str(self.kv_sliding),
+                    "--kv-window", str(self.kv_window)]
+                   if self.kv_window and self.kv_sliding else [])
         reasoning = (["--reasoning"] if self.reasoning else ["--no-reasoning"])
         if self.reasoning_parser:
             reasoning += ["--reasoning-parser", self.reasoning_parser]
         if self.format == "gguf":
             extra = [*(["--quant", self.quant] if self.quant else []),
-                     "--kv-kib", str(self.kv),
+                     "--kv-kib", str(self.kv), *sliding,
                      *(["--projection-gib", f"{self._projection_memory():g}"]
                        if vision and self.projection else []),
                      "--context-limit", str(self.limit),
@@ -291,7 +305,7 @@ class Model:
         extra = ["--backend", self.backend, "--format", self.format,
                  "--architecture", self.architecture,
                  "--model-files", ",".join(self.files),
-                 "--kv-kib", str(self.kv), "--context-limit", str(self.limit),
+                 "--kv-kib", str(self.kv), *sliding, "--context-limit", str(self.limit),
                  "--download-gib", str(self.download_gib or self.size),
                  *sampling, *reasoning,
                  *(["--vision"] if vision and self.vision else []), "--no-mmproj"]
