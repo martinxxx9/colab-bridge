@@ -652,6 +652,7 @@ class Studio(QWidget):
         self.next_catalog_check = time.monotonic() + CATALOG_HEALTH_INTERVAL
         self.session_started_at = None
         previous = cli.load_state()
+        self._log_secrets = [previous["api_key"]] if previous.get("api_key") else []
         self.session = previous.get("session") or cli.DEFAULT_SESSION
         self.pending = bool(previous.get("active"))
         self.recovery_superseded = False
@@ -816,6 +817,14 @@ class Studio(QWidget):
             self.hint.setText(self.t("Checking the previous session…", "Comprobando la sesión anterior…"))
             self.controls()
             self.recover(previous)
+        elif previous.get("credential") and not previous.get("api_key") and previous.get("credential_error"):
+            self.hint.setText(self.t(
+                "Could not read the API key from the system keyring. Unlock it and reopen.",
+                "No se pudo leer la clave de API del llavero. Desbloquéalo y vuelve a abrir."))
+            self.error(self.t(
+                "Keyring unavailable: the previous session could not be recovered automatically.",
+                "Llavero no disponible: la sesión anterior no se pudo recuperar automáticamente."))
+            self.pending = False
         elif self.pending or self.prefs.value("reserved", False, type=bool):
             self._probe_reason = "startup"
             self.hint.setText(self.t("Checking whether a Colab VM is active…", "Comprobando si hay una VM activa en Colab…"))
@@ -1180,9 +1189,13 @@ class Studio(QWidget):
         # A URL can span several reads from the child process.
         lines = (self.log_pending + text).split("\n")
         self.log_pending = lines.pop()
+        secrets = list(getattr(self, "_log_secrets", []) or [])
+        connection = getattr(self, "connection", None)
+        if isinstance(connection, dict) and connection.get("api_key"):
+            secrets.append(connection["api_key"])
         for line in lines:
             if not self.discard_log_line:
-                self._insert_log_line(self.mask_log(line) if len(line) <= 16384 else
+                self._insert_log_line(self.mask_log(line, secrets) if len(line) <= 16384 else
                                       self.t("[Long line omitted]", "[Línea larga omitida]"))
             self.discard_log_line = False
         if self.discard_log_line or len(self.log_pending) > 16384:
@@ -1192,8 +1205,9 @@ class Studio(QWidget):
             self.discard_log_line = True
 
     @staticmethod
-    def mask_log(text):
-        return re.sub(r"https://accounts\.google\.com/\S+", "[Google OAuth]", text)
+    def mask_log(text, secrets=()):
+        redacted = backends.redact(text, secrets)
+        return re.sub(r"https://accounts\.google\.com/\S+", "[Google OAuth]", redacted)
 
     def _insert_log_line(self, line):
         c = colors()
@@ -1922,6 +1936,7 @@ class Studio(QWidget):
 
     def connected(self):
         st = cli.load_state()
+        self._log_secrets = [st["api_key"]] if st.get("api_key") else []
         self.subtitle.setText(st.get("display_name", self.selected[0].name if self.selected else "Colab Bridge"))
         card, l = panel()
         top = QHBoxLayout()
@@ -2499,7 +2514,8 @@ class Studio(QWidget):
         self.authbar.hide()
         if code or self.cancelled:
             self.exit_after_down = False
-            detail = self.mask_log(self.buffer.split("ERROR: ")[-1]).strip().splitlines()
+            detail = self.mask_log(self.buffer.split("ERROR: ")[-1],
+                                   getattr(self, "_log_secrets", [])).strip().splitlines()
             msg = (self.t("Operation cancelled.", "Operación cancelada.") if self.cancelled
                    else (detail[0][:190] if detail else self.t("Operation failed.", "Operación fallida.")))
             if job in ("reserve", "up"):

@@ -1,6 +1,7 @@
 """Pruebas offline de la parte 2: sesion, GPU, descargas y runtime."""
 
 import importlib.util
+import hashlib
 import inspect
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
@@ -34,12 +36,16 @@ def load_agent_module():
 
 
 class TestCatalog(unittest.TestCase):
-    def test_404_rows_removed_from_catalog(self):
+    def test_404_rows_are_fixed_with_shards(self):
         rows = json.loads((ROOT / "catalog.json").read_text(encoding="utf-8-sig"))
-        repos = [row[1] for row in rows]
-        self.assertNotIn("ggml-org/Qwen4-35B-A3B-GGUF", repos)
-        self.assertNotIn("ggml-org/Qwen3.8-Flash-Next-GGUF", repos)
-        self.assertEqual(len(rows), 12)
+        by_repo = {row[1]: row for row in rows}
+        for repo in ("ggml-org/Qwen4-35B-A3B-GGUF", "ggml-org/Qwen3.8-Flash-Next-GGUF"):
+            self.assertIn(repo, by_repo)
+            shards = by_repo[repo][8]
+            self.assertIn(",", shards)
+            for shard in shards.split(","):
+                self.assertTrue(shard.strip().endswith(".gguf"))
+        self.assertEqual(len(rows), 14)
 
     @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
     def test_head_check_reports_missing_rows(self):
@@ -266,7 +272,7 @@ class TestDownloadWatchdog(unittest.TestCase):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.MODELS = tmp
         agent.WORK = tmp / "work"
-        hub = mock.Mock()
+        hub = types.ModuleType("huggingface_hub")
         agent.ensure_hf_hub = lambda: hub
         worker = "import time; time.sleep(1.0)\n"
         with mock.patch.object(agent, "HF_DOWNLOAD_WORKER", worker), \
@@ -308,36 +314,46 @@ class TestSecureRotation(unittest.TestCase):
             p.start(); self.addCleanup(p.stop)
         return parsed
 
-    def _ok_result(self):
+    def _ok_result(self, api_key="alias-key"):
         return (0, "", {"ok": True, "reused": False, "gpu_name": "A100", "vram_gib": 40.0,
                         "driver": "1", "context": 32768, "output": 16384,
-                        "alias": "alias", "served_model_id": "alias"})
+                        "alias": "alias", "served_model_id": "alias",
+                        "api_key": api_key, "instance_id": "inst-1",
+                        "config_hash": "hash-1"})
 
     def test_existing_vm_secure_reuses_key(self):
         prev = {"session": ct.DEFAULT_SESSION, "api_key": "old-key", "active": True,
                 "secure": True, "tunnel_mode": "ssh", "tunnel_pref": "ssh"}
         args = self._run_up(["--secure"], prev, [{ct.DEFAULT_SESSION: {"hardware": "A100"}}],
-                            [self._ok_result()], save_state=mock.Mock())
+                            [self._ok_result("old-key")], save_state=mock.Mock())
         remote = ct.run_remote
         rc = ct.cmd_up(args)
         self.assertEqual(rc, 0)
-        self.assertEqual(remote.call_args.args[2]["api_key"], "old-key")
+        params = remote.call_args.args[2]
+        self.assertFalse(params["rotate_key"])
+        self.assertNotIn("api_key", params)
         save = ct.save_state
-        self.assertFalse(save.call_args_list[0].kwargs.get("persist_secret", True))
+        provisional_calls = [call for call in save.call_args_list
+                             if call.args[0].get("secure")
+                             and call.kwargs.get("persist_secret") is not False]
+        self.assertTrue(provisional_calls)
+        self.assertNotIn("api_key", provisional_calls[0].args[0])
+        self.assertEqual(save.call_args_list[-1].args[0]["api_key"], "old-key")
 
     def test_new_vm_secure_rotates_key_after_bootstrap(self):
         prev = {"session": ct.DEFAULT_SESSION, "api_key": "old-key", "active": False,
-                "tunnel_mode": "ssh", "tunnel_pref": "ssh"}
+                "secure": True, "tunnel_mode": "ssh", "tunnel_pref": "ssh"}
         args = self._run_up(
             ["--secure"], prev,
             [{}, {ct.DEFAULT_SESSION: {"hardware": "A100"}}],
-            [self._ok_result()], save_state=mock.Mock())
+            [self._ok_result("new-key")], save_state=mock.Mock())
         ct.cmd_up(args)
         params = ct.run_remote.call_args.args[2]
-        self.assertNotEqual(params["api_key"], "old-key")
+        self.assertTrue(params["rotate_key"])
+        self.assertNotIn("api_key", params)
         save = ct.save_state
-        self.assertFalse(save.call_args_list[0].kwargs.get("persist_secret", True))
-        self.assertTrue(any(call.kwargs.get("persist_secret", True) for call in save.call_args_list))
+        self.assertNotIn("api_key", save.call_args_list[0].args[0])
+        self.assertEqual(save.call_args_list[-1].args[0]["api_key"], "new-key")
 
     def test_failed_bootstrap_does_not_overwrite_keyring(self):
         vault = mock.Mock()
@@ -362,13 +378,16 @@ class TestRemoteCaches(unittest.TestCase):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.CLOUDFLARED_BIN = tmp / "cloudflared"
+        payload = b"\x7fELF" + b"x" * (1024 * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
         def fake_run(cmd, **kwargs):
             if cmd[0] == "curl":
                 out = Path(cmd[cmd.index("-o") + 1])
-                out.write_bytes(b"\x7fELF" + b"x" * (1024 * 1024))
+                out.write_bytes(payload)
                 return subprocess.CompletedProcess(cmd, 0, "", None)
             return subprocess.CompletedProcess(cmd, 0, "cloudflared version test\n", None)
-        with mock.patch.object(agent, "run", side_effect=fake_run):
+        with mock.patch.object(agent, "CLOUDFLARED_SHA256", expected_sha), \
+                mock.patch.object(agent, "run", side_effect=fake_run):
             agent.ensure_cloudflared_bin()
             self.assertTrue(agent._cloudflared_valid(agent.CLOUDFLARED_BIN))
         self.assertEqual(list(p.name for p in tmp.iterdir()), ["cloudflared"])
@@ -377,14 +396,16 @@ class TestRemoteCaches(unittest.TestCase):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.CLOUDFLARED_BIN = tmp / "cloudflared"
-        agent.CLOUDFLARED_BIN.write_bytes(b"\x7fELF" + b"x" * (1024 * 1024))
+        payload = b"\x7fELF" + b"y" * (1024 * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
         def failing_version(cmd, **kwargs):
             if cmd[0] == "curl":
                 out = Path(cmd[cmd.index("-o") + 1])
-                out.write_bytes(b"\x7fELF" + b"y" * (1024 * 1024))
+                out.write_bytes(payload)
                 return subprocess.CompletedProcess(cmd, 0, "", None)
             return subprocess.CompletedProcess(cmd, 126, "Exec format error", None)
-        with mock.patch.object(agent, "run", side_effect=failing_version):
+        with mock.patch.object(agent, "CLOUDFLARED_SHA256", expected_sha), \
+                mock.patch.object(agent, "run", side_effect=failing_version):
             with self.assertRaisesRegex(RuntimeError, "binario valido"):
                 agent.ensure_cloudflared_bin()
         self.assertFalse(agent.CLOUDFLARED_BIN.exists())
@@ -403,50 +424,61 @@ class TestRemoteCaches(unittest.TestCase):
         self.assertFalse(agent.CLOUDFLARED_BIN.exists())
         self.assertEqual(list(tmp.iterdir()), [])
 
+    def _fake_vllm_bin(self, tmp):
+        bin_file = tmp / "vllm"
+        bin_file.write_bytes(b"fake-bin")
+        return bin_file
+
     def test_vllm_reuse_requires_version_check(self):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
+        bin_file = self._fake_vllm_bin(tmp)
         marker = tmp / ".backend-vllm.json"
-        marker.write_text(json.dumps({"backend": "vllm", "version_output": "0.9"}), encoding="utf-8")
-        calls = []
+        marker.write_text(json.dumps({
+            "backend": "vllm", "version_output": "0.9", "vllm_version": agent.VLLM_VERSION,
+            "vllm_bin_sha256": "hash", "wheel_commit": ""}), encoding="utf-8")
         def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, "0.9\n", None)
-        with mock.patch.object(agent.shutil, "which", return_value="/usr/bin/vllm"), \
-                mock.patch.object(agent, "run", side_effect=fake_run):
+            raise AssertionError("no debe reinstalar")
+        with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
+                mock.patch.object(agent, "sha256_file", return_value="hash"), \
+                mock.patch.object(agent, "run", side_effect=fake_run), \
+                mock.patch.object(agent, "_vllm_version_status", return_value=("ok", "0.9")) as version:
             agent.ensure_vllm("vllm")
-        self.assertEqual(calls, [["/usr/bin/vllm", "--version"]])
-        with mock.patch.object(agent.shutil, "which", return_value="/usr/bin/vllm"), \
-                mock.patch.object(agent, "run", return_value=subprocess.CompletedProcess(["vllm"], 1, "", None)):
+        version.assert_called_once_with(timeout=30)
+        with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
+                mock.patch.object(agent, "_vllm_version_status", return_value=("error", "")):
             self.assertFalse(agent._vllm_works())
 
     def test_vllm_version_timeout_does_not_reinstall_loop(self):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
-        (tmp / ".backend-vllm.json").write_text(json.dumps({"backend": "vllm"}), encoding="utf-8")
-        def timeout_run(cmd, **kwargs):
-            raise subprocess.TimeoutExpired(cmd, 30)
-        with mock.patch.object(agent.shutil, "which", return_value="/usr/bin/vllm"), \
-                mock.patch.object(agent, "run", side_effect=timeout_run) as run:
+        bin_file = self._fake_vllm_bin(tmp)
+        (tmp / ".backend-vllm.json").write_text(json.dumps({
+            "backend": "vllm", "vllm_version": agent.VLLM_VERSION,
+            "vllm_bin_sha256": "hash"}), encoding="utf-8")
+        with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
+                mock.patch.object(agent, "sha256_file", return_value="hash"), \
+                mock.patch.object(agent, "run", side_effect=AssertionError("no reinstalar")), \
+                mock.patch.object(agent, "_vllm_version_status", return_value=("timeout", "")) as version:
             agent.ensure_vllm("vllm")
-        self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args.args[0], ["/usr/bin/vllm", "--version"])
+        version.assert_called_once_with(timeout=30)
 
     def test_vllm_other_backend_marker_cleared(self):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
+        bin_file = self._fake_vllm_bin(tmp)
         fork_marker = tmp / ".backend-vllm-mistral-fork.json"
         fork_marker.write_text(json.dumps({"backend": "vllm-mistral-fork", "version_output": "fork"}), encoding="utf-8")
         vanilla_marker = tmp / ".backend-vllm.json"
         def fake_run(cmd, **kwargs):
-            if "--version" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, "vanilla 1.0\n", None)
             return subprocess.CompletedProcess(cmd, 0, "", None)
-        with mock.patch.object(agent.shutil, "which", return_value="/usr/bin/vllm"), \
-                mock.patch.object(agent, "run", side_effect=fake_run):
+        with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
+                mock.patch.object(agent, "sha256_file", return_value="hash"), \
+                mock.patch.object(agent, "run", side_effect=fake_run), \
+                mock.patch.object(agent, "_vllm_version_status", return_value=("ok", "vanilla 1.0")):
             agent.ensure_vllm("vllm")
         self.assertFalse(fork_marker.exists())
         written = json.loads(vanilla_marker.read_text(encoding="utf-8"))
@@ -457,15 +489,17 @@ class TestRemoteCaches(unittest.TestCase):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
+        bin_file = self._fake_vllm_bin(tmp)
         marker = tmp / ".backend-vllm.json"
-        marker.write_text(json.dumps({"backend": "vllm"}), encoding="utf-8")
-        def timeout_run(cmd, **kwargs):
-            raise subprocess.TimeoutExpired(cmd, 30)
-        with mock.patch.object(agent.shutil, "which", return_value="/usr/bin/vllm"), \
-                mock.patch.object(agent, "run", side_effect=timeout_run) as run:
+        marker.write_text(json.dumps({
+            "backend": "vllm", "vllm_version": agent.VLLM_VERSION,
+            "vllm_bin_sha256": "hash"}), encoding="utf-8")
+        with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
+                mock.patch.object(agent, "sha256_file", return_value="hash"), \
+                mock.patch.object(agent, "run", side_effect=AssertionError("no reinstalar")), \
+                mock.patch.object(agent, "_vllm_version_status", return_value=("timeout", "")) as version:
             agent.ensure_vllm("vllm")
-        self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args.args[0], ["/usr/bin/vllm", "--version"])
+        version.assert_called_once_with(timeout=30)
 
     def test_progress_bytes_dedupes_nested_roots(self):
         agent = load_agent_module()
@@ -503,7 +537,7 @@ class TestRemoteCaches(unittest.TestCase):
         folder = agent.MODELS / "org/model"
         folder.mkdir(parents=True)
         (folder / "old.bin").write_bytes(b"a" * (5 * 1024 * 1024))
-        hub = mock.Mock()
+        hub = types.ModuleType("huggingface_hub")
         agent.ensure_hf_hub = lambda: hub
         seen = {}
         def fake_worker(label, payload, bytes_fn, progress=None, interval=5.0, worker_code=None):
@@ -583,7 +617,7 @@ class TestReservationAndOrder(unittest.TestCase):
         sessions.assert_called_once()
         self.assertEqual(ct._gpu_failure_kind("Tiempo de espera agotado; comando terminado."), "capacity")
 
-    def test_auto_falls_back_to_cloudflared_when_local_port_busy(self):
+    def test_auto_busy_local_port_fails_before_gpu_without_public_fallback(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cfg = tmp / "opencode.jsonc"
         cfg.write_text("{}", encoding="utf-8")
@@ -591,30 +625,18 @@ class TestReservationAndOrder(unittest.TestCase):
             "up", "--opencode-config", str(cfg), "--no-configure", "--no-smoke",
             "--tunnel", "auto", "--session", "s",
         ])
-        bootstrap = {"ok": True, "reused": False, "gpu_name": "A100", "vram_gib": 40.0,
-                     "driver": "1", "context": 32768, "output": 16384,
-                     "alias": "alias", "served_model_id": "alias"}
-        cloudflared = {"ok": True, "tunnel_url": "https://x.trycloudflare.com"}
         with mock.patch.object(ct, "load_state", return_value={}), \
                 mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")), \
-                mock.patch.object(ct, "get_sessions", side_effect=[{}, {"s": {"hardware": "A100"}}]), \
-                mock.patch.object(ct, "grab_gpu", return_value="A100"), \
                 mock.patch.object(ct, "port_in_use", return_value=True), \
                 mock.patch.object(ct, "_owned_local_tunnel", return_value=False), \
-                mock.patch.object(ct, "ensure_ssh_identity", side_effect=AssertionError("no ssh")), \
-                mock.patch.object(ct, "check_keyring"), \
-                mock.patch.object(ct, "run_remote", side_effect=[
-                    (0, "", bootstrap), (0, "", cloudflared)]), \
-                mock.patch.object(ct, "open_ssh_tunnel", side_effect=AssertionError("no ssh tunnel")), \
-                mock.patch.object(ct, "wait_endpoint", return_value={"ok": True}), \
-                mock.patch.object(ct, "check_endpoint", return_value={"ok": True, "health_status": 200, "models_status": 200, "models": ["alias"], "detail": ""}), \
-                mock.patch.object(ct, "save_state") as save:
-            rc = ct.cmd_up(args)
-        self.assertEqual(rc, 0)
-        final_state = save.call_args.args[0]
-        self.assertEqual(final_state["tunnel_mode"], "cloudflared")
-        self.assertEqual(final_state["tunnel_url"], "https://x.trycloudflare.com/v1")
-        self.assertTrue(final_state["active"])
+                mock.patch.object(ct, "ensure_ssh_identity") as ssh, \
+                mock.patch.object(ct, "get_sessions") as sessions, \
+                mock.patch.object(ct, "grab_gpu") as grab:
+            with self.assertRaisesRegex(ct.ToolError, "cloudflared"):
+                ct.cmd_up(args)
+        ssh.assert_not_called()
+        sessions.assert_not_called()
+        grab.assert_not_called()
 
     def test_preflight_identity_failure_does_not_capture_gpu(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -746,7 +768,7 @@ class TestAgentBootstrap(unittest.TestCase):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
         agent.STATE_PATH = tmp / "server.json"
-        params = {"repo": "o/m", "alias": "alias", "model_file": "f.gguf", "mmproj_file": "",
+        params = {"repo": "o/m", "alias": "alias", "model_file": "a.safetensors", "mmproj_file": "",
                   "port": 8090, "api_key": "k", "llama_tag": "b13335", "context": 0,
                   "output": 16384, "format": "safetensors", "backend": "vllm",
                   "model_files": ["a.safetensors"]}
@@ -783,18 +805,22 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "ensure_llama", side_effect=AssertionError("no descargar")):
             with self.assertRaisesRegex(RuntimeError, "fin"):
                 agent.action_bootstrap(params)
-        terminate.assert_called_once_with(555, "servidor del modelo anterior")
+        terminate.assert_called_once()
+        self.assertEqual(terminate.call_args.args[:2], (555, "servidor del modelo anterior"))
 
     def test_reuse_wait_has_short_budget_when_ready(self):
         agent = load_agent_module()
         params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
         old = {"pid": 1234, "ready": True,
-               "config": agent.expected_config(params, 16384), "gpu": "GPU"}
+               "config": agent.expected_config(params, 16384), "gpu": "GPU",
+               "instance_id": "inst", "pid_identity": {"starttime": "1"}}
+        old["config_hash"] = agent.config_hash(old["config"])
         agent.WORK = mock.Mock()
         agent.detect_gpu = lambda: self._gpu()
         agent.resolve_context = lambda *_: 16384
         agent.read_json = lambda *_: old
         agent.pid_alive = lambda *_: True
+        agent.pid_matches = lambda *a, **k: True
         agent.wait_ready = mock.Mock(return_value="test")
         agent.served_context = mock.Mock(return_value=16384)
         agent.bootstrap_result = mock.Mock(return_value={"action": "bootstrap"})
@@ -807,12 +833,15 @@ class TestAgentBootstrap(unittest.TestCase):
         agent = load_agent_module()
         params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
         old = {"pid": 1234, "ready": False,
-               "config": agent.expected_config(params, 16384), "gpu": "GPU"}
+               "config": agent.expected_config(params, 16384), "gpu": "GPU",
+               "instance_id": "inst", "pid_identity": {"starttime": "1"}}
+        old["config_hash"] = agent.config_hash(old["config"])
         agent.WORK = mock.Mock()
         agent.detect_gpu = lambda: self._gpu()
         agent.resolve_context = lambda *_: 16384
         agent.read_json = lambda *_: old
         agent.pid_alive = lambda *_: True
+        agent.pid_matches = lambda *a, **k: True
         agent.wait_ready = mock.Mock(return_value="test")
         agent.served_context = mock.Mock(return_value=16384)
         agent.bootstrap_result = mock.Mock(return_value={"action": "bootstrap"})
@@ -880,7 +909,8 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "terminate_pid") as terminate:
             with self.assertRaises(RuntimeError):
                 agent.action_bootstrap(params)
-        terminate.assert_called_once_with(777, "servidor del modelo")
+        terminate.assert_called_once()
+        self.assertEqual(terminate.call_args.args[:2], (777, "servidor del modelo"))
 
     def test_cloudflared_failure_terminates_child_and_clears_state(self):
         agent = load_agent_module()
@@ -903,7 +933,8 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "terminate_pid") as terminate:
             with self.assertRaises(RuntimeError):
                 agent.action_cloudflared({})
-        terminate.assert_called_once_with(888, "cloudflared")
+        terminate.assert_called_once()
+        self.assertEqual(terminate.call_args.args[:2], (888, "cloudflared"))
         disk = json.loads(agent.STATE_PATH.read_text(encoding="utf-8"))
         self.assertIsNone(disk["cloudflared_pid"])
         self.assertIsNone(disk["tunnel_url"])
@@ -969,10 +1000,15 @@ class TestCloudflaredAndTunnelResilience(unittest.TestCase):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.STATE_PATH = tmp / "server.json"
-        state = {"pid": 1, "config": {"port": 8090, "api_key": "k"},
-                 "cloudflared_pid": 555, "tunnel_url": "https://old.trycloudflare.com"}
+        cfg = {"port": 8090, "api_key": "k", "alias": "alias", "model_file": "f.gguf"}
+        state = {"pid": 1, "config": cfg,
+                 "cloudflared_pid": 555, "cloudflared_identity": {"starttime": "1"},
+                 "tunnel_url": "https://old.trycloudflare.com",
+                 "instance_id": "inst", "config_hash": agent.config_hash(cfg)}
         with mock.patch.object(agent, "read_json", return_value=state), \
                 mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "pid_matches", return_value=True), \
+                mock.patch.object(agent, "_trusted_url", return_value=True), \
                 mock.patch.object(agent, "_url_works", side_effect=[False, True]), \
                 mock.patch.object(agent, "terminate_pid") as terminate, \
                 mock.patch.object(agent.time, "sleep"):
@@ -1044,7 +1080,7 @@ class TestCloudflaredAndTunnelResilience(unittest.TestCase):
                 mock.patch.object(ct, "save_state") as save:
             rc = ct.cmd_reconnect(mock.Mock())
         self.assertEqual(rc, 0)
-        self.assertEqual(remote.call_args.args[2], {"action": "cloudflared"})
+        self.assertEqual(remote.call_args.args[2]["action"], "cloudflared")
         self.assertEqual(state["tunnel_url"], "https://x.trycloudflare.com/v1")
         self.assertEqual(state["tunnel_mode"], "cloudflared")
         save.assert_called_once_with(state)

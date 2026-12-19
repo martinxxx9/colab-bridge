@@ -26,6 +26,9 @@ MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
 # fija a la misma referencia versionada; si Mistral publica otra, se actualiza
 # aqui y en remote/agent.py a la vez (hay un test de paridad).
 MISTRAL_FORK_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
+# vLLM 0.35.0: ultima version de PyPI que declara torch==2.14.0 y
+# flashinfer-python==0.7.6.post1 (consultado 2026-12-19).
+VLLM_VERSION = "0.35.0"
 MISTRAL_FORK_REQUIREMENTS = {
     "python": ">=3.11,<3.15",
     "cuda": "13.x",
@@ -203,7 +206,11 @@ def mistral_fork_install_commands(workdir):
     """Instalacion fijada del fork, SOLO en la VM remota y solo si se usa."""
     target = str(workdir).rstrip("/") + "/mistral5-vllm"
     return [
-        ["git", "clone", "--depth", "1", MISTRAL_FORK_REPO, target],
+        ["git", "clone", "--filter=blob:none", "--no-checkout",
+         MISTRAL_FORK_REPO, target],
+        ["git", "-C", target, "fetch", "--depth", "1", "origin",
+         MISTRAL_FORK_WHEEL_COMMIT],
+        ["git", "-C", target, "checkout", "--detach", MISTRAL_FORK_WHEEL_COMMIT],
         ["python3", "-m", "pip", "install", "-q", "--disable-pip-version-check",
          "setuptools>=78.1.1,<81.0.0", "setuptools-rust>=1.9.0,<1.14",
          "mistral-common>=2.0.0rc1"],
@@ -221,13 +228,11 @@ def serve_command(backend_id, *, model, alias, port, api_key, context,
                   gpu_memory_utilization=0.92):
     """Comando del servidor OpenAI-compatible. Sin trust_remote_code jamas.
 
-    La clave viaja como argumento --api-key igual que en llama-server; quien
-    lo lance debe redactarla de cualquier registro.
+    La clave no viaja en argv: vLLM lee VLLM_API_KEY del entorno al lanzarlo.
     """
     if backend_id == "vllm-mistral-fork":
         return ["vllm", "serve", model,
                 "--host", "127.0.0.1", "--port", str(int(port)),
-                "--api-key", api_key,
                 "--served-model-name", alias,
                 "--tokenizer-mode", "mistral",
                 "--config-format", "mistral",
@@ -241,7 +246,6 @@ def serve_command(backend_id, *, model, alias, port, api_key, context,
     if backend_id == "vllm":
         return ["vllm", "serve", model,
                 "--host", "127.0.0.1", "--port", str(int(port)),
-                "--api-key", api_key,
                 "--served-model-name", alias,
                 "--enable-auto-tool-choice",
                 "--gpu-memory-utilization", str(gpu_memory_utilization),
