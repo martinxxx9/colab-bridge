@@ -266,5 +266,123 @@ class HashAndHeartbeatAuditTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs.get("idle_timeout"), cli.SESSION_TIMEOUT)
 
 
+class ContextAndKvAuditTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent = load_agent()
+
+    def test_models_use_092_budget_real_limit_options_and_no_48gib_cap(self):
+        # GGUF: 100 % free VRAM would fit 4096, but not with the 0.92 reserve.
+        tight = models.Model("T", "org/t.gguf", "t.gguf", "General", 16.0, 64, 131072)
+        self.assertGreater(tight.memory(4096), 20 * models.MEMORY_UTILIZATION)
+        self.assertEqual(tight.context(20), 0)
+        # Opciones hasta el limite real de 1M (Muse Glimmer).
+        muse = next(m for m in models.catalog("Q4_K_M")
+                    if m.repo == "meta-models/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(muse.limit, 1048576)
+        self.assertEqual(muse.context(79), 1048576)
+        self.assertEqual(muse.context(140), 1048576)
+        # Con mmproj en GPU <48 GiB ya no se capa a 32768 si cabe mas.
+        vision = models.Model("V", "org/v.gguf", "v.gguf", "General", 5.0, 16,
+                              131072, "mmproj.gguf", projection_gib=0.5)
+        self.assertEqual(vision.context(40, True), 131072)
+
+    def test_gguf_cli_passes_kv_size_and_projection_to_agent(self):
+        llamas = [m for m in models.catalog("Q4_K_M")
+                  if m.repo == "bartowski/Llama-3.3-70B-Instruct-GGUF"]
+        self.assertTrue(llamas)
+        llama = max(llamas, key=lambda m: m.size)
+        args = cli.build_parser().parse_args(llama.args(8192, False))
+        self.assertEqual(args.kv_kib, llama.kv)
+        self.assertAlmostEqual(args.size_gib, llama.size, places=2)
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["kv_kib"], llama.kv)
+        self.assertAlmostEqual(opts["size_gib"], llama.size, places=2)
+        # CLI manual sin --kv-kib/--size-gib: se toman del catalogo local.
+        manual = cli.build_parser().parse_args([
+            "up", "--repo", llama.repo, "--model-file", llama.file,
+            "--context-limit", str(llama.limit)])
+        opts_manual = cli.resolve_up_options(manual, {})
+        self.assertEqual(opts_manual["kv_kib"], llama.kv)
+        self.assertAlmostEqual(opts_manual["size_gib"], llama.size, places=2)
+        qwen = next(m for m in models.catalog("Q4_K_M")
+                    if m.repo == "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF")
+        with_vision = cli.resolve_up_options(
+            cli.build_parser().parse_args(qwen.args(8192, True)), {})
+        self.assertAlmostEqual(with_vision["projection_gib"], qwen.projection_gib, places=2)
+        self.assertEqual(with_vision["mmproj_file"], qwen.projection)
+
+    def test_remote_gguf_auto_context_uses_size_kv_mmproj_and_limit(self):
+        resolve = self.agent.resolve_context
+        llama = {"format": "gguf", "model_file": "Llama-3.3-70B-Instruct-Q4_K_M.gguf",
+                 "size_gib": 39.6, "kv_kib": 320, "context_limit": 131072, "context": 0,
+                 "mmproj_file": ""}
+        # A100 40 GB: ni siquiera caben los pesos con la reserva 0.92.
+        with self.assertRaises(RuntimeError):
+            resolve(dict(llama), {"name": "NVIDIA A100", "vram_mib": 40960})
+        # A100 80 GB: 65536 cabe, 131072 no (~84.4 GiB > 73.6 GiB).
+        self.assertEqual(resolve(dict(llama), {"name": "NVIDIA A100", "vram_mib": 81920}),
+                         65536)
+        # Muse Glimmer: se ofrece hasta su limite real de 1M.
+        muse = {"format": "gguf", "model_file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                "size_gib": 14.61, "kv_kib": 52, "context_limit": 1048576, "context": 0,
+                "mmproj_file": ""}
+        self.assertEqual(resolve(dict(muse), {"name": "NVIDIA H200", "vram_mib": 140 * 1024}),
+                         1048576)
+        # mmproj en A100 40: reserva su tamano y elige 16384, no el tier ciego 32768.
+        vision = {"format": "gguf", "model_file": "model-Q4_K_M.gguf",
+                  "size_gib": 30.63, "kv_kib": 80, "context_limit": 131072, "context": 0,
+                  "mmproj_file": "mmproj.gguf", "projection_gib": 0.84}
+        self.assertEqual(resolve(vision, {"name": "NVIDIA A100", "vram_mib": 40960}), 16384)
+
+    def test_remote_vllm_context_uses_092_not_095(self):
+        params = {"format": "safetensors", "backend": "vllm-mistral-fork",
+                  "size_gib": 58.94, "kv_kib": 16, "context_limit": 1048576,
+                  "context": 0, "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                  "alias": "nano", "model_file": "consolidated-00001-of-00004.safetensors",
+                  "model_files": ["consolidated-00001-of-00004.safetensors"],
+                  "port": 8090, "api_key": "k"}
+        # ~84 GiB: con 0.95 cabria 1M; con el 0.92 real de vLLM no.
+        gpu = {"name": "NVIDIA H100", "compute_capability": "9.0", "vram_mib": 86000}
+        self.assertEqual(self.agent.resolve_context(dict(params), gpu), 524288)
+
+    def test_kv_derivation_value_length_sliding_hybrid_and_mla(self):
+        # value_length distinto de key_length.
+        config = {"num_hidden_layers": 10, "num_attention_heads": 8,
+                  "num_key_value_heads": 4, "key_length": 128, "value_length": 64,
+                  "torch_dtype": "bfloat16"}
+        self.assertEqual(models.kv_kib_from_config(config), 15)
+        import struct
+
+        def gguf_string(text):
+            raw = text.encode("utf-8")
+            return struct.pack("<Q", len(raw)) + raw
+        meta = b"GGUF" + struct.pack("<IQQ", 3, 0, 7)
+        meta += gguf_string("general.architecture") + struct.pack("<I", 8) + gguf_string("qwen3")
+        for key, value in (("block_count", 36), ("context_length", 40960),
+                           ("attention.head_count", 32), ("attention.head_count_kv", 8),
+                           ("attention.key_length", 128), ("attention.value_length", 64)):
+            meta += gguf_string("qwen3." + key) + struct.pack("<II", 4, value)
+        kv, limit, known = models._gguf_profile(models._parse_gguf_metadata(meta))
+        self.assertEqual((kv, limit, known), (108, 40960, True))
+        # Hibrido sliding/full: solo las capas full pagan contexto completo.
+        hybrid = {"num_hidden_layers": 4, "num_attention_heads": 4,
+                  "num_key_value_heads": 2, "head_dim": 128, "torch_dtype": "bfloat16",
+                  "max_position_embeddings": 32768, "sliding_window": 1024,
+                  "layer_types": ["sliding_attention", "full_attention",
+                                  "sliding_attention", "full_attention"]}
+        self.assertEqual(models.kv_kib_from_config(hybrid), 3)
+        full_only = dict(hybrid, layer_types=["full_attention"] * 4)
+        self.assertEqual(models.kv_kib_from_config(full_only), 4)
+        # Hibrido con capas sin KV (linear attention): no pagan KV completo.
+        linear = dict(full_only, layer_types=["linear_attention", "full_attention",
+                                              "linear_attention", "full_attention"])
+        self.assertEqual(models.kv_kib_from_config(linear), 2)
+        # MLA (DeepSeek V2/V3): latent comprimido + rope, no cabezas KV completas.
+        mla = {"num_hidden_layers": 60, "num_attention_heads": 128,
+               "kv_lora_rank": 512, "qk_rope_head_dim": 64, "torch_dtype": "bfloat16"}
+        self.assertEqual(models.kv_kib_from_config(mla), 68)
+
+
 if __name__ == "__main__":
     unittest.main()

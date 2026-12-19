@@ -25,6 +25,9 @@ UNKNOWN_KV_KIB = 512
 # un margen conservador explicito en vez de un 1.2 GiB silencioso.
 UNKNOWN_PROJECTION_GIB = 2.0
 GGUF_RANGE_BYTES = 2 * 1024 * 1024
+# Presupuesto unico de VRAM para estimaciones (vLLM se lanza con 0.92 real).
+MEMORY_UTILIZATION = 0.92
+CONTEXT_OPTIONS = (1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096)
 
 
 # Resolve filenames and sizes on demand, like a pasted Hugging Face URL.
@@ -181,6 +184,10 @@ class Model:
     # Manifiesto por archivo (mismo orden que files) para verificar en la VM.
     file_sizes: tuple = ()
     file_hashes: tuple = ()
+    # Desglose opcional de KV para modelos con capas sliding-window/hibridas.
+    kv_full: int = 0
+    kv_sliding: int = 0
+    kv_window: int = 0
 
     @property
     def backend_label(self):
@@ -191,30 +198,37 @@ class Model:
     def format_label(self):
         return "Safetensors" if self.format == "safetensors" else "GGUF"
 
+    def _kv_total_kib(self, context):
+        context = max(0, int(context or 0))
+        if self.kv_window and self.kv_sliding:
+            return (self.kv_full * context
+                    + self.kv_sliding * min(context, self.kv_window))
+        return self.kv * context
+
     def _projection_memory(self):
         return self.projection_gib if self.projection_gib > 0 else UNKNOWN_PROJECTION_GIB
 
     def memory(self, context, vision=False):
         if self.format == "gguf":
-            return (self.size + max(2.4, self.size * .12) + context * self.kv / 1048576
+            return (self.size + max(2.4, self.size * .12)
+                    + self._kv_total_kib(context) / 1048576
                     + (self._projection_memory() if vision and self.projection else 0))
         # MoE: residen los parametros TOTALES aunque se activen pocos por token.
+        context_value = max(0, int(context or 0))
+        kv_per_token = (self._kv_total_kib(context_value) / context_value
+                        if context_value else 0)
         return backends.estimate_memory_gib(
-            self.size, self.kv, context, self.backend,
+            self.size, kv_per_token, context_value, self.backend,
             vision=bool(vision and self.vision))
 
     def context(self, available, vision=False, requested=0):
         if self.requires_offload:
             return 0
-        if self.projection and available < 48 and not requested and self.limit >= 32768:
-            requested = 32768 if self.memory(32768, vision) <= available else 0
         if requested:
-            options = [requested]
-        elif self.format == "gguf":
-            options = [131072, 65536, 32768, 16384, 8192, 4096]
+            options = [int(requested)]
         else:
-            options = [1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096]
-        budget = available if self.format == "gguf" else available * .95
+            options = list(CONTEXT_OPTIONS)
+        budget = available * MEMORY_UTILIZATION
         return next((n for n in options if n <= self.limit and self.memory(n, vision) <= budget), 0)
 
     def compatibility(self, gpu_name="", vram_gib=0, compute_capability=None, context=0, vision=False):
@@ -257,6 +271,9 @@ class Model:
             reasoning += ["--reasoning-parser", self.reasoning_parser]
         if self.format == "gguf":
             extra = [*(["--quant", self.quant] if self.quant else []),
+                     "--kv-kib", str(self.kv),
+                     *(["--projection-gib", f"{self._projection_memory():g}"]
+                       if vision and self.projection else []),
                      "--context-limit", str(self.limit),
                      *sampling, *reasoning]
             if self.files:
@@ -805,10 +822,13 @@ def _gguf_profile(meta):
     heads = get("attention.head_count")
     kv_heads = get("attention.head_count_kv")
     key_length = get("attention.key_length")
+    value_length = get("attention.value_length")
     embedding = get("embedding_length")
     if (not isinstance(key_length, int) and isinstance(embedding, int)
             and isinstance(heads, int) and heads > 0):
         key_length = embedding // heads
+    if not isinstance(value_length, int) or isinstance(value_length, bool) or value_length <= 0:
+        value_length = key_length
     limit = context if (isinstance(context, int) and not isinstance(context, bool)
                         and 4096 <= context <= 1048576) else 8192
     kv_kib = None
@@ -819,39 +839,129 @@ def _gguf_profile(meta):
             units = sum(kv_heads[:layers]) if len(kv_heads) >= layers else sum(kv_heads)
         elif isinstance(kv_heads, int) and kv_heads > 0:
             units = layers * kv_heads
-        if units and isinstance(key_length, int) and key_length > 0:
-            # K y V en F16 (2 bytes por elemento y tensor).
-            kv_kib = int(math.ceil(2 * units * key_length * 2 / 1024))
+        if (units and isinstance(key_length, int) and key_length > 0
+                and isinstance(value_length, int) and value_length > 0):
+            # K y V en F16 (2 bytes por elemento y tensor); key/value pueden diferir.
+            kv_kib = int(math.ceil(
+                units * (key_length + value_length) * 2 / 1024))
     if not kv_kib:
         return UNKNOWN_KV_KIB, limit, False
     return kv_kib, limit, True
 
 
-def kv_kib_from_config(config):
-    """Deriva KiB/token de KV cache (F16) desde un config.json estilo HF."""
+def _positive_int(value):
+    return (value if isinstance(value, int) and not isinstance(value, bool)
+            and value > 0 else None)
+
+
+def _sliding_layers_from_config(config, layers):
+    """-> (full_layers, sliding_layers, window) segun layer_types/patron."""
+    window = _positive_int(config.get("sliding_window"))
+    layer_types = config.get("layer_types")
+    if isinstance(layer_types, list) and layer_types:
+        names = [str(item or "").lower() for item in layer_types[:layers]]
+        sliding = sum(1 for name in names
+                      if any(tag in name for tag in ("slid", "local", "window")))
+        non_kv = sum(1 for name in names
+                     if any(tag in name for tag in ("linear", "mamba", "recurrent", "ssm")))
+        if not sliding or not window:
+            # Hibridos con capas sin KV (linear/mamba) o sliding sin ventana:
+            # las sliding sin window se cuentan como full para no subestimar.
+            return max(0, layers - non_kv), 0, 0
+        return max(0, layers - sliding - non_kv), sliding, window
+    if not window:
+        return layers, 0, 0
+    if config.get("use_sliding_window") is False:
+        return layers, 0, 0
+    pattern = _positive_int(config.get("sliding_window_pattern"))
+    if pattern and pattern > 1:
+        full = layers // pattern
+        sliding = layers - full
+        return full, sliding, window if sliding else 0
+    max_window = _positive_int(config.get("max_window_layers"))
+    if max_window and max_window < layers:
+        return layers - max_window, max_window, window
+    return 0, layers, window
+
+
+def _kv_layout_from_config(config):
+    """Deriva KV (KiB/token) con value_length, sliding/hibridos y MLA."""
     if not isinstance(config, dict):
         return None
     if isinstance(config.get("text_config"), dict):
         merged = dict(config)
         merged.update(config["text_config"])
         config = merged
-    layers = config.get("num_hidden_layers", config.get("n_layers", config.get("n_layer")))
-    heads = config.get("num_attention_heads", config.get("n_heads"))
-    kv_heads = config.get("num_key_value_heads", config.get("n_kv_heads", heads))
-    head_dim = config.get("head_dim")
-    hidden = config.get("hidden_size", config.get("n_embd", config.get("dim")))
-    if not isinstance(head_dim, int) and isinstance(hidden, int) and isinstance(heads, int):
-        if heads > 0 and hidden % heads == 0:
-            head_dim = hidden // heads
-    if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0
-               for v in (layers, heads, kv_heads, head_dim)):
+    layers = _positive_int(config.get("num_hidden_layers", config.get(
+        "n_layers", config.get("n_layer"))))
+    if not layers:
         return None
     dtype = str(config.get("torch_dtype", config.get("dtype", ""))).lower()
     # Los motores usan KV en bf16/fp16 aunque los pesos sean fp8/int8: contar
     # 2 bytes por elemento es conservador (no subestima a la mitad).
     element_bytes = 4 if dtype in ("float32", "fp32") else 2
-    kv_bytes = 2 * layers * kv_heads * head_dim * element_bytes
-    return max(1, int(math.ceil(kv_bytes / 1024)))
+    limit_ref = None
+    for key in ("max_position_embeddings", "max_model_len", "n_ctx"):
+        value = _positive_int(config.get(key))
+        if value and 4096 <= value <= 2097152:
+            limit_ref = value
+            break
+    if limit_ref is None:
+        limit_ref = 32768
+    kv_lora_rank = _positive_int(config.get("kv_lora_rank"))
+    if kv_lora_rank:
+        # MLA (DeepSeek V2/V3): latent comprimido + key rope por capa/token.
+        rope_dim = _positive_int(config.get("qk_rope_head_dim")) or _positive_int(
+            config.get("rope_head_dim")) or 0
+        per_layer_kib = (kv_lora_rank + rope_dim) * element_bytes / 1024
+        full_rate = layers * per_layer_kib
+        return {"kv_kib": max(1, int(math.ceil(full_rate))),
+                "full_kib": max(1, int(math.ceil(full_rate))),
+                "sliding_kib": 0, "window": 0}
+    heads = _positive_int(config.get("num_attention_heads", config.get("n_heads")))
+    kv_heads = _positive_int(config.get(
+        "num_key_value_heads", config.get("n_kv_heads", heads)))
+    head_dim = _positive_int(config.get("head_dim"))
+    hidden = _positive_int(config.get("hidden_size", config.get(
+        "n_embd", config.get("dim"))))
+    if not head_dim and hidden and heads and hidden % heads == 0:
+        head_dim = hidden // heads
+    key_dim = None
+    for key in ("key_length", "key_head_dim", "k_head_dim", "qk_head_dim"):
+        key_dim = _positive_int(config.get(key))
+        if key_dim:
+            break
+    if not key_dim:
+        key_dim = head_dim
+    value_dim = None
+    for key in ("value_length", "value_head_dim", "v_head_dim"):
+        value_dim = _positive_int(config.get(key))
+        if value_dim:
+            break
+    if not value_dim:
+        value_dim = key_dim
+    if not all(value for value in (kv_heads, key_dim, value_dim)):
+        return None
+    per_layer_kib = kv_heads * (key_dim + value_dim) * element_bytes / 1024
+    full_layers, sliding_layers, window = _sliding_layers_from_config(config, layers)
+    full_rate = full_layers * per_layer_kib
+    sliding_rate = sliding_layers * per_layer_kib
+    if window:
+        effective = full_rate + sliding_rate * min(window, limit_ref) / limit_ref
+    else:
+        effective = full_rate + sliding_rate
+    return {
+        "kv_kib": max(1, int(math.ceil(effective))),
+        "full_kib": int(math.ceil(full_rate)) if full_layers else 0,
+        "sliding_kib": int(math.ceil(sliding_rate)) if sliding_layers else 0,
+        "window": window if sliding_layers else 0,
+    }
+
+
+def kv_kib_from_config(config):
+    """Deriva KiB/token de KV cache (F16) desde un config.json estilo HF."""
+    layout = _kv_layout_from_config(config)
+    return layout["kv_kib"] if layout else None
 
 
 def _repo_metadata(data):
@@ -1149,10 +1259,12 @@ def inspect_repo(repo, data):
         if isinstance(value, int) and not isinstance(value, bool) and 4096 <= value <= 2097152:
             limit = value
             break
-    kv = kv_kib_from_config(config)
+    kv_layout = _kv_layout_from_config(config)
+    kv = kv_layout["kv_kib"] if kv_layout else None
     kv_known = kv is not None
     if kv is None:
         kv = UNKNOWN_KV_KIB
+        kv_layout = None
     if gated:
         note = (note + " " if note else "") + _gated_note(gated)
     vision = bool(config_vision(config, architecture, model_type))
@@ -1169,6 +1281,9 @@ def inspect_repo(repo, data):
         architecture=architecture or model_type, download_gib=round(download, 2),
         files=files, note=note, license=license_id, gated=gated,
         vision=vision, kv_known=kv_known, file_sizes=sizes, file_hashes=hashes,
+        kv_full=kv_layout["full_kib"] if kv_layout else 0,
+        kv_sliding=kv_layout["sliding_kib"] if kv_layout else 0,
+        kv_window=kv_layout["window"] if kv_layout else 0,
         reasoning=reasoning, reasoning_parser=parser, **sampling))
     return results
 

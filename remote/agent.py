@@ -56,6 +56,8 @@ STATUS_PROPS_TIMEOUT = 4
 CLOUDFLARED_READY_TIMEOUT = 45
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
+MEMORY_UTILIZATION = 0.92
+CONTEXT_OPTIONS = (1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096)
 KNOWN_SECRETS: set[str] = set()
 
 # --- Multimotor (espejo de backends.py; test de paridad) ---------------------
@@ -1322,12 +1324,24 @@ def parse_compute_capability(value, gpu_name=""):
     return None
 
 
-def estimate_memory_gib(size_gib, kv_kib, context, backend="llamacpp"):
+def estimate_memory_gib(size_gib, kv_kib, context, backend="llamacpp", projection_gib=0.0):
     size = float(size_gib or 0)
     overhead = (max(2.4, size * .12) if backend == "llamacpp" else
                 max(4.0, size * .07) if backend == "vllm-mistral-fork" else
                 max(3.0, size * .08))
-    return size + overhead + max(0, int(context or 0)) * max(0, int(kv_kib or 0)) / 1048576
+    kv = (max(0, int(context or 0)) * max(0, float(kv_kib or 0)) / 1048576)
+    return size + overhead + kv + max(0.0, float(projection_gib or 0))
+
+
+def _projection_reserve(params):
+    """Reserva de VRAM del mmproj; conservadora si el catalogo no trae tamano."""
+    if not params.get("mmproj_file"):
+        return 0.0
+    try:
+        value = float(params.get("projection_gib") or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    return value if value > 0 else 2.0
 
 
 def gpu_compatibility(params, gpu, context=0):
@@ -1344,12 +1358,15 @@ def gpu_compatibility(params, gpu, context=0):
     if vram and vram < BACKEND_MIN_VRAM_GIB.get(backend, 0):
         return "incompatible", "vram"
     size = float(params.get("size_gib") or 0)
+    projection = _projection_reserve(params) if backend == "llamacpp" else 0.0
     if vram and size:
-        needed = estimate_memory_gib(size, params.get("kv_kib") or 128, context, backend)
+        needed = estimate_memory_gib(size, params.get("kv_kib") or 128, context,
+                                     backend, projection)
         if needed > vram:
-            floor = estimate_memory_gib(size, params.get("kv_kib") or 128, 4096, backend)
+            floor = estimate_memory_gib(size, params.get("kv_kib") or 128, 4096,
+                                        backend, projection)
             return ("limited", "reduce-context") if floor <= vram else ("incompatible", "vram")
-        if needed > vram * .92:
+        if needed > vram * MEMORY_UTILIZATION:
             return "limited", "tight-vram"
     return "compatible", ""
 
@@ -1391,24 +1408,42 @@ def resolve_context(params, gpu):
         if state == "incompatible":
             raise RuntimeError(incompatible_message(params, gpu, reason))
         limit = int(params.get("context_limit") or 32768)
-        ladder = [1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096]
-        options = ([requested] + [n for n in ladder if n < requested]) if requested else ladder
+        options = ([requested] + [n for n in CONTEXT_OPTIONS if n < requested]) if requested else list(CONTEXT_OPTIONS)
         for option in options:
             if option <= limit and (not requested or option <= requested) and estimate_memory_gib(
                     params.get("size_gib"), params.get("kv_kib") or 128,
-                    option, str(params.get("backend") or "vllm")) <= vram_mib / 1024 * .95:
-                if requested and option != requested:
-                    pass
+                    option, str(params.get("backend") or "vllm")) <= vram_mib / 1024 * MEMORY_UTILIZATION:
                 log(f"Contexto Safetensors: {option} (limite {limit}, "
                     f"VRAM {vram_mib / 1024:.1f} GiB, estimacion "
                     f"{estimate_memory_gib(params.get('size_gib'), params.get('kv_kib') or 128, option, str(params.get('backend') or 'vllm')):.1f} GiB)")
                 return option
         raise RuntimeError(incompatible_message(params, gpu, "vram"))
     limit = int(params.get("context_limit") or 0)
+    if requested > 0 and limit and requested > limit:
+        log(f"Contexto solicitado {requested} supera el limite del modelo {limit}; se ajusta a {limit}.")
+        requested = limit
+    size = float(params.get("size_gib") or 0)
+    kv_kib = params.get("kv_kib") or 128
+    projection = _projection_reserve(params)
+    if size > 0 and vram_mib > 0:
+        # GGUF con la misma reserva 0.92 que el motor: peso + runtime + KV + mmproj.
+        budget = vram_mib / 1024 * MEMORY_UTILIZATION
+        options = ([requested] + [n for n in CONTEXT_OPTIONS if n < requested]
+                   if requested > 0 else list(CONTEXT_OPTIONS))
+        floor = estimate_memory_gib(size, kv_kib, 4096, "llamacpp", projection)
+        if floor > budget:
+            raise RuntimeError(incompatible_message(params, gpu, "vram"))
+        for option in options:
+            if limit and option > limit:
+                continue
+            needed = estimate_memory_gib(size, kv_kib, option, "llamacpp", projection)
+            if needed <= budget:
+                log(f"Contexto {'solicitado' if requested > 0 else 'automatico'} GGUF: {option} "
+                    f"(limite {limit or 'n/d'}, VRAM {vram_mib / 1024:.1f} GiB, "
+                    f"estimacion {needed:.1f} GiB)")
+                return option
+        raise RuntimeError(incompatible_message(params, gpu, "vram"))
     if requested > 0:
-        if limit and requested > limit:
-            log(f"Contexto solicitado {requested} supera el limite del modelo {limit}; se ajusta a {limit}.")
-            requested = limit
         log(f"Contexto solicitado: {requested}")
         return requested
     if vram_mib >= 70000:
@@ -2260,7 +2295,7 @@ def serve_command(backend, model, alias, port, api_key, context, *,
     base = ["vllm", "serve", str(model), "--host", "127.0.0.1",
             "--port", str(int(port)),
             "--served-model-name", alias,
-            "--gpu-memory-utilization", "0.92",
+            "--gpu-memory-utilization", str(MEMORY_UTILIZATION),
             "--max-model-len", str(int(context))]
     if backend == "vllm-mistral-fork":
         # El fork fijado no se ha probado en VM con --override-generation-config:

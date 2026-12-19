@@ -784,7 +784,7 @@ _STATE_INT_KEYS = {
     "kv_kib", "context_limit", "context", "tunnel_pid", "remote_vram_mib",
     "vram_gib",
 }
-_STATE_FLOAT_KEYS = {"download_gib", "model_size_gb"}
+_STATE_FLOAT_KEYS = {"download_gib", "model_size_gb", "size_gib", "projection_gib"}
 _STATE_BOOL_KEYS = {
     "high_mem", "secure", "active", "vision", "configured", "tools_ok",
     "chat_ok",
@@ -2926,6 +2926,7 @@ def resolve_up_options(args, previous):
             "--model-file (y --mmproj-file o --no-mmproj)."
         )
     model_file = _validate_remote_filename(model_file, fmt)
+    catalog_model = _catalog_model(repo, model_file, quant) if fmt == "gguf" else None
 
     if fmt == "safetensors" or args.no_mmproj:
         mmproj_file = ""
@@ -3046,6 +3047,37 @@ def resolve_up_options(args, previous):
         context_limit = 0
     if context_limit <= 0 and fmt == "gguf":
         context_limit = _catalog_context_limit(repo, model_file, quant)
+    raw_kv = getattr(args, "kv_kib", None)
+    if raw_kv is None:
+        if catalog_model is not None and catalog_model.kv > 0:
+            kv_kib = int(catalog_model.kv)
+        else:
+            kv_kib = _state_int(base.get("kv_kib"), 128) or 128
+    else:
+        kv_kib = _state_int(raw_kv, None)
+        if kv_kib is None or kv_kib <= 0:
+            kv_kib = 128
+    raw_size = getattr(args, "size_gib", None)
+    if raw_size is None:
+        if catalog_model is not None:
+            size_gib = float(catalog_model.size)
+        elif repo == base.get("repo"):
+            size_gib = _state_float(base.get("size_gib"), 0.0) or 0.0
+        else:
+            size_gib = 0.0
+    else:
+        size_gib = _state_float(raw_size, 0.0) or 0.0
+    raw_projection = getattr(args, "projection_gib", None)
+    if raw_projection is None:
+        if (catalog_model is not None and mmproj_file
+                and catalog_model.projection == mmproj_file):
+            projection_gib = float(catalog_model.projection_gib or 0.0)
+        elif repo == base.get("repo"):
+            projection_gib = _state_float(base.get("projection_gib"), 0.0) or 0.0
+        else:
+            projection_gib = 0.0
+    else:
+        projection_gib = _state_float(raw_projection, 0.0) or 0.0
     return {
         "session": session,
         "repo": repo,
@@ -3077,7 +3109,9 @@ def resolve_up_options(args, previous):
         "model_files": model_files,
         "model_sizes": model_sizes,
         "model_hashes": model_hashes,
-        "kv_kib": _state_int(getattr(args, "kv_kib", None), None) or _state_int(base.get("kv_kib"), 128) or 128,
+        "kv_kib": kv_kib,
+        "size_gib": size_gib,
+        "projection_gib": projection_gib,
         "context_limit": context_limit,
         "download_gib": (_state_float(getattr(args, "download_gib", None), None)
                          if getattr(args, "download_gib", None) is not None
@@ -3124,6 +3158,8 @@ def _provisional_state(opts, previous):
         "model_sizes": opts.get("model_sizes", []),
         "model_hashes": opts.get("model_hashes", []),
         "kv_kib": opts.get("kv_kib", 128),
+        "size_gib": opts.get("size_gib", 0),
+        "projection_gib": opts.get("projection_gib", 0),
         "context_limit": opts.get("context_limit", 0),
         "download_gib": opts.get("download_gib", 0),
         "vision": opts.get("vision", False),
@@ -3562,9 +3598,10 @@ def _cmd_up_locked(args):
         "model_sizes": opts.get("model_sizes", []),
         "model_hashes": opts.get("model_hashes", []),
         "kv_kib": opts.get("kv_kib", 128),
+        "projection_gib": opts.get("projection_gib", 0),
         "context_limit": opts.get("context_limit", 0),
         "download_gib": opts.get("download_gib", 0),
-        "size_gib": getattr(args, "size_gib", None),
+        "size_gib": opts.get("size_gib") or getattr(args, "size_gib", None),
         "reasoning": opts.get("reasoning", False),
         "reasoning_parser": opts.get("reasoning_parser", ""),
         "temperature": opts.get("temperature"),
@@ -3727,11 +3764,9 @@ def _cmd_up_locked(args):
     has_vision_contract = bool(state.get("mmproj_file") or state.get("vision"))
     if opts["smoke"]:
         step("Probando una peticion de chat minima (smoke test)...")
-        vision_report = {}
         good, detail = smoke_chat(base_url, opts["api_key"], served_id,
                                   backend=opts.get("backend", "llamacpp"),
-                                  has_vision=has_vision_contract,
-                                  vision_report=vision_report)
+                                  has_vision=has_vision_contract)
         if not good:
             _mark_up_failed(state)
             raise ToolError(
@@ -3741,10 +3776,11 @@ def _cmd_up_locked(args):
                   "o prueba `colab-t3 up --no-smoke` para saltar esta prueba."
             )
         state["chat_ok"]=True
-        if has_vision_contract and vision_report.get("ok") is False:
+        vision_failed = bool(has_vision_contract
+                             and "aviso: vision no disponible" in str(detail).lower())
+        if vision_failed:
             state["vision_ok"] = False
-            warn("La prueba de vision fallo ("
-                 + str(vision_report.get("detail") or "sin detalle")
+            warn("La prueba de vision fallo (" + str(detail)
                  + "); se continua en modo texto sin anunciar vision.")
         else:
             state["vision_ok"] = has_vision_contract
@@ -4121,20 +4157,29 @@ def cmd_down(args):
 # CLI
 # ---------------------------------------------------------------------------
 
-def _catalog_context_limit(repo, model_file, quant):
-    """Limite de contexto declarado en el catalogo local para un GGUF conocido."""
+def _catalog_model(repo, model_file, quant):
+    """Modelo GGUF del catalogo local que coincide con repo/archivo."""
     try:
         import models
-        fallback = 0
+        fallback = None
         for model in models.catalog(quant or DEFAULT_QUANT):
             if model.format != "gguf" or model.repo != repo:
                 continue
             if model_file in (model.file, *model.files):
-                return int(model.limit or 0)
-            if not fallback:
-                fallback = int(model.limit or 0)
+                return model
+            if fallback is None:
+                fallback = model
         return fallback
     except Exception:
+        return None
+
+
+def _catalog_context_limit(repo, model_file, quant):
+    """Limite de contexto declarado en el catalogo local para un GGUF conocido."""
+    model = _catalog_model(repo, model_file, quant)
+    try:
+        return int(model.limit or 0) if model is not None else 0
+    except (TypeError, ValueError):
         return 0
 
 
@@ -4162,9 +4207,11 @@ def add_up_arguments(parser):
     parser.add_argument("--model-hashes", default=None,
                         help="SHA-256 esperado (LFS OID) de cada archivo, separado por comas.")
     parser.add_argument("--kv-kib", type=int, default=None,
-                        help="Coste estimado de KV cache en KiB por token (Safetensors).")
+                        help="Coste estimado de KV cache en KiB por token (GGUF y Safetensors).")
+    parser.add_argument("--projection-gib", type=float, default=None,
+                        help="Tamano del proyector mmproj en GiB (reserva de VRAM en GGUF).")
     parser.add_argument("--context-limit", type=int, default=None,
-                        help="Contexto maximo del modelo en tokens (Safetensors).")
+                        help="Contexto maximo del modelo en tokens (GGUF y Safetensors).")
     parser.add_argument("--download-gib", type=float, default=None,
                         help="Descarga total estimada en GiB, incluidos shards adicionales.")
     parser.add_argument("--vision", action="store_true",

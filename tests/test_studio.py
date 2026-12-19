@@ -102,7 +102,9 @@ class Logic(unittest.TestCase):
 
     def test_fit(self):
         q = next(models.catalog("Q4_K_M"))
-        self.assertEqual(q.context(39, True), 32768)
+        # Presupuesto real 0.92: en 39 GiB caben 8192 con vision u 16384 sin ella.
+        self.assertEqual(q.context(39, True), 8192)
+        self.assertEqual(q.context(39, False), 16384)
         self.assertEqual(q.context(79, True), 131072)
         self.assertFalse(q.context(23, False))
         for cap in (14, 22, 39, 79, 94):
