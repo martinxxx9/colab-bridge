@@ -9,12 +9,63 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import ZipFile
 
 import models
 
 REPO = "martinxxx9/colab-bridge"
+# Hosts de GitHub usados por el actualizador y el catalogo. Las redirecciones
+# solo se aceptan por https dentro de estos hosts.
+GITHUB_ASSET_HOSTS = ("github.com", ".github.com", ".githubusercontent.com")
+RAW_CATALOG_HOSTS = ("raw.githubusercontent.com",)
+RELEASE_API_HOSTS = ("api.github.com",)
+
+
+def _host_allowed(url, allowed):
+    try:
+        parts = urlsplit(str(url))
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.username or parts.password:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    for entry in allowed:
+        if entry.startswith("."):
+            if host.endswith(entry):
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    max_redirections = 5
+
+    def __init__(self, allowed):
+        super().__init__()
+        self.allowed = tuple(allowed)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _host_allowed(newurl, self.allowed):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def urlopen(url, timeout=12, *, allowed_hosts=GITHUB_ASSET_HOSTS):
+    """urlopen https con redirecciones limitadas a los hosts esperados."""
+    request = (url if isinstance(url, Request)
+               else Request(str(url), headers={"User-Agent": "colab-bridge/updater"}))
+    if not _host_allowed(request.full_url, allowed_hosts):
+        raise ValueError("URL remota no permitida")
+    opener = build_opener(_SafeRedirectHandler(allowed_hosts))
+    return opener.open(request, timeout=timeout)
 LANGUAGES = {"en": "English", "es": "Español", "gl": "Galego"}
 
 # Limites de la actualizacion: un asset erroneo nunca debe llenar el disco ni
@@ -229,8 +280,8 @@ _valid_gguf_rows = models.valid_gguf_rows
 _valid_safetensors_rows = models.valid_safetensors_rows
 
 
-def _read_limited(url, limit=CATALOG_MAX_BYTES):
-    with urlopen(url, timeout=12) as response:
+def _read_limited(url, limit=CATALOG_MAX_BYTES, allowed_hosts=RAW_CATALOG_HOSTS):
+    with urlopen(url, timeout=12, allowed_hosts=allowed_hosts) as response:
         raw = response.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("Catálogo demasiado grande")
@@ -339,7 +390,8 @@ def sync_catalog(path):
 
 
 def latest(version):
-    with urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=12) as r:
+    with urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=12,
+                 allowed_hosts=RELEASE_API_HOSTS) as r:
         release = json.load(r)
     tag = release["tag_name"]
     if re.fullmatch(r"v\d+\.\d+\.\d+", tag) and tuple(map(int, tag[1:].split("."))) > tuple(map(int, version.split("."))):
@@ -496,7 +548,7 @@ def download(release, root=None):
     deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
     total = 0
     with tempfile.TemporaryFile() as out:
-        with urlopen(url, timeout=60) as response:
+        with urlopen(url, timeout=60, allowed_hosts=GITHUB_ASSET_HOSTS) as response:
             headers = getattr(response, "headers", None)
             length = headers.get("Content-Length") if headers is not None else None
             if length not in (None, ""):

@@ -501,6 +501,21 @@ class Features(unittest.TestCase):
         with patch.object(bridge,"urlopen",return_value=io.BytesIO(b'{"tag_name":"v1.1.0"}')):
             self.assertIsNone(bridge.latest("1.2.0"))
 
+    def test_catalog_and_release_redirects_stay_https_in_expected_host(self):
+        handler = bridge._SafeRedirectHandler(bridge.RAW_CATALOG_HOSTS)
+        base = bridge.Request("https://raw.githubusercontent.com/org/repo/main/catalog.json")
+        self.assertIsNone(handler.redirect_request(
+            base, None, 302, "", {}, "http://raw.githubusercontent.com/org/repo/main/catalog.json"))
+        self.assertIsNone(handler.redirect_request(
+            base, None, 302, "", {}, "https://evil.example/catalog.json"))
+        self.assertIsNotNone(handler.redirect_request(
+            base, None, 302, "", {}, "https://raw.githubusercontent.com/org/repo/main/other.json"))
+        for bad, hosts in (("http://raw.githubusercontent.com/x", bridge.RAW_CATALOG_HOSTS),
+                           ("https://evil.example/x", bridge.RAW_CATALOG_HOSTS),
+                           ("https://raw.githubusercontent.com/x", bridge.RELEASE_API_HOSTS)):
+            with self.assertRaises(ValueError):
+                bridge.urlopen(bad, allowed_hosts=hosts)
+
     def test_vault(self):
         vault=Mock()
         vault.get_password.return_value="fixture"

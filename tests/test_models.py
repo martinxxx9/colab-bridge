@@ -299,6 +299,63 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(headers["Authorization"], "Bearer hf_secreto12345")
         self.assertEqual(headers["Range"], "bytes=0-1")
 
+    def test_hf_token_is_unredirected_and_redirects_stay_on_https_hf(self):
+        captured = {}
+
+        class Opener:
+            def open(self, request, timeout=None):
+                captured["request"] = request
+                return io.BytesIO(b"{}")
+
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_secreto12345"}), \
+                patch.object(models, "build_opener", return_value=Opener()) as builder:
+            models._hf_open("https://huggingface.co/api/models/org/repo", 5).read()
+        request = captured["request"]
+        self.assertNotIn("Authorization", request.headers)
+        self.assertEqual(request.unredirected_hdrs.get("Authorization"),
+                         "Bearer hf_secreto12345")
+        self.assertIsInstance(builder.call_args.args[0], models._SafeRedirectHandler)
+        redirected = HTTPRedirectHandler().redirect_request(
+            request, None, 302, "", {}, "https://cdn-lfs.huggingface.co/file")
+        self.assertFalse(redirected.has_header("Authorization"))
+        self.assertEqual(redirected.unredirected_hdrs, {})
+
+        handler = models._SafeRedirectHandler(models.HF_TRUSTED_HOSTS)
+        base = models.Request("https://huggingface.co/org/repo/resolve/main/x.gguf")
+        self.assertIsNone(handler.redirect_request(
+            base, None, 302, "", {}, "http://cdn-lfs.huggingface.co/x.gguf"))
+        self.assertIsNone(handler.redirect_request(
+            base, None, 302, "", {}, "https://evil.example/x.gguf"))
+        self.assertIsNotNone(handler.redirect_request(
+            base, None, 302, "", {}, "https://cdn-lfs.huggingface.co/x.gguf"))
+        with self.assertRaises(ValueError):
+            models._hf_open("http://huggingface.co/x", 5)
+        with self.assertRaises(ValueError):
+            models._hf_open("https://evil.example/x", 5)
+
+    def test_gguf_metadata_uses_safe_hf_open_with_range(self):
+        calls = []
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def fake_open(url, timeout, headers=None):
+            calls.append((url, timeout, headers))
+            return Response(b"GGUF" + b"\0" * 20)
+
+        with patch.dict(os.environ, {"BRIDGE_OFFLINE": ""}), \
+                patch.object(models, "_hf_open", side_effect=fake_open):
+            models._gguf_metadata.cache_clear()
+            models._gguf_metadata("org/repo", "model.gguf")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].startswith("https://huggingface.co/org/repo/resolve/main/"))
+        self.assertEqual(calls[0][2], {"Range": f"bytes=0-{models.GGUF_RANGE_BYTES - 1}"})
+        models._gguf_metadata.cache_clear()
+
     def test_kv_config_nested_fp8_and_vision_safetensors(self):
         nested = {"text_config": {"num_hidden_layers": 28, "num_attention_heads": 16,
                                    "num_key_value_heads": 8, "head_dim": 128,
