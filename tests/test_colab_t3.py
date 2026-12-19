@@ -608,7 +608,7 @@ class StateSafety(unittest.TestCase):
             with self.assertRaises(ct.ToolError):
                 ct.save_state({"session": "nueva"})
             self.assertEqual(path.read_text(encoding="utf-8"), original)
-            self.assertEqual(list(Path(folder).iterdir()), [path])
+            self.assertEqual({item.resolve() for item in Path(folder).iterdir()}, {path.resolve()})
 
     def test_legacy_state_migration_once_and_keeps_legacy(self):
         with tempfile.TemporaryDirectory() as folder:
