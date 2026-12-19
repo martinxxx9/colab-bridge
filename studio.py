@@ -5,6 +5,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -51,6 +53,18 @@ STATUS_FAILURE_THRESHOLD = 3
 POLL_INTERVAL = 60
 POLL_DEADLINE = 150
 TASK_DEADLINE = 300
+# Multiplicadores por kind: una tarea colgada caduca y libera su kind.
+TASK_DEADLINE_SCALE = {
+    "catalog": 0.2, "catalog-health": 0.2, "version": 0.2, "probe": 0.2,
+    "recover": 0.2, "state": 0.2, "connection-key": 0.2, "orphan": 0.4,
+    "chat": 0.4, "download": 6.0,
+}
+
+
+def task_deadline(kind):
+    return TASK_DEADLINE * TASK_DEADLINE_SCALE.get(kind, 1.0)
+
+
 SESSION_WARNING_SECONDS = 11 * 3600
 CATALOG_HEALTH_INTERVAL = 6 * 3600
 CATALOG_HEAD_TIMEOUT = 8
@@ -62,15 +76,54 @@ def remote_status_note(rc=1, out=""):
 
 
 def _catalog_head_status(url, timeout=CATALOG_HEAD_TIMEOUT):
-    req = urllib.request.Request(url, method="HEAD",
-                                 headers={"User-Agent": "colab-t3/" + cli.VERSION})
+    """HEAD con deadline total (un servidor lento no puede alargar la espera)."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return int(getattr(response, "status", 200))
-    except urllib.error.HTTPError as exc:
-        return int(exc.code)
+        parts = urllib.parse.urlsplit(str(url))
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host:
+        return None
+    port = port or (443 if parts.scheme == "https" else 80)
+    timeout = max(0.05, float(timeout))
+    deadline = time.monotonic() + timeout
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        if parts.scheme == "https":
+            context = ssl.create_default_context()
+            sock = context.wrap_socket(sock, server_hostname=host)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        host_header = host if port in (80, 443) else f"{host}:{port}"
+        request = (f"HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\n"
+                   f"User-Agent: colab-t3/{cli.VERSION}\r\n"
+                   "Connection: close\r\n\r\n").encode("ascii", "replace")
+        sock.settimeout(max(0.05, deadline - time.monotonic()))
+        sock.sendall(request)
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 65536:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            sock.settimeout(max(0.05, remaining))
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        line = data.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+        pieces = line.split()
+        return int(pieces[1]) if len(pieces) >= 2 and pieces[1].isdigit() else None
     except Exception:
         return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 
 def catalog_head_check(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
@@ -982,7 +1035,7 @@ class Studio(QWidget):
     finished = Signal(int)
     found = Signal(int, object)
     stats = Signal(dict)
-    completed = Signal(str, object)
+    completed = Signal(str, int, object)
 
     def __init__(self, defer=False):
         super().__init__()
@@ -1051,7 +1104,8 @@ class Studio(QWidget):
         self.tasks = set()
         self.task_started = {}
         self.task_finished = {}
-        self.completed.connect(self.result)
+        self.task_generations = {}
+        self.completed.connect(self._task_completed)
         self.catalog_path = cli.state_dir() / "catalog.json"
         self.remote, self.serial, self.polling = None, 0, False
         self.poll_generation = 0
@@ -1790,6 +1844,8 @@ class Studio(QWidget):
     def background(self, kind, fn):
         if kind in self.tasks:
             return False
+        generation = self.task_generations.get(kind, 0) + 1
+        self.task_generations[kind] = generation
         self.tasks.add(kind)
         self.task_started[kind] = time.monotonic()
         self.task_finished.pop(kind, None)
@@ -1800,10 +1856,28 @@ class Studio(QWidget):
             except Exception as exc:
                 data = exc
             finally:
-                self.task_finished[kind] = True
-                self.completed.emit(kind, data)
+                # El resultado lleva generacion: si la tarea caduco o se
+                # reemplazo, el hilo viejo no pisa el estado nuevo.
+                self.completed.emit(kind, generation, data)
         threading.Thread(target=worker, daemon=True).start()
         return True
+
+    def _expire_task(self, kind):
+        self.tasks.discard(kind)
+        self.task_started.pop(kind, None)
+        self.task_finished.pop(kind, None)
+        self.task_generations[kind] = self.task_generations.get(kind, 0) + 1
+        if kind == "chat" and hasattr(self, "chat_send"):
+            self.chat_send.setEnabled(True)
+
+    def _task_completed(self, kind, generation, data):
+        if self.task_generations.get(kind) != generation:
+            return
+        started = self.task_started.get(kind)
+        if started is not None and time.monotonic() - started >= task_deadline(kind):
+            self._expire_task(kind)
+            return
+        self.result(kind, data)
 
     def sync(self, silent):
         if not silent:
@@ -3169,12 +3243,10 @@ class Studio(QWidget):
         now = time.monotonic()
         if self.task_started:
             for kind, started in list(self.task_started.items()):
-                # Solo caducan tareas cuyo hilo ya termino pero cuyo resultado
-                # se perdio; una tarea aun viva no se borra ni permite duplicados.
-                if self.task_finished.get(kind) and now - started >= TASK_DEADLINE:
-                    self.tasks.discard(kind)
-                    self.task_started.pop(kind, None)
-                    self.task_finished.pop(kind, None)
+                # Deadline por kind: una tarea colgada (hilo que nunca vuelve)
+                # caduca e invalida su generacion para no bloquear el kind.
+                if now - started >= task_deadline(kind):
+                    self._expire_task(kind)
         if self.polling and self.poll_started and now - self.poll_started >= POLL_DEADLINE:
             # Un poll colgado no debe desactivar los siguientes para siempre.
             # La generacion invalida el resultado viejo sin pisar el flag de uno nuevo.

@@ -272,7 +272,19 @@ def _thread_locks():
     return depths
 
 
+# En el kernel de Colab el PID es el mismo entre ejecuciones: el token incluye
+# una generacion de ejecucion y el lock mantiene un heartbeat en su mtime.
 LOCK_MAX_AGE = 24 * 3600
+LOCK_RUN_ID = secrets.token_hex(16)
+LOCK_HEARTBEAT_INTERVAL = 5.0
+LOCK_HEARTBEAT_STALE = 30.0
+_ACTIVE_LOCK_TOKENS = set()
+_ACTIVE_LOCK_GUARD = threading.Lock()
+
+
+def _lock_run_id(raw):
+    parts = str(raw or "").split(":")
+    return parts[4] if len(parts) >= 5 else ""
 
 
 def _lock_snapshot(path):
@@ -306,13 +318,24 @@ def _lock_is_stale(path):
     if snapshot is None:
         return False
     raw, pid, created = snapshot
-    if created is not None and time.time() - created > LOCK_MAX_AGE:
-        return True
     if pid is None:
         return bool(raw) or (created is not None and time.time() - created > 5)
     if pid == os.getpid():
+        run_id = _lock_run_id(raw)
+        if run_id == LOCK_RUN_ID:
+            with _ACTIVE_LOCK_GUARD:
+                return raw not in _ACTIVE_LOCK_TOKENS
+        if run_id:
+            # Token de una ejecucion anterior en el mismo kernel de Colab.
+            return True
+        try:
+            mtime = Path(path).stat().st_mtime
+        except OSError:
+            return False
+        return time.time() - mtime > LOCK_HEARTBEAT_STALE
+    if pid_alive(pid):
         return False
-    return not pid_alive(pid)
+    return True
 
 
 def _try_break_stale_lock(path):
@@ -374,7 +397,8 @@ def file_lock(path, timeout=5.0):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    token = f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:{time.time():.6f}"
+    token = (f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:"
+             f"{time.time():.6f}:{LOCK_RUN_ID}")
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -392,11 +416,29 @@ def file_lock(path, timeout=5.0):
                     "Otra operacion remota en curso; reintenta cuando termine. "
                     f"Bloqueo: {path}")
             time.sleep(0.05)
+    with _ACTIVE_LOCK_GUARD:
+        _ACTIVE_LOCK_TOKENS.add(token)
     depths[key] = 1
+    stop_beat = threading.Event()
+
+    def heartbeat():
+        while not stop_beat.wait(LOCK_HEARTBEAT_INTERVAL):
+            try:
+                if path.exists():
+                    os.utime(str(path), None)
+            except OSError:
+                pass
+
+    beat_thread = threading.Thread(target=heartbeat, daemon=True)
+    beat_thread.start()
     try:
         yield
     finally:
+        stop_beat.set()
+        beat_thread.join(timeout=1)
         depths.pop(key, None)
+        with _ACTIVE_LOCK_GUARD:
+            _ACTIVE_LOCK_TOKENS.discard(token)
         try:
             if path.read_text(encoding="ascii", errors="ignore").strip() == token:
                 path.unlink()

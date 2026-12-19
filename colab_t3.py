@@ -923,6 +923,8 @@ def _thread_locks():
     return depths
 
 
+# Antiguedad de referencia historica: un lock con dueño vivo ya no se rompe
+# por edad (un `up --max-wait 12h` legitimo conserva su lock).
 LOCK_MAX_AGE = 24 * 3600
 
 
@@ -957,12 +959,11 @@ def _lock_is_stale(path):
     if snapshot is None:
         return False
     raw, pid, created = snapshot
-    if created is not None and time.time() - created > LOCK_MAX_AGE:
-        return True
     if pid is None:
         return bool(raw) or (created is not None and time.time() - created > 5)
     if pid == os.getpid():
         return False
+    # Un dueño vivo nunca pierde el lock por antiguedad; solo un PID muerto.
     return not pid_alive(pid)
 
 

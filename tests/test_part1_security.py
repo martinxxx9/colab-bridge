@@ -290,7 +290,7 @@ class TestValidationAndLocks(unittest.TestCase):
         prev["tunnel_pref"] = "ssh"
         self.assertEqual(ct.resolve_up_options(args, prev)["tunnel"], "ssh")
 
-    def test_stale_lock_break_is_atomic_and_has_age_limit(self):
+    def test_stale_lock_break_is_atomic_and_live_owner_is_never_broken(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent = load_agent_module()
         for client in (ct, agent):
@@ -325,15 +325,26 @@ class TestValidationAndLocks(unittest.TestCase):
                 self.assertEqual(len(acquired), 2)
                 self.assertEqual(peak, 1)
                 self.assertFalse(lock.exists())
-                # Un lock con PID vivo pero demasiado antiguo tambien es stale.
+                # Un dueño vivo nunca pierde su lock por superar LOCK_MAX_AGE.
                 old = lock.with_name(lock.name + ".old")
                 old.write_text(f"{os.getpid() + 777}:1:x:{time.time() - client.LOCK_MAX_AGE - 5}",
                                encoding="ascii")
                 with mock.patch.object(client, "pid_alive", return_value=True):
-                    self.assertTrue(client._lock_is_stale(old))
-                    with client.file_lock(old, timeout=1):
+                    self.assertFalse(client._lock_is_stale(old))
+                    with self.assertRaises(Exception):
+                        with client.file_lock(old, timeout=0.1):
+                            pass
+                old.unlink()
+                # El lock remoto de una ejecucion anterior del mismo kernel
+                # (mismo PID) se reconoce por token y se rompe al instante.
+                if client is agent:
+                    prev = tmp / "agent-prev.lock"
+                    prev.write_text(f"{os.getpid()}:1:x:{time.time():.6f}:{'0' * 32}",
+                                    encoding="ascii")
+                    self.assertTrue(agent._lock_is_stale(prev))
+                    with agent.file_lock(prev, timeout=1):
                         pass
-                self.assertFalse(old.exists())
+                    self.assertFalse(prev.exists())
                 # El mensaje de timeout incluye la ruta del lock.
                 held = lock.with_name(lock.name + ".held")
                 held.write_text(f"{os.getpid()}:1:x:{time.time():.6f}", encoding="ascii")
@@ -341,6 +352,18 @@ class TestValidationAndLocks(unittest.TestCase):
                     with client.file_lock(held, timeout=0.1):
                         pass
                 self.assertIn(str(held), str(ctx.exception))
+
+    def test_remote_lock_heartbeat_refreshes_mtime(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = load_agent_module()
+        lock = tmp / "heartbeat.lock"
+        with mock.patch.object(agent, "LOCK_HEARTBEAT_INTERVAL", 0.05):
+            with agent.file_lock(lock, timeout=1):
+                before = lock.stat().st_mtime
+                time.sleep(0.25)
+                after = lock.stat().st_mtime
+        self.assertGreater(after, before)
+        self.assertFalse(lock.exists())
 
     def test_replace_json_preserves_symlink(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -118,6 +118,44 @@ class TestWatchdogsLocal(unittest.TestCase):
         self.assertEqual(rc, 124)
         self.assertLess(time.monotonic() - started, 5)
 
+    @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
+    def test_catalog_head_total_deadline_stops_slowloris(self):
+        import socket
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        stop = threading.Event()
+
+        def slow():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                while not stop.is_set():
+                    conn.sendall(b"X-Slow: 1\r\n")
+                    time.sleep(0.05)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=slow, daemon=True)
+        thread.start()
+        started = time.monotonic()
+        try:
+            status = studio._catalog_head_status(
+                f"http://127.0.0.1:{port}/catalog.json", timeout=0.3)
+        finally:
+            stop.set()
+            server.close()
+        elapsed = time.monotonic() - started
+        self.assertIsNone(status)
+        self.assertLess(elapsed, 2.0)
+
     def test_run_stream_idle_timeout(self):
         started = time.monotonic()
         rc, _ = ct.run_stream(
@@ -1274,19 +1312,25 @@ class TestStudioPart2(unittest.TestCase):
         self.assertLessEqual(w.next_poll, time.monotonic() + 6)
         poll.assert_not_called()
 
-    def test_running_task_is_not_discarded_or_duplicated(self):
+    def test_hanging_task_expires_and_stale_result_is_ignored(self):
         w = self.window()
         w.tasks = {"download"}
-        w.task_started = {"download": time.monotonic() - studio.TASK_DEADLINE - 1}
+        w.task_generations = {"download": 1}
+        w.task_started = {"download": time.monotonic() - studio.task_deadline("download") - 1}
         w.task_finished = {}
         w.tick()
-        self.assertIn("download", w.tasks)
+        self.assertNotIn("download", w.tasks)
+        self.assertEqual(w.task_generations["download"], 2)
         with mock.patch.object(studio.Studio, "background", REAL_STUDIO_BACKGROUND), \
                 mock.patch.object(studio.threading.Thread, "start"):
-            w.tasks = {"download"}
-            w.task_started = {"download": time.monotonic()}
-            w.task_finished = {}
-            self.assertFalse(w.background("download", lambda: None))
+            self.assertTrue(w.background("download", lambda: None))
+            current = w.task_generations["download"]
+            self.assertIn("download", w.tasks)
+            w._task_completed("download", 1, RuntimeError("viejo"))
+            self.assertIn("download", w.tasks)
+            w._expire_task("download")
+            self.assertNotIn("download", w.tasks)
+            self.assertGreater(w.task_generations["download"], current)
 
     def test_stale_poll_serial_does_not_clobber_new_poll_or_info(self):
         w = self.window(active=True)
