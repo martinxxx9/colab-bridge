@@ -1,17 +1,151 @@
 using System;
 using System.IO;
 using System.Diagnostics;
+using System.Text;
+using System.Threading;
 using System.Windows.Forms;
+
 class Launcher {
-    [STAThread] static void Main() {
-        var root = AppDomain.CurrentDomain.BaseDirectory;
+    static readonly object LogLock = new object();
+    static string logPath;
+    static StreamWriter logWriter;
+    const int StartupGraceMs = 8000;
+    const long MaxLogBytes = 1024 * 1024;
+
+    static string SetupLog() {
+        string dir = null;
+        try {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(local))
+                dir = Path.Combine(local, "ColabBridge\\logs");
+        } catch (Exception) { }
+        if (string.IsNullOrEmpty(dir)) {
+            try { dir = Path.Combine(Path.GetTempPath(), "ColabBridge-logs"); }
+            catch (Exception) { dir = null; }
+        }
+        if (string.IsNullOrEmpty(dir)) return null;
+        try {
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, "launcher.log");
+            try {
+                FileInfo info = new FileInfo(path);
+                if (info.Exists && info.Length > MaxLogBytes) {
+                    string old = path + ".1";
+                    if (File.Exists(old)) File.Delete(old);
+                    File.Move(path, old);
+                }
+            } catch (Exception) { }
+            logWriter = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
+            logWriter.AutoFlush = true;
+            return path;
+        } catch (Exception) {
+            return null;
+        }
+    }
+
+    static void WriteLog(string text) {
+        if (string.IsNullOrEmpty(text)) return;
+        lock (LogLock) {
+            if (logWriter == null) return;
+            try {
+                logWriter.WriteLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + text);
+            } catch (Exception) { }
+        }
+    }
+
+    static void CloseLog() {
+        lock (LogLock) {
+            if (logWriter != null) {
+                try { logWriter.Flush(); logWriter.Dispose(); } catch (Exception) { }
+                logWriter = null;
+            }
+        }
+    }
+
+    static string TailLog(string path) {
+        if (string.IsNullOrEmpty(path)) return "";
+        try {
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                long length = stream.Length;
+                long start = Math.Max(0, length - 2000);
+                stream.Seek(start, SeekOrigin.Begin);
+                byte[] buffer = new byte[length - start];
+                int read = stream.Read(buffer, 0, buffer.Length);
+                if (read <= 0) return "";
+                string text = Encoding.UTF8.GetString(buffer, 0, read).Trim();
+                return text.Length > 1200 ? text.Substring(text.Length - 1200) : text;
+            }
+        } catch (Exception) {
+            return "";
+        }
+    }
+
+    static void ShowError(string message, bool includeLog) {
+        string full = message;
+        if (includeLog && !string.IsNullOrEmpty(logPath)) {
+            full += "\n\nRegistro: " + logPath;
+            string tail = TailLog(logPath);
+            if (!string.IsNullOrEmpty(tail)) full += "\n\n" + tail;
+        }
+        MessageBox.Show(full, "Colab Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+
+    [STAThread]
+    static int Main() {
+        string root = AppDomain.CurrentDomain.BaseDirectory;
         string py = Path.Combine(root, @"runtime\pythonw.exe");
         try {
-            if (!File.Exists(py) || !File.Exists(Path.Combine(root,"studio.py")))
-                throw new Exception("Extrae todo el ZIP antes de abrir Colab Bridge.");
-            Process.Start(new ProcessStartInfo(py, "-B studio.py") {
-                WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true
-            });
-        } catch(Exception e) { MessageBox.Show(e.Message,"Colab Bridge"); }
+            if (!File.Exists(py) || !File.Exists(Path.Combine(root, "studio.py"))) {
+                ShowError("Extrae todo el ZIP antes de abrir Colab Bridge.", false);
+                return 1;
+            }
+            logPath = SetupLog();
+            WriteLog("Iniciando Colab Bridge desde " + root);
+            ProcessStartInfo info = new ProcessStartInfo(py, "-B studio.py");
+            info.WorkingDirectory = root;
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardOutput = true;
+            info.RedirectStandardError = true;
+            Process child = new Process();
+            child.StartInfo = info;
+            child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs args) {
+                if (args.Data != null) WriteLog("[out] " + args.Data);
+            };
+            child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs args) {
+                if (args.Data != null) WriteLog("[err] " + args.Data);
+            };
+            if (!child.Start()) {
+                WriteLog("Process.Start devolvio false");
+                ShowError("No se pudo iniciar Colab Bridge.", true);
+                return 1;
+            }
+            child.BeginOutputReadLine();
+            child.BeginErrorReadLine();
+            bool exitedEarly = child.WaitForExit(StartupGraceMs);
+            if (exitedEarly) {
+                child.WaitForExit();
+                int earlyCode = child.ExitCode;
+                WriteLog("Salida prematura con codigo " + earlyCode);
+                if (earlyCode != 0) {
+                    ShowError("Colab Bridge se cerro durante el arranque (codigo " + earlyCode + ").", true);
+                    return earlyCode;
+                }
+                return 0;
+            }
+            child.WaitForExit();
+            int code = child.ExitCode;
+            WriteLog("Colab Bridge termino con codigo " + code);
+            if (code != 0) {
+                ShowError("Colab Bridge termino de forma inesperada (codigo " + code + ").", true);
+            }
+            return code;
+        } catch (Exception error) {
+            WriteLog("Error del lanzador: " + error.ToString());
+            ShowError(error.Message, true);
+            return 1;
+        } finally {
+            CloseLog();
+        }
     }
 }

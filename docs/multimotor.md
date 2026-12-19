@@ -46,3 +46,36 @@ incompatible se rechaza sin descargar el modelo.
 Para probarlo sin gastar unidades: pide solo H100 (no la tarjeta flexible
 ni la instalación automática), comprueba que NemoChonk aparece compatible
 en la pantalla de modelo y solo entonces pulsa «Instalar y conectar».
+
+## API: solo chat (sin embeddings)
+
+La API compatible con OpenAI expone `/v1/models`, `/v1/chat/completions`
+(con y sin streaming) y llamadas a herramientas. **No se sirve
+`/v1/embeddings`**: `llama-server` no se arranca con `--embeddings` y vLLM
+no se configura con tarea de pooling. Por tanto, Open WebUI debe usarse
+solo como cliente de chat; su RAG basado en embeddings contra este endpoint
+no funcionará. Tampoco se anuncian embeddings en `/v1/models`.
+
+## Confianza SSH
+
+El túnel local usa `StrictHostKeyChecking=no` y
+`UserKnownHostsFile=nul`/`/dev/null` porque el destino es el alias efímero
+`root@colab-runtime` y la autenticación real la hace el `ProxyCommand`
+(`colab ssh --proxy-mode`, autenticado con la cuenta de Google). La clave
+privada viaja solo por `-i`/`IdentitiesOnly=yes` y el túnel escucha
+únicamente en `127.0.0.1`. No se reenvía la API key fuera del endpoint.
+
+## Matriz de compatibilidad
+
+| Función | llama.cpp (GGUF) | vLLM upstream | Fork Mistral |
+|---|---|---|---|
+| `/v1/models`, chat, streaming | Sí | Sí | Sí |
+| Herramientas (`tools`) | Sí (prueba `test_tools`) | Sí (`--enable-auto-tool-choice --tool-call-parser`) | Sí (`mistral`) |
+| Razonamiento (`reasoning_content`) | `--reasoning-format deepseek` si el perfil lo declara | `--reasoning-parser` por arquitectura | `--reasoning-parser mistral` |
+| Límite de salida | `-n` en `llama-server` | `max_new_tokens` en `--override-generation-config` | `max_new_tokens` en `--override-generation-config` |
+| Sampling | flags por perfil del catálogo | `generation_config` del repo | recomendado (temp 1.0, top_p 1.0, min_p 0.005) |
+| Embeddings | No | No | No |
+
+Los parámetros opcionales de OpenAI (`seed`, `logprobs`, `response_format`
+json_schema/strict, `parallel_tool_calls`, `tool_choice` con nombre) dependen
+del motor y no se han validado contra una VM real; no se simula soporte.

@@ -416,7 +416,11 @@ def resolve_context(params, gpu):
                     f"{estimate_memory_gib(params.get('size_gib'), params.get('kv_kib') or 128, option, str(params.get('backend') or 'vllm')):.1f} GiB)")
                 return option
         raise RuntimeError(incompatible_message(params, gpu, "vram"))
+    limit = int(params.get("context_limit") or 0)
     if requested > 0:
+        if limit and requested > limit:
+            log(f"Contexto solicitado {requested} supera el limite del modelo {limit}; se ajusta a {limit}.")
+            requested = limit
         log(f"Contexto solicitado: {requested}")
         return requested
     if vram_mib >= 70000:
@@ -427,6 +431,9 @@ def resolve_context(params, gpu):
         context = 16384
     else:
         context = 8192
+    if limit and context > limit:
+        log(f"Contexto automatico {context} supera el limite del modelo {limit}; se ajusta a {limit}.")
+        context = limit
     log(f"Contexto automatico para {vram_mib / 1024:.1f} GiB de VRAM: {context}")
     return context
 
@@ -758,13 +765,67 @@ def ensure_vllm(backend):
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
-def serve_command(backend, model, alias, port, api_key, context):
+def reasoning_parser_for(backend, architecture="", model_type="", requested=""):
+    if backend == "vllm-mistral-fork":
+        return "mistral"
+    if requested:
+        return str(requested)
+    text = f"{architecture} {model_type}".lower()
+    if "qwen3" in text:
+        return "qwen3"
+    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
+        return "openai_gptoss"
+    if "deepseekv3" in text or "deepseek_v3" in text or "deepseekv32" in text:
+        return "deepseek_r1"
+    if "glm4" in text:
+        return "glm45"
+    return ""
+
+
+def tool_call_parser_for(architecture="", model_type="", repo=""):
+    text = f"{architecture} {model_type} {repo}".lower()
+    if "qwen" in text and "coder" in text:
+        return "qwen3_coder"
+    if "qwen" in text:
+        return "hermes"
+    if "llama" in text:
+        return "llama3_json"
+    if "mixtral" in text or "mistral" in text or "pixtral" in text:
+        return "mistral"
+    if "deepseek" in text:
+        return "deepseek_v3"
+    if "glm" in text:
+        return "glm45"
+    if "granite" in text:
+        return "granite"
+    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
+        return "openai"
+    return "hermes"
+
+
+def serve_command(backend, model, alias, port, api_key, context, *,
+                  output=None, architecture="", model_type="", repo="",
+                  reasoning_parser="", sampling=None):
     """Servidor OpenAI-compatible. Sin trust_remote_code en ningun caso."""
     base = ["vllm", "serve", str(model), "--host", "127.0.0.1",
             "--port", str(int(port)), "--api-key", api_key,
             "--served-model-name", alias,
             "--gpu-memory-utilization", "0.92",
             "--max-model-len", str(int(context))]
+    override = {}
+    if output and int(output) > 0:
+        override["max_new_tokens"] = int(output)
+    values = sampling or {}
+    if backend == "vllm-mistral-fork":
+        override.setdefault("temperature", float(values.get("temperature") or 1.0))
+        override.setdefault("top_p", float(values.get("top_p") or 1.0))
+        override.setdefault("min_p", float(values.get("min_p") or 0.005))
+    else:
+        for key in ("temperature", "top_p", "top_k", "min_p"):
+            if isinstance(values.get(key), (int, float)) and values[key] > 0:
+                override[key] = values[key]
+    if override:
+        base += ["--override-generation-config", json.dumps(override, separators=(",", ":"))]
     if backend == "vllm-mistral-fork":
         return base + ["--tokenizer-mode", "mistral", "--config-format", "mistral",
                        "--load-format", "mistral",
@@ -774,7 +835,12 @@ def serve_command(backend, model, alias, port, api_key, context):
                        "--tool-call-parser", "mistral",
                        "--enable-auto-tool-choice"]
     if backend == "vllm":
-        return base + ["--enable-auto-tool-choice"]
+        parser = reasoning_parser_for(backend, architecture, model_type, reasoning_parser)
+        extra = ["--enable-auto-tool-choice",
+                 "--tool-call-parser", tool_call_parser_for(architecture, model_type, repo)]
+        if parser:
+            extra += ["--reasoning-parser", parser]
+        return base + extra
     raise RuntimeError(f"Sin comando de servidor para el motor {backend!r}")
 
 
@@ -782,18 +848,34 @@ def serve_command(backend, model, alias, port, api_key, context):
 # llama-server
 # ---------------------------------------------------------------------------
 
-def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias):
+def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias,
+                 *, output=None, sampling=None, reasoning=False):
     cmd = [str(server), "-m", str(model_paths[0])]
     for shard in model_paths[1:]:
         cmd += ["--shard", str(shard)]
     if mmproj_path is not None:
         cmd += ["--mmproj", str(mmproj_path)]
-    return cmd + [
-        "-ngl", "99", "-c", str(context), "--parallel", "1", "--jinja",
+    values = sampling or {}
+    temperature = values.get("temperature") if isinstance(values.get("temperature"), (int, float)) else 0.0
+    top_p = values.get("top_p") if isinstance(values.get("top_p"), (int, float)) else 0.0
+    top_k = values.get("top_k") if isinstance(values.get("top_k"), (int, float)) else 0
+    min_p = values.get("min_p") if isinstance(values.get("min_p"), (int, float)) else 0.0
+    extra = [
+        # Sin --parallel 1: llama-server usa sus slots automaticos con KV unificada
+        # en vez de serializar toda la inferencia en un unico slot.
+        "-ngl", "99", "-c", str(context), "--jinja",
         "--no-webui", "--host", "127.0.0.1", "--port", str(port),
         "--alias", alias, "--api-key", api_key,
-        "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0",
+        "--temp", f"{temperature if temperature > 0 else 1.0:g}",
+        "--top-p", f"{top_p if top_p > 0 else 0.95:g}",
+        "--top-k", str(int(top_k) if top_k > 0 else 20),
+        "--min-p", f"{min_p:g}",
     ]
+    if output and int(output) > 0:
+        extra += ["-n", str(int(output))]
+    if reasoning:
+        extra += ["--reasoning-format", "deepseek"]
+    return cmd + extra
 
 
 def expected_config(params, context):
@@ -816,6 +898,17 @@ def expected_config(params, context):
         })
     elif params.get("model_files"):
         cfg["model_files"] = [str(f) for f in params["model_files"]]
+    if params.get("output") is not None:
+        cfg["output"] = int(params.get("output") or 0)
+    if params.get("context_limit"):
+        cfg["context_limit"] = int(params["context_limit"])
+    if params.get("reasoning"):
+        cfg["reasoning"] = True
+        if params.get("reasoning_parser"):
+            cfg["reasoning_parser"] = str(params["reasoning_parser"])
+    for key, kind in (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float)):
+        if isinstance(params.get(key), (int, float)) and params[key] > 0:
+            cfg[key] = kind(params[key])
     return cfg
 
 
@@ -953,19 +1046,28 @@ def action_bootstrap(params):
     # 4) Motor, modelo y arranque. Las dependencias Safetensors se instalan
     # solo en esta VM y solo cuando el backend se usa.
     mmproj_path = None
+    sampling = {key: params.get(key) for key in ("temperature", "top_p", "top_k", "min_p")
+                if isinstance(params.get(key), (int, float)) and params.get(key) > 0}
     if safetensors:
         ensure_vllm(backend)
         model_path = ensure_safetensors(params["repo"], cfg.get("model_files") or [],
                                         params.get("download_gib"))
         tag_dir, env = WORK, dict(os.environ)
-        cmd = serve_command(backend, model_path, alias, port, api_key, context)
+        cmd = serve_command(backend, model_path, alias, port, api_key, context,
+                            output=output, architecture=cfg.get("architecture", ""),
+                            model_type=str(params.get("model_type") or ""),
+                            repo=str(params.get("repo") or ""),
+                            reasoning_parser=str(params.get("reasoning_parser") or ""),
+                            sampling=sampling)
         start_label = "Iniciando vLLM..."
     else:
         server, tag_dir, env = ensure_llama(cfg["llama_tag"])
         model_paths = [ensure_model(params["repo"], filename) for filename in gguf_files]
         model_path = model_paths[0]
         mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None
-        cmd = gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias)
+        cmd = gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias,
+                           output=output, sampling=sampling,
+                           reasoning=bool(params.get("reasoning")))
         start_label = "Iniciando llama-server..."
 
     if port_in_use(port):
