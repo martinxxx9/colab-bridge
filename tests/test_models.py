@@ -91,7 +91,8 @@ class ModelTests(unittest.TestCase):
         model = q4[0]
         self.assertEqual(model.category, "General")
         self.assertEqual(model.file, "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
-        self.assertEqual(model.projection, "")
+        self.assertEqual(model.projection, "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf")
+        self.assertEqual(model.projection_gib, 1.55)
         self.assertEqual(model.kv, 52)  # F16 real: 52 capas x 2 KV x 128 x 2 x 2 B
         self.assertEqual(model.limit, 1048576)
         self.assertEqual(model.context(22.5), 65536)
@@ -101,7 +102,7 @@ class ModelTests(unittest.TestCase):
         args = cli.build_parser().parse_args(model.args(131072, True))
         opts = cli.resolve_up_options(args, {})
         self.assertEqual(opts["model_file"], "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
-        self.assertEqual(opts["mmproj_file"], "")
+        self.assertEqual(opts["mmproj_file"], "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf")
         # Quant nativa visible tambien al elegir Q6_K, con su etiqueta real.
         q6 = [m for m in models.catalog("Q6_K")
               if m.repo == "meta-models/Muse-Glimmer-1.5-30B-GGUF"]

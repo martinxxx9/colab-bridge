@@ -86,7 +86,7 @@ class TestValidationAndLocks(unittest.TestCase):
                 ct.resolve_up_options(self.parse(extra, cfg), {})
         ok = ct.resolve_up_options(self.parse([], cfg), {})
         self.assertEqual(ok["repo"], ct.DEFAULT_REPO)
-        self.assertEqual(ok["llama_tag"], "b13335")
+        self.assertEqual(ok["llama_tag"], "b13489")
 
     def test_agent_validates_ranges_and_empty_api_key(self):
         agent = load_agent_module()

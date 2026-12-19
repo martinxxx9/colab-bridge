@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.2 — 2026-12-19
+
+Visión y vídeo de Muse Glimmer 1.5 (mmproj en el catálogo, pin de llama.cpp actualizado a b13489).
+
+### Visión
+
+- La entrada «Muse Glimmer 1.5 30B (Meta INT4)» del catálogo ahora incluye el proyector `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (1.55 GiB), habilitando visión y vídeo con llama.cpp ≥ b13489 (PR ggml-org/llama.cpp#35153).
+- El pin de llama.cpp se actualiza de b13335 a b13489, con SHA-256 verificados de los assets CUDA 12.8 x64.
+- El smoke de visión funciona para Glimmer con el checkbox «Visión» marcado, degradando a texto con aviso si falla.
+
 ## 1.5.1 — 2026-12-19
 
 Resumen de la auditoría 1.5.0 integrada en las PR #27 (parte 1), #28 (parte 2) y #26 (parte 3).

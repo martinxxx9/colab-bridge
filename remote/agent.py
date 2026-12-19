@@ -118,7 +118,7 @@ CLOUDFLARED_URL = (
     f"https://github.com/cloudflare/cloudflared/releases/download/"
     f"{CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
 )
-# SHA-256 de los assets de la release b13335 de ggml-org/llama.cpp segun el
+# SHA-256 de los assets de las releases de ggml-org/llama.cpp segun el
 # campo "digest" de la API de releases de GitHub (consultado 2026-12-19).
 LLAMA_ASSET_SHA256 = {
     "b13335": {
@@ -126,6 +126,12 @@ LLAMA_ASSET_SHA256 = {
             "ca21ad63f9d1a5120407c9f060584abb3f1dedfee7a6ce32ee085edbe62fea99",
         "cudart-llama-b13335-bin-ubuntu-cuda-12.8-x64.tar.gz":
             "c4c6115f122d5561d489e3cbfcf36c63446d1795670d3d69a9cdc86b9ce60f3e",
+    },
+    "b13489": {
+        "llama-b13489-bin-ubuntu-cuda-12.8-x64.tar.gz":
+            "fd516abf3b9074d71195a0f6c920f7b2649a1aebcbc7e4a7c2cf6d7389d00dfe",
+        "cudart-llama-b13489-bin-ubuntu-cuda-12.8-x64.tar.gz":
+            "9d438ae3f734860ef512a60695941c4094c5822a3f393c43c159011cd8bf67d6",
     },
 }
 
@@ -1595,7 +1601,7 @@ def _extract_llama(tag_dir, archives):
 
 
 def ensure_llama(tag):
-    tag = str(tag or "b13335")
+    tag = str(tag or "b13489")
     if not SAFE_TAG_RE.fullmatch(tag):
         raise RuntimeError(f"Release de llama.cpp no valida: {tag!r}.")
     hashes = LLAMA_ASSET_SHA256.get(tag)
@@ -2381,7 +2387,7 @@ def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias
     min_p = number("min_p", 0.0)
     key_file = Path(api_key_file) if api_key_file else _api_key_file()
     extra = [
-        # Verificado en el README del tag fijado b13335: --parallel auto (-1)
+        # Verificado en el README del tag fijado b13489: --parallel auto (-1)
         # comparte un unico KV buffer con --kv-unified, sin recortar -c por slot.
         "-ngl", "99", "-c", str(context), "--jinja",
         "--kv-unified",
@@ -2414,7 +2420,7 @@ def expected_config(params, context):
         "context": context_value,
         "port": port_value,
         "api_key": str(params.get("api_key") or ""),
-        "llama_tag": str(params.get("llama_tag") or "b13335"),
+        "llama_tag": str(params.get("llama_tag") or "b13489"),
     }
     if str(params.get("format") or "gguf") == "safetensors":
         cfg.update({
@@ -2642,7 +2648,7 @@ def validate_bootstrap_params(params):
             validate_filename(params["mmproj_file"], "gguf")
         for filename in params.get("model_files") or []:
             validate_filename(filename, "gguf")
-        tag = str(params.get("llama_tag") or "b13335")
+        tag = str(params.get("llama_tag") or "b13489")
         if not SAFE_TAG_RE.fullmatch(tag) or tag not in LLAMA_ASSET_SHA256:
             raise RuntimeError(
                 f"Release de llama.cpp no fijada: {tag!r}.")
