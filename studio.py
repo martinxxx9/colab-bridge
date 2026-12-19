@@ -12,8 +12,7 @@ import sys
 import threading
 import time
 from functools import lru_cache
-import urllib.error
-import urllib.request
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from math import cos, tau
@@ -57,7 +56,7 @@ TASK_DEADLINE = 300
 TASK_DEADLINE_SCALE = {
     "catalog": 0.2, "catalog-health": 0.2, "version": 0.2, "probe": 0.2,
     "recover": 0.2, "state": 0.2, "connection-key": 0.2, "orphan": 0.4,
-    "chat": 0.4, "download": 6.0,
+    "chat": 0.4, "download": 1.0,
 }
 
 
@@ -1036,7 +1035,8 @@ class Studio(QWidget):
     finished = Signal(int)
     found = Signal(int, object)
     stats = Signal(dict)
-    completed = Signal(str, int, object)
+    completed = Signal(str, object)
+    task_completed = Signal(str, int, object)
 
     def __init__(self, defer=False):
         super().__init__()
@@ -1106,7 +1106,8 @@ class Studio(QWidget):
         self.task_started = {}
         self.task_finished = {}
         self.task_generations = {}
-        self.completed.connect(self._task_completed)
+        self.completed.connect(self.result)
+        self.task_completed.connect(self._task_completed)
         self.catalog_path = cli.state_dir() / "catalog.json"
         self.remote, self.serial, self.polling = None, 0, False
         self.poll_generation = 0
@@ -1859,7 +1860,7 @@ class Studio(QWidget):
             finally:
                 # El resultado lleva generacion: si la tarea caduco o se
                 # reemplazo, el hilo viejo no pisa el estado nuevo.
-                self.completed.emit(kind, generation, data)
+                self.task_completed.emit(kind, generation, data)
         threading.Thread(target=worker, daemon=True).start()
         return True
 

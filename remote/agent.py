@@ -278,7 +278,7 @@ LOCK_MAX_AGE = 24 * 3600
 LOCK_RUN_ID = secrets.token_hex(16)
 LOCK_HEARTBEAT_INTERVAL = 5.0
 LOCK_HEARTBEAT_STALE = 30.0
-_ACTIVE_LOCK_TOKENS = set()
+_ACTIVE_LOCK_TOKENS: set[str] = set()
 _ACTIVE_LOCK_GUARD = threading.Lock()
 
 
@@ -332,7 +332,10 @@ def _lock_is_stale(path):
             mtime = Path(path).stat().st_mtime
         except OSError:
             return False
-        return time.time() - mtime > LOCK_HEARTBEAT_STALE
+        now = time.time()
+        if now - mtime > LOCK_HEARTBEAT_STALE:
+            return True
+        return created is not None and now - created > LOCK_HEARTBEAT_STALE
     if pid_alive(pid):
         return False
     return True
