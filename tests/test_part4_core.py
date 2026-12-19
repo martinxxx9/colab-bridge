@@ -337,6 +337,7 @@ class AgentContractTests(unittest.TestCase):
             with mock.patch.object(agent.subprocess, "Popen", side_effect=fake_popen) as popen, \
                     mock.patch.object(agent, "ensure_cloudflared_bin",
                                       return_value=agent.CLOUDFLARED_BIN), \
+                    mock.patch.object(agent, "_local_server_ready", return_value=(True, "")), \
                     mock.patch.object(agent, "start_log_pump"), \
                     mock.patch.object(agent, "reap_async"), \
                     mock.patch.object(agent, "pid_alive", return_value=True), \
@@ -353,6 +354,7 @@ class AgentContractTests(unittest.TestCase):
             # Reutiliza un tunel cloudflared sano.
             with mock.patch.object(agent, "pid_alive", return_value=True), \
                     mock.patch.object(agent, "pid_matches", return_value=True), \
+                    mock.patch.object(agent, "_local_server_ready", return_value=(True, "")), \
                     mock.patch.object(agent, "_url_works", return_value=True):
                 again = agent.action_cloudflared({})
             self.assertTrue(again["reused"])

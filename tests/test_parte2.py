@@ -923,6 +923,7 @@ class TestAgentBootstrap(unittest.TestCase):
         agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
         fake_proc = mock.Mock(pid=888)
         with mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "_local_server_ready", return_value=(True, "")), \
                 mock.patch.object(agent, "_cloudflared_url", side_effect=RuntimeError("boom")), \
                 mock.patch.object(agent, "ensure_cloudflared_bin", return_value=agent.CLOUDFLARED_BIN), \
                 mock.patch.object(agent, "prepare_log"), \
@@ -1007,6 +1008,7 @@ class TestCloudflaredAndTunnelResilience(unittest.TestCase):
         with mock.patch.object(agent, "read_json", return_value=state), \
                 mock.patch.object(agent, "pid_alive", return_value=True), \
                 mock.patch.object(agent, "pid_matches", return_value=True), \
+                mock.patch.object(agent, "_local_server_ready", return_value=(True, "")), \
                 mock.patch.object(agent, "_trusted_url", return_value=True), \
                 mock.patch.object(agent, "_url_works", side_effect=[False, True]), \
                 mock.patch.object(agent, "terminate_pid") as terminate, \

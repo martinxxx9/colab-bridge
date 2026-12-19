@@ -1686,14 +1686,27 @@ def _root_from_v1(base_url):
     return url[:-3] if url.endswith("/v1") else url
 
 
+def _endpoint_auth_status(base_url, timeout=5):
+    """Comprueba que /v1/models rechace peticiones sin clave y con clave falsa."""
+    base = base_url.rstrip("/")
+    fake_key = "colab-t3-invalid-" + secrets.token_hex(12)
+    unauth_status, _ubody, _uraw = http_json(base + "/models", None, timeout=timeout)
+    bad_key_status, _bbody, _braw = http_json(base + "/models", fake_key, timeout=timeout)
+    enforced = unauth_status in (401, 403) and bad_key_status in (401, 403)
+    return enforced, unauth_status, bad_key_status
+
+
 def check_endpoint(base_url, api_key, model_id=None, timeout=6):
-    """Comprueba /health, /v1/models (con API key) y presencia del modelo."""
+    """Comprueba /health, /v1/models con clave, presencia del modelo y auth obligatoria."""
     base = base_url.rstrip("/")
     if not _trusted_endpoint_url(base):
         return {
             "ok": False,
             "health_status": None,
             "models_status": None,
+            "auth_required": False,
+            "unauth_status": None,
+            "bad_key_status": None,
             "models": [],
             "detail": "URL de endpoint no permitida.",
         }
@@ -1706,12 +1719,26 @@ def check_endpoint(base_url, api_key, model_id=None, timeout=6):
             if isinstance(item, dict) and item.get("id"):
                 ids.append(str(item["id"]))
     models_ok = models_status == 200 and bool(ids) and (model_id is None or model_id in ids)
+    auth_required = False
+    unauth_status = bad_key_status = None
+    if models_ok:
+        auth_required, unauth_status, bad_key_status = _endpoint_auth_status(
+            base, timeout=min(timeout, 5))
+    detail = _tail(mraw, 3)
+    if models_ok and not auth_required:
+        detail = (
+            "El motor no exige la API key en /v1/models "
+            f"(sin clave={unauth_status}, clave falsa={bad_key_status})."
+        )
     return {
-        "ok": health_status == 200 and models_ok,
+        "ok": health_status == 200 and models_ok and auth_required,
         "health_status": health_status,
         "models_status": models_status,
+        "auth_required": auth_required,
+        "unauth_status": unauth_status,
+        "bad_key_status": bad_key_status,
         "models": ids,
-        "detail": _tail(mraw, 3),
+        "detail": detail,
     }
 
 

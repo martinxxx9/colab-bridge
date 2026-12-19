@@ -861,7 +861,8 @@ class TestRemoteAgentHardening(unittest.TestCase):
                 Path(cmd[-2]).write_bytes(b"not the pinned binary")
 
         self.agent.run = fake_run
-        with mock.patch.object(self.agent, "Heartbeat", lambda *a, **k: contextlib.nullcontext()):
+        with mock.patch.object(self.agent, "Heartbeat", lambda *a, **k: contextlib.nullcontext()), \
+                mock.patch.object(self.agent, "_local_server_ready", return_value=(True, "")):
             with self.assertRaisesRegex(RuntimeError, "SHA-256 no coincide"):
                 self.agent.action_cloudflared({})
         self.assertFalse(self.agent.CLOUDFLARED_BIN.exists())
