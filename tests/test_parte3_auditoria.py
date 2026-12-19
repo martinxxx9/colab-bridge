@@ -1,8 +1,6 @@
 """Pruebas offline de la parte 3 de la auditoría 1.5.0 (API, visión y rendimiento)."""
-import contextlib
 import hashlib
 import importlib.util
-import json
 import tempfile
 import types
 import unittest
