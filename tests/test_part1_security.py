@@ -335,12 +335,18 @@ class TestValidationAndLocks(unittest.TestCase):
                         with client.file_lock(old, timeout=0.1):
                             pass
                 old.unlink()
-                # El lock remoto de una ejecucion anterior del mismo kernel
-                # (mismo PID) se reconoce por token y se rompe al instante.
+                # El lock remoto con otro run_id solo se rompe si el heartbeat
+                # caduco; si sigue fresco no se pisa una accion concurrente.
                 if client is agent:
                     prev = tmp / "agent-prev.lock"
                     prev.write_text(f"{os.getpid()}:1:x:{time.time():.6f}:{'0' * 32}",
                                     encoding="ascii")
+                    self.assertFalse(agent._lock_is_stale(prev))
+                    with self.assertRaises(Exception):
+                        with agent.file_lock(prev, timeout=0.1):
+                            pass
+                    stale_ts = time.time() - agent.LOCK_HEARTBEAT_STALE - 5
+                    os.utime(prev, (stale_ts, stale_ts))
                     self.assertTrue(agent._lock_is_stale(prev))
                     with agent.file_lock(prev, timeout=1):
                         pass
@@ -353,7 +359,7 @@ class TestValidationAndLocks(unittest.TestCase):
                         pass
                 self.assertIn(str(held), str(ctx.exception))
 
-    def test_remote_lock_heartbeat_refreshes_mtime(self):
+    def test_remote_lock_heartbeat_refreshes_mtime_only_for_own_token(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent = load_agent_module()
         lock = tmp / "heartbeat.lock"
@@ -364,6 +370,17 @@ class TestValidationAndLocks(unittest.TestCase):
                 after = lock.stat().st_mtime
         self.assertGreater(after, before)
         self.assertFalse(lock.exists())
+        foreign = tmp / "foreign.lock"
+        with mock.patch.object(agent, "LOCK_HEARTBEAT_INTERVAL", 0.05):
+            with agent.file_lock(foreign, timeout=1):
+                foreign.write_text(f"{os.getpid()}:x:y:z:{agent.LOCK_RUN_ID}",
+                                   encoding="ascii")
+                old = time.time() - 120
+                os.utime(foreign, (old, old))
+                before = foreign.stat().st_mtime
+                time.sleep(0.2)
+                self.assertEqual(foreign.stat().st_mtime, before)
+        foreign.unlink(missing_ok=True)
 
     def test_replace_json_preserves_symlink(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1114,26 +1131,30 @@ class TestSmokeAndRemoteProtocol(unittest.TestCase):
                                                Path("colab.exe"), echo=False)
         self.assertIsNone(result2)
 
-    def test_run_remote_hf_token_is_not_in_argv_and_is_redacted(self):
+    def test_run_remote_rejects_hf_token_in_params_and_only_passes_file_path(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp)})
         env.start()
         self.addCleanup(env.stop)
+        with self.assertRaises(ValueError):
+            ct.run_remote(
+                ct.REMOTE_AGENT, "s", {"action": "bootstrap", "hf_token": "hf_param_token_999"},
+                Path("colab.exe"), echo=False)
         seen = {}
 
         def fake_stream(cmd, **kwargs):
             seen["cmd"] = list(cmd)
-            source = Path(cmd[cmd.index("-f") + 1]).read_text(encoding="utf-8")
-            seen["source"] = source
-            return 0, "salida con hf_param_token_999\n"
+            seen["source"] = Path(cmd[cmd.index("-f") + 1]).read_text(encoding="utf-8")
+            return 0, "salida sin secretos\n"
 
         with mock.patch.object(ct, "run_stream", side_effect=fake_stream):
-            _rc, out, _result = ct.run_remote(
-                ct.REMOTE_AGENT, "s", {"action": "bootstrap", "hf_token": "hf_param_token_999"},
+            _rc, _out, _result = ct.run_remote(
+                ct.REMOTE_AGENT, "s",
+                {"action": "bootstrap", "hf_token_file": ct.REMOTE_HF_TOKEN_FILE},
                 Path("colab.exe"), echo=False)
-        self.assertIn("hf_param_token_999", seen["source"])
+        self.assertNotIn('"hf_token":', seen["source"])
+        self.assertIn('"hf_token_file"', seen["source"])
         self.assertNotIn("hf_param_token_999", " ".join(seen["cmd"]))
-        self.assertNotIn("hf_param_token_999", out)
 
     def test_run_stream_hides_prefixed_lines(self):
         out = io.StringIO()

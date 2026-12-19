@@ -42,6 +42,9 @@ class ModelTests(unittest.TestCase):
             self.assertTrue(found[0].gated)
             self.assertEqual(found[0].license, "llama3.3")
             self.assertIn("token", found[0].note.lower())
+            self.assertIn("--needs-hf-token", found[0].args(8192, False))
+            public = models.Model("Public", "org/public", "p.gguf", "General", 1, 48, 8192)
+            self.assertNotIn("--needs-hf-token", public.args(8192, False))
 
     def test_chat_example_key_stays_on_original_request(self):
         with patch("builtins.input", side_effect=["", "model"]), patch("builtins.print"), \

@@ -492,10 +492,47 @@ class RemoteAgentTests(unittest.TestCase):
             self.assertEqual(hub.snapshot_download.call_args.kwargs["token"], "hf_secreto12345")
             self.assertNotIn("hf_secreto12345", output.getvalue())
 
-    def test_explicit_hf_token_from_params_reaches_download_without_env(self):
+    def test_uploaded_hf_token_file_is_consumed_deleted_and_validated(self):
         agent = load_agent()
         with tempfile.TemporaryDirectory() as tmp:
-            agent.MODELS = Path(tmp)
+            tmp_path = Path(tmp)
+            token_file = tmp_path / "hf-token"
+            token_file.write_text("hf_file_secret\n", encoding="utf-8")
+            agent.set_hf_download_token("")
+            self.addCleanup(agent.set_hf_download_token, "")
+            with patch.dict(os.environ, {"HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""}):
+                self.assertEqual(agent._consume_hf_token_file(token_file), "hf_file_secret")
+                self.assertFalse(token_file.exists())
+                self.assertEqual(agent._hf_download_token(), "hf_file_secret")
+            agent.set_hf_download_token("")
+            bad = tmp_path / "bad-token"
+            bad.write_text("token con espacio\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                agent._consume_hf_token_file(bad)
+            self.assertFalse(bad.exists())
+            self.assertEqual(agent._hf_download_token(), "")
+            agent.set_hf_download_token("")
+            base = {"format": "gguf", "repo": "org/x", "model_file": "x.gguf",
+                    "alias": "m", "port": 8090, "context": 0, "llama_tag": "b13335"}
+            agent.validate_bootstrap_params(dict(base, hf_token_file=str(agent.HF_TOKEN_FILE)))
+            with self.assertRaises(RuntimeError):
+                agent.validate_bootstrap_params(dict(base, hf_token_file="/tmp/otro"))
+            with self.assertRaises(RuntimeError):
+                agent.validate_bootstrap_params(dict(base, hf_token="hf_en_params"))
+            with self.assertRaises(RuntimeError):
+                agent.set_hf_download_token("token con espacio")
+            # La validacion ocurre antes de consumir el archivo.
+            pending = tmp_path / "pending-token"
+            pending.write_text("hf_pending\n", encoding="utf-8")
+            with patch.object(agent, "HF_TOKEN_FILE", pending), \
+                    patch.object(agent, "validate_bootstrap_params",
+                                 side_effect=RuntimeError("invalido")):
+                with self.assertRaises(RuntimeError):
+                    agent.action_bootstrap(dict(base, hf_token_file=str(pending)))
+            self.assertTrue(pending.exists())
+            # Y el token consumido se usa en la descarga sin variable de entorno.
+            agent.HF_TOKEN_FILE = pending
+            token_file = pending
             hub = Mock()
             def fake_snapshot(repo_id, local_dir, allow_patterns, **kwargs):
                 for name in allow_patterns:
@@ -504,13 +541,11 @@ class RemoteAgentTests(unittest.TestCase):
                     path.write_bytes(b"x" * (2 * 1024 * 1024))
             hub.snapshot_download.side_effect = fake_snapshot
             agent.ensure_hf_hub = lambda: hub
-            agent.set_hf_download_token("hf_param_secret")
-            self.addCleanup(agent.set_hf_download_token, "")
+            agent.MODELS = tmp_path / "models"
             with patch.dict(os.environ, {"HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""}):
+                agent._consume_hf_token_file(token_file)
                 agent.ensure_safetensors("org/gated", ["a.safetensors"], 0.01)
-            self.assertEqual(hub.snapshot_download.call_args.kwargs["token"], "hf_param_secret")
-            with self.assertRaises(RuntimeError):
-                agent.set_hf_download_token("token con espacio")
+            self.assertEqual(hub.snapshot_download.call_args.kwargs["token"], "hf_pending")
 
     def test_gguf_command_passes_additional_shards(self):
         cmd = self.agent.gguf_command(

@@ -591,7 +591,9 @@ class Desktop(unittest.TestCase):
             w.selected = (model, 8192)
             w.next()
         run.assert_called_once()
-        self.assertNotIn("hf_test_secret_12345", " ".join(map(str, run.call_args.args[0])))
+        forwarded = [str(a) for a in run.call_args.args[0]]
+        self.assertIn("--needs-hf-token", forwarded)
+        self.assertNotIn("hf_test_secret_12345", " ".join(forwarded))
 
     def test_galego(self):
         w = self.w

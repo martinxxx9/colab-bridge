@@ -42,6 +42,7 @@ CLOUDFLARED_BIN = WORK / "cloudflared"
 API_KEY_FILE = WORK / ".api-key"
 _DEFAULT_API_KEY_FILE = API_KEY_FILE
 AGENT_LOCK = WORK / ".agent.lock"
+HF_TOKEN_FILE = Path("/content/.colab-t3-hf-token")
 RESULT_PREFIX = "COLAT3_RESULT="
 HF_STALL_TIMEOUT = 300.0
 HF_DOWNLOAD_DEADLINE = 6 * 3600.0
@@ -144,16 +145,41 @@ LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _HF_DOWNLOAD_TOKEN = ""
 
 
+def validate_hf_token(value):
+    token = str(value or "").strip()
+    if (not token or len(token) > 512
+            or any(ch.isspace() or ord(ch) < 32 for ch in token)):
+        raise RuntimeError("Token de Hugging Face no valido.")
+    return token
+
+
 def set_hf_download_token(value):
-    """Token explicito recibido del PC por PARAMS (nunca argv/estado/logs)."""
+    """Token cargado en memoria para la descarga (nunca argv/estado/logs)."""
     global _HF_DOWNLOAD_TOKEN
     token = str(value or "").strip()
-    if token and (len(token) > 512
-                  or any(ch.isspace() or ord(ch) < 32 for ch in token)):
-        raise RuntimeError("Token de Hugging Face no valido.")
+    if token:
+        token = validate_hf_token(token)
     _HF_DOWNLOAD_TOKEN = token
     remember_secrets(token)
     return token
+
+
+def _consume_hf_token_file(path=None):
+    """Lee y borra el archivo temporal subido por `colab upload`."""
+    path = Path(path or HF_TOKEN_FILE)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("No se encontro el archivo temporal del token HF en la VM.")
+    try:
+        raw = path.read_text(encoding="utf-8")[:1024].strip()
+    except OSError as exc:
+        raise RuntimeError("No se pudo leer el archivo temporal del token HF en la VM.") from exc
+    try:
+        return set_hf_download_token(raw)
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def _hf_download_token():
@@ -325,9 +351,6 @@ def _lock_is_stale(path):
         if run_id == LOCK_RUN_ID:
             with _ACTIVE_LOCK_GUARD:
                 return raw not in _ACTIVE_LOCK_TOKENS
-        if run_id:
-            # Token de una ejecucion anterior en el mismo kernel de Colab.
-            return True
         try:
             mtime = Path(path).stat().st_mtime
         except OSError:
@@ -335,7 +358,8 @@ def _lock_is_stale(path):
         now = time.time()
         if now - mtime > LOCK_HEARTBEAT_STALE:
             return True
-        return created is not None and now - created > LOCK_HEARTBEAT_STALE
+        # Token legado sin run_id: si nacio hace demasiado, caducado.
+        return not run_id and created is not None and now - created > LOCK_HEARTBEAT_STALE
     if pid_alive(pid):
         return False
     return True
@@ -427,7 +451,7 @@ def file_lock(path, timeout=5.0):
     def heartbeat():
         while not stop_beat.wait(LOCK_HEARTBEAT_INTERVAL):
             try:
-                if path.exists():
+                if path.read_text(encoding="ascii", errors="ignore").strip() == token:
                     os.utime(str(path), None)
             except OSError:
                 pass
@@ -2466,6 +2490,12 @@ def validate_bootstrap_params(params):
                 f"Release de llama.cpp no fijada: {tag!r}.")
     if "api_key" in params and params.get("api_key") is not None:
         validate_api_key(params.get("api_key"))
+    if params.get("hf_token") not in (None, ""):
+        raise RuntimeError("El token HF no se envia en PARAMS; usa el archivo temporal de la VM.")
+    token_file = params.get("hf_token_file")
+    if token_file not in (None, ""):
+        if not isinstance(token_file, str) or token_file != str(HF_TOKEN_FILE):
+            raise RuntimeError("Ruta de token HF no permitida.")
     return params
 
 def gguf_files_for(cfg):
@@ -2870,9 +2900,9 @@ def _wait_port_free(port, timeout=5.0):
 
 def action_bootstrap(params):
     global MODELS
-    if params.get("hf_token"):
-        set_hf_download_token(params.get("hf_token"))
     validate_bootstrap_params(params)
+    if params.get("hf_token_file"):
+        _consume_hf_token_file(params.get("hf_token_file"))
     if params.get("drive"):
         drive = Path("/content/drive/MyDrive")
         if not drive.is_dir() or not os.path.ismount("/content/drive"):
@@ -3635,8 +3665,6 @@ def main():
     nonce = params.get("_nonce")
     if isinstance(params.get("api_key"), str) and params.get("api_key"):
         remember_secrets(params["api_key"])
-    if params.get("hf_token"):
-        set_hf_download_token(params.get("hf_token"))
     try:
         if action == "bootstrap":
             with action_lock():
@@ -3664,6 +3692,11 @@ def main():
         # No relanzamos como SystemExit: en Jupyter/IPython eso ensucia la
         # salida con un traceback de ultratb. El orquestador detecta ok=false.
         log("ERROR: " + message.replace("\n", "\n[colab-t3] "))
+        if action == "bootstrap" and params.get("hf_token_file") == str(HF_TOKEN_FILE):
+            try:
+                HF_TOKEN_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
         payload = {"action": action, "error": redact(message)}
         if nonce:
             payload["_nonce"] = nonce

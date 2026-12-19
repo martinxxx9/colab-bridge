@@ -245,6 +245,8 @@ class Model:
                 "--repo", self.repo, "--model-file", self.file, "--alias", alias,
                 "--display-name", self.name + " · Colab", "--context", str(context),
                 "--output", str(min(16384, context // 2)), "--size-gib", str(self.size)]
+        if self.gated:
+            base.append("--needs-hf-token")
         sampling = []
         if self.temperature is not None:
             sampling += ["--temperature", f"{self.temperature:g}"]

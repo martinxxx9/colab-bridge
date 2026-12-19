@@ -85,6 +85,10 @@ DEFAULT_LLAMA_TAG = "b13335"
 DEFAULT_OPENCODE_MODEL = "colab/qwen4-35b-a3b-cyber"
 
 COLAB_CLI_SPEC = "google-colab-cli==0.8.1"
+# El token HF se sube a la VM como archivo temporal (nunca en PARAMS/codigo)
+# y el agente remoto lo consume y borra al iniciar el bootstrap.
+REMOTE_HF_TOKEN_UPLOAD = "/content/.colab-t3-hf-token"
+REMOTE_HF_TOKEN_FILE = "/content/.colab-t3-hf-token"
 KNOWN_LLAMA_TAGS = frozenset({"b13335"})
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
@@ -206,6 +210,45 @@ def _child_process_flags(new_group=False):
             flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         return flags
     return 0
+
+
+def _local_hf_token():
+    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+             or "").strip()
+    if token and (len(token) > 512
+                  or any(ch.isspace() or ord(ch) < 32 for ch in token)):
+        raise ToolError("HF_TOKEN no valido: revisa el valor del entorno.")
+    return token
+
+
+def _upload_hf_token(colab, session, token):
+    """Sube el token como archivo 0600 temporal via `colab upload` y lo borra.
+
+    El contenido no va en argv, PARAMS, codigo ejecutado ni historial del CLI.
+    """
+    token = str(token or "").strip()
+    if not token or len(token) > 512 or any(ch.isspace() or ord(ch) < 32 for ch in token):
+        raise ToolError("Token de Hugging Face no valido.")
+    tmp_dir = state_dir() / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="hf-token-", suffix=".txt", dir=str(tmp_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(token + "\n")
+        try:
+            os.chmod(tmp_name, 0o600)
+        except OSError:
+            pass
+        res = run_capture(
+            colab_command(colab, "upload", "-s", session, tmp_name, REMOTE_HF_TOKEN_UPLOAD),
+            timeout=60, env=colab_env())
+        if res.returncode != 0:
+            raise ToolError("No se pudo enviar el token HF a la VM para la descarga gated.")
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 
 
 def run_capture(cmd, timeout=None, env=None, cwd=None):
@@ -2342,6 +2385,8 @@ def run_remote(agent_path, session, params, colab, timeout=0, echo=True, idle_ti
     """Ejecuta remote/agent.py en el kernel de Colab. Devuelve (rc, salida, resultado)."""
     nonce = secrets.token_hex(16)
     remote_params = dict(params)
+    if remote_params.get("hf_token"):
+        raise ValueError("El token HF no puede viajar en PARAMS; usa el archivo temporal de la VM.")
     remote_params["_nonce"] = nonce
     source = "import json as _colat3_json\nPARAMS = _colat3_json.loads(" + repr(json.dumps(remote_params, ensure_ascii=True)) + ")\n"
     source += agent_path.read_text(encoding="utf-8")
@@ -2380,9 +2425,6 @@ def run_remote(agent_path, session, params, colab, timeout=0, echo=True, idle_ti
                 result = parsed
     if isinstance(result, dict) and result.get("api_key"):
         out = out.replace(str(result["api_key"]), "***")
-    token = remote_params.get("hf_token")
-    if isinstance(token, str) and token:
-        out = out.replace(token, "***")
     return rc, out, result
 
 
@@ -3029,6 +3071,7 @@ def resolve_up_options(args, previous):
                          if getattr(args, "download_gib", None) is not None
                          else _state_float(base.get("download_gib"), 0.0)) or 0.0,
         "vision": bool(getattr(args, "vision", False)),
+        "needs_hf_token": bool(getattr(args, "needs_hf_token", False)),
         "force_ssh": bool(getattr(args, "force_ssh", False)),
         "reasoning": reasoning,
         "reasoning_parser": reasoning_parser,
@@ -3327,6 +3370,12 @@ def _cmd_up_locked(args):
         _cleanup_orphaned_credentials(previous)
     opts = resolve_up_options(args, previous)
     session = opts["session"]
+    needs_hf_token = bool(opts.get("needs_hf_token"))
+    hf_token = _local_hf_token() if needs_hf_token else ""
+    if needs_hf_token and not hf_token:
+        raise ToolError(
+            "Este modelo es gated y requiere HF_TOKEN en el entorno antes de "
+            "reservar GPU (ademas de --needs-hf-token).")
 
     emit(f"== colab-t3 up  (sesion: {session}) ==")
     if opts.get("backend") == "vllm-mistral-fork" and opts["gpu"] != "H100":
@@ -3389,6 +3438,10 @@ def _cmd_up_locked(args):
             raise ToolError((info or {}).get("gpu_error") or remote_failure(info, out, rc))
         emit("GPU_INFO=" + json.dumps(info))
         return 0
+
+    if needs_hf_token and hf_token:
+        step("Enviando el token de Hugging Face a la VM para la descarga...")
+        _upload_hf_token(colab, session, hf_token)
 
     # Si cambiamos de sesion, no dejar una credencial huerfana en el llavero.
     old_credential = previous.get("credential")
@@ -3509,12 +3562,9 @@ def _cmd_up_locked(args):
     if (previous.get("session") == session and previous.get("remote_instance_id")
             and not rotate_key and not opts.get("restart")):
         params["_expected_instance_id"] = previous.get("remote_instance_id")
-    # El token HF explicito viaja solo en memoria en PARAMS hasta la VM; nunca
-    # se guarda en el estado local, no va en argv ni se imprime en logs.
-    hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-                or "").strip()
-    if hf_token:
-        params["hf_token"] = hf_token
+    if needs_hf_token:
+        # El token se subio antes como archivo temporal; solo pasamos su ruta.
+        params["hf_token_file"] = REMOTE_HF_TOKEN_FILE
     emit("")
     motor = {"llamacpp": "llama.cpp + modelo GGUF",
              "vllm": "vLLM + modelo Safetensors",
@@ -4132,6 +4182,8 @@ def add_up_arguments(parser):
     parser.add_argument("--restart", action="store_true", help="Reiniciar el servidor aunque la configuracion coincida.")
     parser.add_argument("--force-ssh", action="store_true",
                         help="Pasar --force a colab ssh (cierra sesiones SSH colgadas que causan HTTP 429).")
+    parser.add_argument("--needs-hf-token", dest="needs_hf_token", action="store_true",
+                        help="El modelo es gated: exige HF_TOKEN y lo envia a la VM solo para la descarga.")
 
 
 def build_parser():
