@@ -2141,25 +2141,57 @@ def reasoning_parser_for(backend, architecture="", model_type="", requested="", 
 
 
 def tool_call_parser_for(architecture="", model_type="", repo=""):
-    text = f"{architecture} {model_type} {repo}".lower()
-    # qwen3_coder es solo para Qwen3-Coder; Qwen2.5-Coder usa formato hermes.
-    if "qwen3" in text and "coder" in text:
-        return "qwen3_coder"
+    """Parser de tool calls verificado por arquitectura/familia; '' si no consta.
+
+    No se asume hermes para todo lo desconocido: Gemma, Phi3/4, CommandR,
+    InternLM2, StarCoder2, Falcon, Mixtral o Llama-2 no usan ese formato.
+    """
+    arch = str(architecture or "").strip().lower()
+    kind = str(model_type or "").strip().lower()
+    text = f"{arch} {kind} {repo or ''}".strip().lower()
+    # DeepSeek-R1 (tambien distills) no usa el parser de tools de V3.
+    if "deepseek" in text and any(tag in text for tag in (
+            "deepseek-r1", "deepseek_r1", "deepseekr1", "-r1", "_r1", " r1", "reasoner")):
+        return ""
+    # Qwen: qwen3_coder es solo para Qwen3-Coder; Qwen2.5-Coder y Qwen normales usan hermes.
     if "qwen" in text:
+        if "qwen3" in text and "coder" in text:
+            return "qwen3_coder"
         return "hermes"
-    if "llama" in text:
-        return "llama3_json"
-    if "mixtral" in text or "mistral" in text or "pixtral" in text:
+    # Llama 3/4 usan llama3_json; Llama-2/antiguos no tienen parser equivalente.
+    if "llama" in text or arch == "llamaforcausallm":
+        if any(tag in text for tag in ("llama-2", "llama2", "llama_2",
+                                       "llama-1", "llama1", "llama_1")):
+            return ""
+        if any(tag in text for tag in ("llama-3", "llama3", "llama_3",
+                                       "llama-4", "llama4", "llama_4")):
+            return "llama3_json"
+        return "llama3_json" if arch == "llamaforcausallm" else ""
+    # Mixtral antiguo no usa el formato mistral de tools.
+    if "mixtral" in text:
+        return ""
+    if "mistral" in text or "pixtral" in text:
         return "mistral"
+    # DeepSeek V2/V3 usan deepseek_v3; variantes no verificadas quedan sin parser.
     if "deepseek" in text:
-        return "deepseek_v3"
+        if arch in ("deepseekv2forcausallm", "deepseekv3forcausallm",
+                    "deepseekv32forcausallm") or any(tag in text for tag in (
+                        "deepseek-v2", "deepseek_v2", "deepseekv2",
+                        "deepseek-v3", "deepseek_v3", "deepseekv3",
+                        "deepseek-v32", "deepseek_v32", "deepseekv32")):
+            return "deepseek_v3"
+        return ""
+    # GLM-4.5/4.6/4.7/5 usan glm45; GLM-4 antiguo no.
     if "glm" in text:
-        return "glm45"
+        if any(tag in text for tag in ("glm-4.5", "glm-4.6", "glm-4.7",
+                                       "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
+            return "glm45"
+        return ""
     if "granite" in text:
         return "granite"
     if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
         return "openai"
-    return "hermes"
+    return ""
 
 
 def _sampling_values(values):
@@ -2227,8 +2259,14 @@ def serve_command(backend, model, alias, port, api_key, context, *,
         if override:
             base += ["--override-generation-config", json.dumps(override, separators=(",", ":"))]
         parser = reasoning_parser_for(backend, architecture, model_type, reasoning_parser, repo)
-        extra = ["--enable-auto-tool-choice",
-                 "--tool-call-parser", tool_call_parser_for(architecture, model_type, repo)]
+        extra = []
+        tool_parser = tool_call_parser_for(architecture, model_type, repo)
+        if tool_parser:
+            extra += ["--enable-auto-tool-choice", "--tool-call-parser", tool_parser]
+        else:
+            log(f"Aviso: sin tool-call-parser verificado para "
+                f"{architecture or model_type or repo or 'este modelo'}; "
+                "las herramientas quedan desactivadas.")
         if parser:
             extra += ["--reasoning-parser", parser]
         return base + extra

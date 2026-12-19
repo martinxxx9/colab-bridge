@@ -1,10 +1,20 @@
 """Pruebas offline de la parte 3 de la auditoría 1.5.0 (API, visión y rendimiento)."""
+import importlib.util
 import json
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import colab_t3 as cli
 import models
+
+
+def load_agent():
+    spec = importlib.util.spec_from_file_location(
+        "remote_agent_p3", Path(__file__).resolve().parent.parent / "remote" / "agent.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def siblings(files):
@@ -64,6 +74,58 @@ class VisionAuditTests(unittest.TestCase):
         with mock.patch.object(models, "hf_json", return_value=data):
             model = models.search("org/vl")[0]
         self.assertTrue(model.vision)
+
+
+class ToolParserAuditTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent = load_agent()
+
+    def test_unknown_and_non_hermes_architectures_do_not_use_hermes(self):
+        parser = self.agent.tool_call_parser_for
+        for arch, kind, repo in (
+                ("Gemma3ForCausalLM", "gemma3", "org/Gemma-3-12B"),
+                ("Phi3ForCausalLM", "phi3", "org/Phi-3"),
+                ("Phi4ForCausalLM", "phi4", "org/Phi-4"),
+                ("CommandRForCausalLM", "cohere", "org/Command-R"),
+                ("InternLM2ForCausalLM", "internlm2", "org/internlm2"),
+                ("Starcoder2ForCausalLM", "starcoder2", "org/starcoder2"),
+                ("FalconForCausalLM", "falcon", "org/falcon")):
+            with self.subTest(arch=arch):
+                self.assertEqual(parser(arch, kind, repo), "")
+
+    def test_verified_parser_map_and_old_variants(self):
+        parser = self.agent.tool_call_parser_for
+        self.assertEqual(parser("Qwen2ForCausalLM", "qwen2", "org/Qwen2.5-Coder-32B"), "hermes")
+        self.assertEqual(parser("Qwen3MoeForCausalLM", "qwen3_moe", "org/Qwen3-Coder-30B"), "qwen3_coder")
+        self.assertEqual(parser("Qwen3ForCausalLM", "qwen3", "org/Qwen3-8B"), "hermes")
+        self.assertEqual(parser("LlamaForCausalLM", "llama", "meta-llama/Llama-3.1-8B-Instruct"),
+                         "llama3_json")
+        self.assertEqual(parser("LlamaForCausalLM", "llama", "meta-llama/Llama-2-7b-chat-hf"), "")
+        self.assertEqual(parser("MistralForCausalLM", "mistral", "org/Mistral-7B-Instruct"), "mistral")
+        self.assertEqual(parser("PixtralForConditionalGeneration", "pixtral", "org/Pixtral"), "mistral")
+        self.assertEqual(parser("MixtralForCausalLM", "mixtral", "mistralai/Mixtral-8x7B"), "")
+        self.assertEqual(parser("DeepseekV3ForCausalLM", "deepseek_v3", "org/DeepSeek-V3"),
+                         "deepseek_v3")
+        self.assertEqual(parser("DeepseekV3ForCausalLM", "deepseek_v3", "org/DeepSeek-R1"), "")
+        self.assertEqual(parser("DeepseekV3ForCausalLM", "deepseek_v3",
+                                "org/DeepSeek-R1-Distill-Qwen-32B"), "")
+        self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4-9B-Instruct"), "")
+        self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4.5-Air"), "glm45")
+        self.assertEqual(parser("GraniteForCausalLM", "granite", "org/granite"), "granite")
+        self.assertEqual(parser("GptOssForCausalLM", "gpt_oss", "org/gpt-oss-20b"), "openai")
+
+    def test_serve_command_omits_auto_tool_choice_without_known_parser(self):
+        cmd = self.agent.serve_command(
+            "vllm", "/m", "m", 8090, "k", 8192,
+            architecture="Gemma3ForCausalLM", model_type="gemma3", repo="org/Gemma-3-12B")
+        self.assertNotIn("--enable-auto-tool-choice", cmd)
+        self.assertNotIn("--tool-call-parser", cmd)
+        known = self.agent.serve_command(
+            "vllm", "/m", "m", 8090, "k", 8192,
+            architecture="Qwen3ForCausalLM", model_type="qwen3", repo="org/Qwen3-8B")
+        self.assertIn("--enable-auto-tool-choice", known)
+        self.assertEqual(known[known.index("--tool-call-parser") + 1], "hermes")
 
 
 if __name__ == "__main__":
