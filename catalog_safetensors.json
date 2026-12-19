@@ -15,14 +15,17 @@
    "tekken.json"
   ],
   "format": "safetensors",
+  "gated": false,
   "gpu_requirement": "H100/H200 (SM90) o Blackwell SM100/103",
   "kv_kib": 16,
+  "license": "mistral-5-ecosystem-open-weight-license",
   "name": "Mistral NemoChonk Nano 95B-A7B Preview",
   "note": "Fork oficial de vLLM de Mistral. A100/L4/T4 incompatibles; G4 (SM120) no validada. En H100 de 80 GB el contexto se reduce para dejar memoria a la KV cache.",
   "params_active_b": 6.7,
   "params_total_b": 95.2,
   "quant": "MXFP8 + MXFP4 (expertos)",
   "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "requires_offload": false,
   "size_gib": 58.94,
   "vision": true
  }

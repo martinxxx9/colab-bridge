@@ -167,6 +167,8 @@ def write_json(path, data):
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, indent=2, ensure_ascii=True)
             stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
         try:
             os.chmod(tmp_name, 0o600)
         except OSError:
@@ -177,6 +179,15 @@ def write_json(path, data):
             os.chmod(path, 0o600)
         except OSError:
             pass
+        if os.name != "nt":
+            try:
+                dir_fd = os.open(str(path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
     finally:
         if tmp_name is not None:
             try:
@@ -1026,7 +1037,10 @@ def ensure_model(repo, filename):
     thread.start()
     log(f"Descargando {repo} :: {filename} (se reanuda si ya existe)...")
     try:
-        path = Path(hub.hf_hub_download(repo_id=str(repo), filename=filename, local_dir=str(folder)))
+        token = os.environ.get("HF_TOKEN")
+        extra = {"token": token} if token else {}
+        path = Path(hub.hf_hub_download(repo_id=str(repo), filename=filename,
+                                        local_dir=str(folder), **extra))
     finally:
         stop.set()
     if not path.is_file() or path.stat().st_size < 1024 * 1024:
@@ -1055,18 +1069,60 @@ def validate_model_files(files):
     return files
 
 
-def safetensors_cached(folder, files):
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _normalize_expected(files, sizes, hashes):
+    files = list(files or [])
+    sizes = list(sizes or [])
+    hashes = [str(h or "").lower() for h in (hashes or [])]
+    if sizes and len(sizes) != len(files):
+        raise RuntimeError("El manifiesto de tamanos Safetensors no coincide con los archivos.")
+    if hashes and len(hashes) != len(files):
+        raise RuntimeError("El manifiesto de hashes Safetensors no coincide con los archivos.")
+    for value in sizes:
+        if type(value) is not int or value <= 0:
+            raise RuntimeError("Tamano esperado Safetensors no valido.")
+    for value in hashes:
+        if value and not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise RuntimeError("Hash esperado Safetensors no valido.")
+    return sizes, hashes
+
+
+def safetensors_cached(folder, files, sizes=None, hashes=None):
     folder = Path(folder)
-    for filename in files:
+    files = [str(f) for f in files or []]
+    sizes, hashes = _normalize_expected(files, sizes, hashes)
+    for index, filename in enumerate(files):
         path = folder / filename
-        if not path.is_file() or path.stat().st_size <= 0:
+        if not path.is_file():
             return False
-        if filename.lower().endswith(".safetensors") and path.stat().st_size < 1024 * 1024:
+        try:
+            actual = path.stat().st_size
+        except OSError:
             return False
+        if actual <= 0:
+            return False
+        if sizes:
+            if actual != sizes[index]:
+                return False
+        elif filename.lower().endswith(".safetensors") and actual < 1024 * 1024:
+            return False
+        if hashes and hashes[index]:
+            try:
+                if _sha256_file(path) != hashes[index]:
+                    return False
+            except OSError:
+                return False
     return True
 
 
-def ensure_safetensors(repo, files, download_gib=0):
+def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None):
     """Descarga HF -> VM (nunca via PC local), con reanudacion y progreso.
 
     Solo los archivos necesarios (allow_patterns); si ya estan completos en
@@ -1074,8 +1130,9 @@ def ensure_safetensors(repo, files, download_gib=0):
     """
     repo = validate_repo(repo)
     files = validate_model_files(files)
+    sizes, hashes = _normalize_expected(files, sizes, hashes)
     folder = MODELS / str(repo)
-    if safetensors_cached(folder, files):
+    if safetensors_cached(folder, files, sizes, hashes):
         log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
         return folder
     hub = ensure_hf_hub()
@@ -1111,13 +1168,15 @@ def ensure_safetensors(repo, files, download_gib=0):
     log(f"Descargando {repo} directamente de Hugging Face a la VM "
         f"({len(files)} archivos, se reanuda si ya existe)...")
     try:
+        token = os.environ.get("HF_TOKEN")
+        extra = {"token": token} if token else {}
         hub.snapshot_download(repo_id=str(repo), local_dir=str(folder),
-                              allow_patterns=files)
+                              allow_patterns=files, **extra)
     finally:
         stop.set()
-    if not safetensors_cached(folder, files):
+    if not safetensors_cached(folder, files, sizes, hashes):
         raise RuntimeError("La descarga Safetensors no produjo todos los archivos "
-                           "necesarios; reintenta para reanudarla.")
+                           "necesarios o no coinciden su tamano/hash; reintenta para reanudarla.")
     log(f"Listo: {repo} ({downloaded_bytes() / 1024**3:.2f} GiB, "
         f"{int(time.time() - started)} s)")
     return folder
@@ -1538,8 +1597,13 @@ def action_bootstrap(params):
     free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
     gguf_files = [cfg["model_file"]] + [f for f in cfg.get("model_files") or []
                                        if f != cfg["model_file"]]
+    if cfg.get("mmproj_file") and cfg["mmproj_file"] not in gguf_files:
+        gguf_files.append(cfg["mmproj_file"])
+    model_sizes = params.get("model_sizes") or []
+    model_hashes = params.get("model_hashes") or []
     if safetensors:
-        model_cached = safetensors_cached(MODELS / cfg["repo"], cfg.get("model_files") or [])
+        model_cached = safetensors_cached(
+            MODELS / cfg["repo"], cfg.get("model_files") or [], model_sizes)
         download = float(params.get("download_gib") or params.get("size_gib") or 0)
         # Motor vLLM/fork: instalacion pesada (CUDA 13) solo la primera vez.
         motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
@@ -1562,7 +1626,8 @@ def action_bootstrap(params):
     if safetensors:
         ensure_vllm(backend)
         model_path = ensure_safetensors(params["repo"], cfg.get("model_files") or [],
-                                        params.get("download_gib"))
+                                        params.get("download_gib"),
+                                        model_sizes, model_hashes)
         tag_dir, env = WORK, dict(os.environ)
         env["VLLM_API_KEY"] = api_key
         cmd = serve_command(backend, model_path, alias, port, api_key, context)

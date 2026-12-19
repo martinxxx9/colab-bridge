@@ -5,13 +5,41 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.request import urlopen
 from zipfile import ZipFile
 
 REPO = "martinxxx9/colab-bridge"
 LANGUAGES = {"en": "English", "es": "Español", "gl": "Galego"}
+
+# Limites de la actualizacion: un asset erroneo nunca debe llenar el disco ni
+# agotar el tiempo antes de comprobar el SHA-256.
+MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
+MAX_DOWNLOAD_SECONDS = 600
+MAX_ZIP_ENTRIES = 20000
+MAX_UNCOMPRESSED_BYTES = 4 * 1024 ** 3
+MAX_COMPRESSION_RATIO = 200
+CATALOG_MAX_BYTES = 256000
+MANIFEST_NAME = "install-manifest.json"
+# Archivos imprescindibles para que una instalacion arranque y pueda repararse.
+REQUIRED_INSTALL_FILES = (
+    "Colab-Bridge.exe",
+    "colab_t3.py",
+    "studio.py",
+    "models.py",
+    "backends.py",
+    "bridge.py",
+    "galician.py",
+    "catalog.json",
+    "catalog_safetensors.json",
+    "remote/agent.py",
+    "examples/chat.py",
+    "runtime/python.exe",
+    "runtime/pythonw.exe",
+)
 
 CLIENTS = {
     "T3 Code": {
@@ -20,9 +48,9 @@ CLIENTS = {
         "gl": "Settings → Providers → activa/actualiza OpenCode. Escolle Colab e proba 17 × 3.",
     },
     "API compatible with OpenAI": {
-        "en": "Use OpenAI Compatible with the URL, model and key from Session.",
-        "es": "Usa OpenAI Compatible con URL, modelo y clave de Conexión.",
-        "gl": "Usa OpenAI Compatible co URL, modelo e clave de Sesión.",
+        "en": "Use OpenAI Compatible with the URL, model and key from Session. The model's real context/output limits are shown in Connection.",
+        "es": "Usa OpenAI Compatible con URL, modelo y clave de Conexión. El contexto y la salida reales del modelo se muestran en Conexión.",
+        "gl": "Usa OpenAI Compatible co URL, modelo e clave de Sesión. O contexto e a saída reais do modelo amósanse en Conexión.",
     },
     "OpenCode": {
         "en": "Run opencode in your project; /models → Colab.",
@@ -30,31 +58,64 @@ CLIENTS = {
         "gl": "Executa opencode no teu proxecto; /models → Colab.",
     },
     "Cline": {
-        "en": "Cline settings → OpenAI Compatible → URL, key, model.",
-        "es": "Ajustes de Cline → OpenAI Compatible → URL, clave, modelo.",
-        "gl": "Axustes de Cline → OpenAI Compatible → URL, clave, modelo.",
+        "en": "Cline settings → OpenAI Compatible → URL, key, model. Set the context window and max output to the real values shown in Connection (do not keep Cline's 32k default); enable images only if the model has vision and tool use.",
+        "es": "Ajustes de Cline → OpenAI Compatible → URL, clave, modelo. Fija la ventana de contexto y la salida máxima con los valores reales de Conexión (no dejes el valor por defecto de 32k de Cline); activa imágenes solo si el modelo tiene visión y uso de herramientas.",
+        "gl": "Axustes de Cline → OpenAI Compatible → URL, clave, modelo. Fixa a ventá de contexto e a saída máxima cos valores reais de Conexión (non deixes o valor por defecto de 32k de Cline); activa imaxes só se o modelo ten visión e uso de ferramentas.",
     },
     "Continue": {
-        "en": "Add an openai model: apiBase, apiKey, model.",
-        "es": "Añade un modelo openai: apiBase, apiKey, model.",
-        "gl": "Engade un modelo openai: apiBase, apiKey, model.",
+        "en": "Add an openai model: apiBase, apiKey, model. Also set contextLength and maxTokens from Connection instead of Continue's 128k default; declare image input only if the model supports vision.",
+        "es": "Añade un modelo openai: apiBase, apiKey, model. Fija también contextLength y maxTokens según Conexión en vez del valor por defecto de 128k de Continue; declara imagen solo si el modelo tiene visión.",
+        "gl": "Engade un modelo openai: apiBase, apiKey, model. Fixa tamén contextLength e maxTokens segundo Conexión en vez do valor por defecto de 128k de Continue; declara imaxe só se o modelo ten visión.",
     },
     "Open WebUI": {
-        "en": "Admin → Settings → Connections → OpenAI with URL and key.",
-        "es": "Admin → Settings → Connections → OpenAI con URL y clave.",
-        "gl": "Admin → Settings → Connections → OpenAI con URL e clave.",
+        "en": "Admin → Settings → Connections → OpenAI with URL and key. If Open WebUI uses /v1/models from the engine, manually set context length and capabilities (vision/tools) from Connection; the engine list does not advertise them.",
+        "es": "Admin → Settings → Connections → OpenAI con URL y clave. Si Open WebUI usa /v1/models del motor, ajusta manualmente el contexto y las capacidades (visión/herramientas) según Conexión; la lista del motor no las anuncia.",
+        "gl": "Admin → Settings → Connections → OpenAI con URL e clave. Se Open WebUI usa /v1/models do motor, axusta manualmente o contexto e as capacidades (visión/ferramentas) segundo Conexión; a listaxe do motor non as anuncia.",
     },
     "Python": {
-        "en": "Run runtime\\python.exe examples\\chat.py.",
-        "es": "Ejecuta runtime\\python.exe examples\\chat.py.",
-        "gl": "Executa runtime\\python.exe examples\\chat.py.",
+        "en": "Run runtime\\python.exe examples\\chat.py. Read context/output/vision from Session.",
+        "es": "Ejecuta runtime\\python.exe examples\\chat.py. Toma contexto/salida/visión de Conexión.",
+        "gl": "Executa runtime\\python.exe examples\\chat.py. Toma contexto/saída/visión de Sesión.",
     },
     "curl": {
-        "en": "Run bash examples/chat.sh (port 18080).",
-        "es": "Ejecuta bash examples/chat.sh (puerto 18080).",
-        "gl": "Executa bash examples/chat.sh (porto 18080).",
+        "en": "Run bash examples/chat.sh (port 18080). Use the context/output and vision flags from Session.",
+        "es": "Ejecuta bash examples/chat.sh (puerto 18080). Usa el contexto/salida y la visión de Conexión.",
+        "gl": "Executa bash examples/chat.sh (porto 18080). Usa o contexto/saída e a visión de Sesión.",
     },
 }
+
+
+def connection_details(state, lang="en"):
+    """Contexto, salida y capacidades reales de la sesion para guias y UI."""
+    state = state if isinstance(state, dict) else {}
+    context = state.get("context") or state.get("context_requested") or 0
+    output = state.get("output") or 0
+    try:
+        context, output = max(0, int(context)), max(0, int(output))
+    except (TypeError, ValueError):
+        context = output = 0
+    vision = bool(state.get("vision") or state.get("mmproj_file"))
+    tools = bool(state.get("tools_ok"))
+    if lang in ("es", "gl"):
+        label_ctx, label_out, label_vis, label_tools = "Contexto", "Salida máxima", "Visión", "Herramientas"
+        yes, no = "sí", "no"
+        sep = " · "
+    else:
+        label_ctx, label_out, label_vis, label_tools = "Context", "Max output", "Vision", "Tools"
+        yes, no = "yes", "no"
+        sep = " · "
+    return {
+        "context": context,
+        "output": output,
+        "vision": vision,
+        "tools": tools,
+        "text": sep.join((
+            f"{label_ctx}: {context:,} tokens" if context else f"{label_ctx}: -",
+            f"{label_out}: {output:,} tokens" if output else f"{label_out}: -",
+            f"{label_vis}: {yes if vision else no}",
+            f"{label_tools}: {yes if tools else no}",
+        )),
+    }
 
 
 def client_text(client, lang="en"):
@@ -150,32 +211,162 @@ def usage(text, lang="en", *, compact=False):
     return f"{units:.2f} units" + (f"   ·   {cost:g}/h   ·   ≈ {units/cost:.1f} h left" if cost else "")
 
 
-def sync_catalog(path):
-    with urlopen(f"https://raw.githubusercontent.com/{REPO}/main/catalog.json", timeout=12) as r:
-        raw = r.read(256000)
-    rows = json.loads(raw.decode("utf-8-sig"))
+_GGUF_NAME_RE = re.compile(r"[\w.+/-]+\.gguf$", re.I)
+_SAFE_MODEL_NAME_RE = re.compile(r"[\w.+/-]+\.(safetensors|json|txt|model|jinja)$", re.I)
+_REPO_GGUF_RE = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+-GGUF")
+_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _safe_model_filename(value):
+    return (isinstance(value, str) and 0 < len(value) <= 300
+            and not value.startswith(("/", "-", ".")) and ".." not in value
+            and "\\" not in value)
+
+
+def _safe_gguf_list(value):
+    if not isinstance(value, str) or len(value) > 1200:
+        return False
+    if value == "":
+        return True
+    parts = value.split(",")
+    return all(_safe_model_filename(part) and _GGUF_NAME_RE.fullmatch(part) for part in parts)
+
+
+def _number(value, low=0.0, high=1024.0):
+    return (type(value) in (int, float) and not isinstance(value, bool)
+            and low <= value < high)
+
+
+def _valid_gguf_rows(rows):
     if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
-        raise ValueError("Catálogo no válido")
+        return False
     for row in rows:
+        if not isinstance(row, list) or not 7 <= len(row) <= 14:
+            return False
         name, repo, kind, q4, q6, kv, limit, *extra = row
-        if not (isinstance(row, list) and isinstance(name, str) and 0 < len(name) <= 90 and
-                isinstance(kind, str) and 0 < len(kind) <= 40 and
-                re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+-GGUF", repo) and ".." not in repo and
-                all(type(n) in (float, int) and 0 < n < 1024 for n in [q4] + ([] if q6 is None else [q6])) and
-                type(kv) == type(limit) == int and 0 < kv <= 4096 and 4096 <= limit <= 1048576 and
-                len(extra) <= 3):
-            raise ValueError("Perfil no válido")
+        if not (isinstance(name, str) and 0 < len(name) <= 90
+                and isinstance(kind, str) and 0 < len(kind) <= 40
+                and isinstance(repo, str) and ".." not in repo
+                and _REPO_GGUF_RE.fullmatch(repo)
+                and _number(q4, 0.0, 1024.0)
+                and (q6 is None or _number(q6, 0.0, 1024.0))
+                and (q6 is None or q6 > q4)
+                and type(kv) is int and 0 < kv <= 4096
+                and type(limit) is int and 4096 <= limit <= 1048576):
+            return False
+        projection = extra[0] if len(extra) > 0 else ""
+        if projection not in ("", None) and not (
+                _safe_model_filename(projection) and _GGUF_NAME_RE.fullmatch(projection)):
+            return False
+        files = extra[1] if len(extra) > 1 else ""
+        if files not in (None, "") and not _safe_gguf_list(files):
+            return False
+        label = extra[2] if len(extra) > 2 else ""
+        if label not in ("", None) and not (isinstance(label, str) and len(label) <= 160):
+            return False
+        projection_gib = extra[3] if len(extra) > 3 else None
+        if projection_gib is not None and not _number(projection_gib, 0.0, 1024.0):
+            return False
+        license_id = extra[4] if len(extra) > 4 else None
+        if license_id is not None and not (isinstance(license_id, str) and len(license_id) <= 120):
+            return False
+        gated = extra[5] if len(extra) > 5 else None
+        if gated is not None and not (isinstance(gated, bool) or gated in ("auto", "manual")):
+            return False
+        requires_offload = extra[6] if len(extra) > 6 else None
+        if requires_offload is not None and not isinstance(requires_offload, bool):
+            return False
+    return True
+
+
+def _valid_safetensors_rows(rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
+        return False
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        name, repo, files = row.get("name"), row.get("repo"), row.get("files")
+        if not (isinstance(name, str) and 0 < len(name) <= 120
+                and isinstance(repo, str) and ".." not in repo
+                and _REPO_RE.fullmatch(repo)
+                and isinstance(files, list) and 1 <= len(files) <= 200
+                and all(_safe_model_filename(f) and _SAFE_MODEL_NAME_RE.fullmatch(f) for f in files)
+                and any(f.lower().endswith(".safetensors") for f in files)
+                and _number(row.get("size_gib"), 0.0, 4096.0)
+                and _number(row.get("file_size_gib", 0.0), 0.0, 4096.0)):
+            return False
+        kv = row.get("kv_kib", 128)
+        context = row.get("context", 32768)
+        if not (type(kv) is int and 0 < kv <= 4096
+                and type(context) is int and 4096 <= context <= 2097152):
+            return False
+        for key in ("architecture", "backend", "category", "quant",
+                    "gpu_requirement", "note", "license"):
+            value = row.get(key, "")
+            if value is not None and not (isinstance(value, str) and len(value) <= 400):
+                return False
+        for key in ("params_total_b", "params_active_b", "download_gib"):
+            value = row.get(key, 0)
+            if not _number(value, 0.0, 10000.0):
+                return False
+        for key in ("vision", "requires_offload"):
+            if key in row and not isinstance(row[key], bool):
+                return False
+        gated = row.get("gated")
+        if gated is not None and not (isinstance(gated, bool) or gated in ("auto", "manual")):
+            return False
+    return True
+
+
+def _read_limited(url, limit=CATALOG_MAX_BYTES):
+    with urlopen(url, timeout=12) as response:
+        raw = response.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Catálogo demasiado grande")
+    return raw
+
+
+def _write_atomic_bytes(path, raw):
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file() and path.read_bytes() == raw:
-        return len(rows)
+    if path.is_file():
+        try:
+            if path.read_bytes() == raw:
+                return False
+        except OSError:
+            pass
     # Startup and manual refresh can overlap. Never share a staging file.
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-        tmp = Path(handle.name)
+    tmp = None
     try:
-        tmp.write_bytes(raw)
-        tmp.replace(path)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            tmp = Path(handle.name)
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        tmp = None
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    return True
+
+
+def sync_catalog(path):
+    path = Path(path)
+    base = f"https://raw.githubusercontent.com/{REPO}/main/"
+    raw_gguf = _read_limited(base + "catalog.json")
+    raw_st = _read_limited(base + "catalog_safetensors.json")
+    try:
+        rows = json.loads(raw_gguf.decode("utf-8-sig"))
+        st_rows = json.loads(raw_st.decode("utf-8-sig"))
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError("Catálogo no válido") from exc
+    if not _valid_gguf_rows(rows):
+        raise ValueError("Perfil no válido")
+    if not _valid_safetensors_rows(st_rows):
+        raise ValueError("Perfil Safetensors no válido")
+    _write_atomic_bytes(path, raw_gguf)
+    _write_atomic_bytes(path.with_name("catalog_safetensors.json"), raw_st)
     return len(rows)
 
 
@@ -187,29 +378,161 @@ def latest(version):
         return release
 
 
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(1048576):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _free_bytes(path):
+    try:
+        return shutil.disk_usage(str(path)).free
+    except OSError:
+        return 0
+
+
+def _safe_relative_path(value):
+    if not isinstance(value, str) or not 0 < len(value) <= 300:
+        return False
+    parts = value.replace("\\", "/").split("/")
+    return (not value.startswith(("/", "\\")) and "\\" not in value
+            and ".." not in parts and not re.match(r"[A-Za-z]:", value))
+
+
+def _verify_package(folder):
+    """Comprueba archivos imprescindibles y, si existe, el manifiesto SHA-256."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return False
+    for relative in REQUIRED_INSTALL_FILES:
+        path = folder / relative
+        try:
+            if not path.is_file() or path.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+    manifest = folder / MANIFEST_NAME
+    if not manifest.exists():
+        return True
+    try:
+        data = json.loads(manifest.read_text("utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return False
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, dict) or not files:
+        return False
+    if not set(REQUIRED_INSTALL_FILES) <= set(files):
+        return False
+    for relative, entry in files.items():
+        if not _safe_relative_path(relative):
+            return False
+        if not isinstance(entry, dict):
+            return False
+        size, sha = entry.get("size"), entry.get("sha256")
+        if type(size) is not int or size < 0 or not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+            return False
+        path = folder / relative
+        try:
+            if not path.is_file() or path.stat().st_size != size:
+                return False
+            if _sha256_file(path) != sha:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _verify_zip(archive):
+    """Valida numero de entradas, tamano descomprimido y ratio de compresion."""
+    infos = archive.infolist()
+    if len(infos) > MAX_ZIP_ENTRIES:
+        raise ValueError("Paquete con demasiadas entradas")
+    total = compressed = 0
+    for info in infos:
+        name = info.filename
+        parts = name.replace("\\", "/").split("/")
+        if (not name or name.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", name)
+                or ".." in parts or (info.external_attr >> 16) & 0o170000 == 0o120000):
+            raise ValueError("Ruta no válida en el paquete")
+        if info.is_dir():
+            continue
+        if info.file_size < 0 or info.compress_size < 0:
+            raise ValueError("Paquete no válido")
+        total += info.file_size
+        compressed += max(1, info.compress_size)
+    if total > MAX_UNCOMPRESSED_BYTES:
+        raise ValueError("Paquete demasiado grande al descomprimir")
+    if total and total / compressed > MAX_COMPRESSION_RATIO:
+        raise ValueError("Ratio de compresión no válido")
+    return total
+
+
 def download(release):
     name = "Colab-Bridge-Windows-x64.zip"
-    asset = next(a for a in release["assets"] if a["name"] == name)
-    tag = release["tag_name"]
+    asset = next((a for a in release.get("assets", []) if a.get("name") == name), None)
+    if asset is None:
+        raise ValueError("Paquete no encontrado")
+    tag = release.get("tag_name", "")
     url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
-    if asset["browser_download_url"] != url or not asset.get("digest"):
+    digest_value = asset.get("digest")
+    if (not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or asset.get("browser_download_url") != url
+            or not isinstance(digest_value, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest_value)):
         raise ValueError("Paquete sin verificación")
+    size = asset.get("size")
+    if type(size) is not int or not 0 < size <= MAX_DOWNLOAD_BYTES:
+        raise ValueError("Tamaño de paquete no válido")
+    home = Path.home()
+    temp_dir = Path(tempfile.gettempdir())
+    if _free_bytes(temp_dir) < size + 16 * 1024 ** 2:
+        raise ValueError("Poco espacio temporal para descargar la actualización")
+    if _free_bytes(home) < size * 3 + 64 * 1024 ** 2:
+        raise ValueError("Poco espacio en disco para extraer la actualización")
     digest = hashlib.sha256()
+    deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
+    total = 0
     with tempfile.TemporaryFile() as out:
         with urlopen(url, timeout=60) as response:
-            while chunk := response.read(1048576):
+            headers = getattr(response, "headers", None)
+            length = headers.get("Content-Length") if headers is not None else None
+            if length not in (None, ""):
+                try:
+                    declared = int(length)
+                except (TypeError, ValueError):
+                    raise ValueError("Tamaño de paquete no válido")
+                if declared != size:
+                    raise ValueError("Tamaño de paquete no válido")
+            while True:
+                if time.monotonic() > deadline:
+                    raise ValueError("Descarga de actualización agotada")
+                chunk = response.read(1048576)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > size:
+                    raise ValueError("Paquete demasiado grande")
                 digest.update(chunk)
                 out.write(chunk)
-        if "sha256:" + digest.hexdigest() != asset["digest"]:
+        if total != size or "sha256:" + digest.hexdigest() != digest_value:
             raise ValueError("SHA-256 incorrecto")
-        with ZipFile(out) as z:
-            z.getinfo("Colab-Bridge/Colab-Bridge.exe")
-            folder = Path(tempfile.mkdtemp(prefix="ColabBridge-", dir=Path.home()))
-            try:
-                z.extractall(folder)
-            except Exception:
-                shutil.rmtree(folder, ignore_errors=True)
-                raise
+        try:
+            with ZipFile(out) as z:
+                total_size = _verify_zip(z)
+                z.getinfo("Colab-Bridge/Colab-Bridge.exe")
+                if _free_bytes(home) < total_size + 32 * 1024 ** 2:
+                    raise ValueError("Poco espacio en disco para extraer la actualización")
+                folder = Path(tempfile.mkdtemp(prefix="ColabBridge-", dir=home))
+                try:
+                    z.extractall(folder)
+                    if not _verify_package(folder / "Colab-Bridge"):
+                        raise ValueError("Paquete incompleto o dañado")
+                except Exception:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    raise
+        except KeyError as exc:
+            raise ValueError("Paquete incompleto") from exc
     return folder / "Colab-Bridge"
 
 
@@ -223,7 +546,7 @@ def _version_from_install(folder):
 
 
 def _valid_install(folder, version):
-    return (folder / "Colab-Bridge.exe").is_file() and _version_from_install(folder) == version
+    return _version_from_install(folder) == version and _verify_package(folder)
 
 
 def _ps_quote(value):
@@ -243,6 +566,39 @@ def _version_folders(root):
             and re.fullmatch(r"\d+\.\d+\.\d+", folder.name)]
 
 
+def _running_install_version(root):
+    """Version de la instalacion en ejecucion (si el proceso vive bajo root)."""
+    try:
+        base = Path(root).resolve()
+    except OSError:
+        return None
+    for candidate in (Path(sys.executable), Path(sys.argv[0]) if sys.argv else None):
+        if candidate is None:
+            continue
+        try:
+            relative = candidate.resolve().relative_to(base)
+        except (OSError, ValueError):
+            continue
+        if len(relative.parts) >= 2 and re.fullmatch(r"\d+\.\d+\.\d+", relative.parts[0]):
+            return relative.parts[0]
+    return None
+
+
+def _cleanup_staging(root):
+    """Elimina staging huerfano de instalaciones interrumpidas."""
+    if not root.is_dir():
+        return
+    for version_dir in _version_folders(root):
+        try:
+            entries = list(version_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if (entry.name.startswith(".") and entry.is_dir()
+                    and not entry.is_symlink()):
+                shutil.rmtree(entry, ignore_errors=True)
+
+
 def _previous_version(root, current):
     candidates = [folder.name for folder in _version_folders(root)
                   if folder.name != current
@@ -251,10 +607,13 @@ def _previous_version(root, current):
 
 
 def _cleanup_old_installs(root, current, previous):
-    """Keep the new version and one valid rollback; remove other managed versions."""
+    """Keep the new version, one valid rollback and the running version."""
     keep = {current}
     if previous:
         keep.add(previous)
+    running = _running_install_version(root)
+    if running:
+        keep.add(running)
     for folder in _version_folders(root):
         if folder.name not in keep:
             shutil.rmtree(folder, ignore_errors=True)
@@ -271,6 +630,7 @@ def install(release, root=None):
         root = local / "Programs" / "ColabBridge"
     else:
         root = Path(root)
+    _cleanup_staging(root)
     destination = root / version / "Colab-Bridge"
     executable = destination / "Colab-Bridge.exe"
     previous = _previous_version(root, version)
@@ -378,28 +738,46 @@ def _desktop_folder():
     return Path.home() / "Desktop"
 
 
+def _shortcut_candidates(desktop, start):
+    """Busca accesos .lnk por carpeta; el filtro por destino va en PowerShell."""
+    found = []
+    for base in (desktop, start):
+        try:
+            if Path(base).is_dir():
+                found.extend(sorted(Path(base).rglob("*.lnk")))
+        except OSError:
+            continue
+    return found
+
+
 def update_shortcuts(executable, links=None):
-    """Point Colab Bridge shortcuts at a newly installed executable."""
+    """Point Colab Bridge shortcuts (any name) at a newly installed executable."""
     executable = Path(executable)
     if links is None:
         appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
         start = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs"
         desktop = _desktop_folder()
-        links = [desktop / "Colab Bridge.lnk", desktop / "Colab-Bridge.lnk",
-                 start / "Colab Bridge.lnk", start / "Colab-Bridge.lnk"]
+        links = _shortcut_candidates(desktop, start)
+    existing = []
     for link in links:
         link = Path(link)
-        if not link.is_file():
-            continue
-        script = (
-            f"$p={_ps_quote(link)}; if (Test-Path $p) {{ "
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); "
-            "if ([System.IO.Path]::GetFileName($s.TargetPath) -ieq 'Colab-Bridge.exe') { "
-            f"$s.TargetPath={_ps_quote(executable)}; "
-            f"$s.WorkingDirectory={_ps_quote(executable.parent)}; $s.Save(); }} }}"
-        )
-        subprocess.run(["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden",
-                        "-Command", script], check=True, capture_output=True, timeout=30)
+        if link.is_file():
+            existing.append(link)
+    if not existing:
+        return 0
+    paths = ",".join(_ps_quote(link) for link in existing)
+    script = (
+        f"$links=@({paths}); "
+        "$shell=New-Object -ComObject WScript.Shell; "
+        "foreach ($p in $links) { if (Test-Path -LiteralPath $p) { "
+        "$s=$shell.CreateShortcut($p); "
+        "if ([System.IO.Path]::GetFileName($s.TargetPath) -ieq 'Colab-Bridge.exe') { "
+        f"$s.TargetPath={_ps_quote(executable)}; "
+        f"$s.WorkingDirectory={_ps_quote(executable.parent)}; $s.Save(); }} }} }}"
+    )
+    subprocess.run(["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden",
+                    "-Command", script], check=True, capture_output=True, timeout=30)
+    return len(existing)
 
 
 def install_and_activate(release):

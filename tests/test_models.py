@@ -30,13 +30,18 @@ class ModelTests(unittest.TestCase):
     def test_public_downloadable_models_only(self):
         hits = [{"id": "a/b"}, {"id": "a/c", "private": True}, {"id": "a/d", "gated": "auto"}]
         with patch.object(models, "hf_json", return_value=hits):
-            self.assertEqual(models.search("example"), ["a/b"])
+            self.assertEqual(models.search("example"), ["a/b", "a/d"])
         files = [{"rfilename": f"{i}.gguf", "size": size}
                  for i, size in enumerate([128, None, "invalid", 2**20])]
         with patch.object(models, "hf_json", return_value={"siblings": files}) as api:
             self.assertEqual([m.file for m in models.search("a/b")], ["3.gguf"])
-            api.return_value = {"gated": "manual", "siblings": files}
-            self.assertEqual(models.search("a/d"), [])
+            api.return_value = {"gated": "manual", "siblings": files,
+                                "cardData": {"license": "llama3.3"}}
+            found = models.search("a/d")
+            self.assertEqual(len(found), 1)
+            self.assertTrue(found[0].gated)
+            self.assertEqual(found[0].license, "llama3.3")
+            self.assertIn("token", found[0].note.lower())
 
     def test_chat_example_key_stays_on_original_request(self):
         with patch("builtins.input", side_effect=["", "model"]), patch("builtins.print"), \
@@ -80,17 +85,119 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.category, "General")
         self.assertEqual(model.file, "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
         self.assertEqual(model.projection, "")
-        self.assertEqual(model.kv, 13)
+        self.assertEqual(model.kv, 52)  # F16 real: 52 capas x 2 KV x 128 x 2 x 2 B
         self.assertEqual(model.limit, 1048576)
-        self.assertEqual(model.context(22.5), 131072)
+        self.assertEqual(model.context(22.5), 65536)
         self.assertEqual(model.context(15), 0)
+        self.assertEqual(model.license, "apache-2.0")
+        self.assertFalse(model.requires_offload)
         args = cli.build_parser().parse_args(model.args(131072, True))
         opts = cli.resolve_up_options(args, {})
         self.assertEqual(opts["model_file"], "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
         self.assertEqual(opts["mmproj_file"], "")
+        # Quant nativa visible tambien al elegir Q6_K, con su etiqueta real.
         q6 = [m for m in models.catalog("Q6_K")
               if m.repo == "meta-models/Muse-Glimmer-1.5-30B-GGUF"]
-        self.assertEqual(q6, [])
+        self.assertEqual(len(q6), 1)
+        self.assertEqual(q6[0].file, "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+        self.assertIn("INT4-Q4_K", q6[0].name)
+
+    def test_catalog_sizes_kv_license_and_offload_are_consistent(self):
+        rows = {m.repo: m for m in models.catalog("Q4_K_M")
+                if m.repo.endswith("-GGUF")}
+        cyber = rows["sergiogmn/Qwen4-35B-A3B-Cyber-GGUF"]
+        official = rows["ggml-org/Qwen4-35B-A3B-GGUF"]
+        uncensored = rows["benthecarman/Qwen4-35B-A3B-uncensored-GGUF"]
+        self.assertEqual({cyber.kv, official.kv, uncensored.kv}, {80})
+        self.assertAlmostEqual(official.size, 30.63, places=2)
+        self.assertEqual(len(official.files), 3)
+        self.assertEqual(official.file, "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+        self.assertEqual(official.projection, "mmproj-Qwen4-35B-A3B-Q8_0.gguf")
+        self.assertAlmostEqual(official.projection_gib, 0.57, places=2)
+        self.assertIn("35B total", official.quant_label)
+        self.assertNotIn("56B", official.quant_label)
+        flash = rows["ggml-org/Qwen3.8-Flash-Next-GGUF"]
+        self.assertAlmostEqual(flash.size, 77.42, places=2)
+        self.assertEqual(flash.kv, 96)
+        self.assertTrue(flash.requires_offload)
+        self.assertEqual(flash.license, "qwen-community-1.0")
+        flash_unc = rows["mradermacher/Qwen3.8-Flash-Next-Uncensored-GGUF"]
+        self.assertAlmostEqual(flash_unc.size, 74.92, places=2)
+        self.assertEqual(flash_unc.kv, 96)
+        self.assertTrue(flash_unc.requires_offload)
+        self.assertEqual(flash.compatibility("NVIDIA RTX PRO 6000", 95, "12.0")[0], "incompatible")
+        self.assertEqual(flash.compatibility("NVIDIA RTX PRO 6000", 95, "12.0")[1], "requires-offload")
+        self.assertEqual(flash.context(95), 0)
+        self.assertEqual(rows["bartowski/Llama-3.3-70B-Instruct-GGUF"].license, "llama3.3")
+        self.assertEqual(rows["unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"].kv, 96)
+        # El tamano del mmproj entra en memoria y descarga.
+        self.assertGreater(cyber.memory(8192, True) - cyber.memory(8192, False), 0.8)
+        self.assertAlmostEqual(cyber.download_gib, 30.63 + 0.84, places=2)
+
+    def test_corrupt_catalog_falls_back_to_bundled(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bad = Path(folder) / "catalog.json"
+            bad.write_text("{not json", encoding="utf-8")
+            models._catalog_rows.cache_clear()
+            bundled = list(models.catalog("Q4_K_M"))
+            self.assertTrue(bundled)
+            synced = list(models.catalog("Q4_K_M", bad))
+            self.assertEqual([m.repo for m in synced], [m.repo for m in bundled])
+            bad.write_text(json.dumps([["ok", "org/x-GGUF", "General", 1, 2, 48, 8192],
+                                       ["broken"]]), encoding="utf-8")
+            models._catalog_rows.cache_clear()
+            names = [m.repo for m in models.catalog("Q4_K_M", bad)]
+            self.assertNotIn("org/x-GGUF", names)
+            self.assertIn("sergiogmn/Qwen4-35B-A3B-Cyber-GGUF", names)
+            st_bad = Path(folder) / "catalog_safetensors.json"
+            st_bad.write_text("[{bad", encoding="utf-8")
+            self.assertTrue(any(m.format == "safetensors"
+                                for m in models.catalog("Q4_K_M", bad)))
+
+    def test_gguf_metadata_derives_kv_and_context(self):
+        import struct
+        def gguf_string(text):
+            raw = text.encode("utf-8")
+            return struct.pack("<Q", len(raw)) + raw
+        meta = b"GGUF" + struct.pack("<IQQ", 3, 0, 6)
+        meta += gguf_string("general.architecture") + struct.pack("<I", 8) + gguf_string("qwen3")
+        for key, value in (("block_count", 36), ("context_length", 40960)):
+            meta += gguf_string("qwen3." + key) + struct.pack("<II", 4, value)
+        meta += gguf_string("qwen3.attention.head_count") + struct.pack("<II", 4, 32)
+        meta += gguf_string("qwen3.attention.head_count_kv") + struct.pack("<II", 4, 8)
+        meta += gguf_string("qwen3.attention.key_length") + struct.pack("<II", 4, 128)
+        parsed = models._parse_gguf_metadata(meta)
+        kv, limit, known = models._gguf_profile(parsed)
+        self.assertTrue(known)
+        self.assertEqual(kv, 144)  # 36 x 8 x 128 x 2 (K+V) x 2 B
+        self.assertEqual(limit, 40960)
+        self.assertEqual(models._gguf_profile({}), (models.UNKNOWN_KV_KIB, 8192, False))
+        config = {"num_hidden_layers": 80, "num_attention_heads": 64,
+                  "num_key_value_heads": 8, "head_dim": 128, "torch_dtype": "bfloat16"}
+        self.assertEqual(models.kv_kib_from_config(config), 320)
+        self.assertIsNone(models.kv_kib_from_config({}))
+
+    def test_external_gguf_uses_metadata_and_keeps_mmproj(self):
+        siblings = [{"rfilename": "model-Q4_K_M.gguf", "size": 5 * 2**30},
+                    {"rfilename": "mmproj-model-BF16.gguf", "size": 2**30}]
+        with patch.object(models, "_gguf_metadata", return_value={
+                "general.architecture": "qwen3", "qwen3.block_count": 36,
+                "qwen3.context_length": 40960, "qwen3.attention.head_count": 32,
+                "qwen3.attention.head_count_kv": 8, "qwen3.attention.key_length": 128}):
+            with patch.object(models, "hf_json", return_value={"siblings": siblings}):
+                found = models.search("org/model-GGUF")
+        self.assertEqual(len(found), 1)
+        model = found[0]
+        self.assertEqual((model.kv, model.limit, model.kv_known), (144, 40960, True))
+        self.assertEqual(model.projection, "mmproj-model-BF16.gguf")
+        self.assertTrue(model.vision)
+        self.assertAlmostEqual(model.projection_gib, 1.0)
+        self.assertAlmostEqual(model.download_gib, 6.0)
+        self.assertAlmostEqual(model.memory(8192, True) - model.memory(8192, False), 1.0)
+        args = cli.build_parser().parse_args(model.args(8192, True))
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["mmproj_file"], "mmproj-model-BF16.gguf")
+        self.assertEqual(opts["download_gib"], model.download_gib)
 
     def test_dflash_drafter_filtered_from_gguf_search(self):
         siblings = [

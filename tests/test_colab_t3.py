@@ -556,5 +556,125 @@ class FileRegression(unittest.TestCase):
         self.assertEqual(agent.tail_file(path, 2), line + "\ncaf\ufffd")
 
 
+class StateSafety(unittest.TestCase):
+    def test_state_dir_relative_override_and_localappdata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            old = os.getcwd()
+            os.chdir(folder)
+            try:
+                with mock.patch.dict(os.environ, {"COLAB_T3_HOME": "rel/state"}):
+                    resolved = ct.state_dir()
+                self.assertTrue(resolved.is_absolute())
+                self.assertEqual(resolved, (folder / "rel" / "state").resolve())
+            finally:
+                os.chdir(old)
+            if os.name == "nt":
+                env = dict(os.environ)
+                env.pop("COLAB_T3_HOME", None)
+                env["LOCALAPPDATA"] = str(folder / "LocalAppData")
+                with mock.patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(ct.state_dir(), (folder / "LocalAppData" / "ColabBridge").resolve())
+
+    def test_corrupt_state_is_quarantined_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"COLAB_T3_HOME": folder}):
+            path = ct.state_path()
+            path.write_text("{corrupt json", encoding="utf-8")
+            self.assertEqual(ct.load_state(), {})
+            backups = list(Path(folder).glob("state.json.corrupt-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), "{corrupt json")
+            self.assertFalse(path.exists())
+            ct.save_state({"session": "s", "api_key": "k"})
+            self.assertEqual(len(list(Path(folder).glob("state.json.corrupt-*"))), 1)
+            loaded = ct.load_state()
+            self.assertEqual(loaded["schema_version"], ct.STATE_SCHEMA_VERSION)
+            self.assertEqual(loaded["session"], "s")
+
+    def test_future_schema_is_not_used_or_overwritten(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"COLAB_T3_HOME": folder}):
+            path = ct.state_path()
+            original = json.dumps({"schema_version": 999, "session": "futura",
+                                   "api_key": "k"})
+            path.write_text(original, encoding="utf-8")
+            self.assertEqual(ct.load_state(), {})
+            backups = list(Path(folder).glob("state.json.unsupported-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), original)
+            self.assertFalse(path.exists())
+
+    def test_bad_state_types_are_coerced_with_defaults(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"COLAB_T3_HOME": folder}):
+            state = {
+                "schema_version": 1, "session": "colab-bridge",
+                "model_files": "a.gguf,b.gguf", "model_sizes": "10,nope",
+                "model_hashes": "bad",
+                "every": "setenta", "output": {"bad": 1}, "local_port": "no",
+                "remote_port": [], "context_requested": "x", "kv_kib": "64",
+                "download_gib": "x", "vision": "quizas", "high_mem": 1,
+                "gpu": 123, "repo": 5, "api_key": ["no"],
+            }
+            ct.state_path().write_text(json.dumps(state), encoding="utf-8")
+            loaded = ct.load_state()
+            self.assertEqual(loaded["model_files"], ["a.gguf", "b.gguf"])
+            self.assertEqual(loaded["model_sizes"], [])
+            self.assertEqual(loaded["model_hashes"], [])
+            self.assertEqual(loaded["kv_kib"], 64)
+            self.assertTrue(loaded["high_mem"])
+            for key in ("every", "output", "local_port", "remote_port",
+                        "context_requested", "vision", "gpu", "repo", "api_key"):
+                self.assertNotIn(key, loaded)
+            args = ct.build_parser().parse_args(["up", "--opencode-config", "x.json"])
+            opts = ct.resolve_up_options(args, loaded)
+            self.assertEqual(opts["every"], ct.DEFAULT_EVERY)
+            self.assertEqual(opts["output"], ct.DEFAULT_OUTPUT)
+            self.assertEqual(opts["local_port"], ct.DEFAULT_LOCAL_PORT)
+            # Incluso sin pasar por load_state, un estado editado a mano no rompe.
+            malformed = {"session": "colab-bridge", "model_files": "x.gguf,y.gguf",
+                         "every": "abc", "output": "oops", "local_port": None,
+                         "kv_kib": [], "download_gib": "nan", "context_requested": "7",
+                         "high_mem": "no", "vision": "false"}
+            opts = ct.resolve_up_options(args, malformed)
+            self.assertEqual(opts["model_files"], ["x.gguf", "y.gguf"])
+            self.assertEqual(opts["context_requested"], 7)
+            self.assertFalse(opts["vision"])
+            self.assertEqual(opts["download_gib"], 0.0)
+
+    def test_main_handles_bad_state_without_traceback(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"COLAB_T3_HOME": folder}):
+            ct.state_path().write_text('{"schema_version": 99}', encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    mock.patch.object(ct, "ensure_colab_cli", return_value="colab"), \
+                    mock.patch.object(ct, "get_sessions", return_value={}):
+                code = ct.main(["status"])
+            self.assertIn(code, (0, 1))
+            self.assertNotIn("Traceback", out.getvalue())
+
+    def test_atomic_state_write_flushes_and_fsyncs(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"COLAB_T3_HOME": folder}), \
+                mock.patch.object(ct.os, "fsync") as fsync:
+            ct.save_state({"session": "s"})
+            fsync.assert_called()
+            data = json.loads(ct.state_path().read_text(encoding="utf-8"))
+            self.assertEqual(data["schema_version"], ct.STATE_SCHEMA_VERSION)
+
+    def test_agent_write_json_fsyncs(self):
+        agent = load_agent_module()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.json"
+            with mock.patch.object(agent.os, "fsync") as fsync:
+                agent.write_json(path, {"ok": True})
+            fsync.assert_called()
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"ok": True})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
