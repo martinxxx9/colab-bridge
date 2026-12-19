@@ -466,8 +466,9 @@ class RemoteAgentTests(unittest.TestCase):
             hub = Mock()
             hub.snapshot_download.side_effect = ConnectionError("red caida")
             agent.ensure_hf_hub = lambda: hub
-            with self.assertRaises(ConnectionError):
-                agent.ensure_safetensors("org/model", ["a.safetensors"], 1)
+            with patch.object(agent, "_run_hf_download_worker", side_effect=ConnectionError("red caida")):
+                with self.assertRaises(ConnectionError):
+                    agent.ensure_safetensors("org/model", ["a.safetensors"], 1)
 
     def test_hf_token_from_env_is_passed_without_logging(self):
         agent = load_agent()

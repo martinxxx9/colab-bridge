@@ -494,8 +494,8 @@ class TestLifecycle(unittest.TestCase):
             agent.action_bootstrap(dict(params, restart=True))
         agent.stop_server.assert_called_once_with(old)
 
-    def test_down_only_cleans_confirmed_matching_session(self):
-        for session, rc, cleanup in (("other", 0, False), ("current", 1, False), ("current", 0, True)):
+    def test_down_cleans_local_state_for_matching_session(self):
+        for session, rc, cleanup in (("other", 0, False), ("current", 1, True), ("current", 0, True)):
             state = {"session": "current", "active": True, "secure": True, "provider": "colab"}
             vault = mock.Mock()
             with self.subTest(session=session, rc=rc), mock.patch.dict(sys.modules, keyring=vault), \
