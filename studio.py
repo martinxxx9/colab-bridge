@@ -97,7 +97,8 @@ def _catalog_head_status(url, timeout=CATALOG_HEAD_TIMEOUT):
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
-        host_header = host if port in (80, 443) else f"{host}:{port}"
+        formatted = f"[{host}]" if ":" in host else host
+        host_header = formatted if port in (80, 443) else f"{formatted}:{port}"
         request = (f"HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\n"
                    f"User-Agent: colab-t3/{cli.VERSION}\r\n"
                    "Connection: close\r\n\r\n").encode("ascii", "replace")
