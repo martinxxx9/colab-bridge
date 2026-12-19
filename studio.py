@@ -56,7 +56,7 @@ TASK_DEADLINE = 300
 TASK_DEADLINE_SCALE = {
     "catalog": 0.2, "catalog-health": 0.2, "version": 0.2, "probe": 0.2,
     "recover": 0.2, "state": 0.2, "connection-key": 0.2, "orphan": 0.4,
-    "chat": 0.4, "download": 1.0,
+    "chat": 1.2, "download": 4.0,
 }
 
 
@@ -74,56 +74,110 @@ def remote_status_note(rc=1, out=""):
     return rows[-1][:200] if rows else f"status failed (codigo {rc})"
 
 
-def _catalog_head_status(url, timeout=CATALOG_HEAD_TIMEOUT):
-    """HEAD con deadline total (un servidor lento no puede alargar la espera)."""
+def _head_redirect_allowed(old_url, new_url):
+    try:
+        old = urllib.parse.urlsplit(str(old_url))
+        new = urllib.parse.urlsplit(str(new_url))
+    except ValueError:
+        return False
+    if new.scheme not in ("http", "https") or new.username or new.password:
+        return False
+    if old.scheme == "https" and new.scheme != "https":
+        return False
+    old_host = (old.hostname or "").lower()
+    new_host = (new.hostname or "").lower()
+    if old_host in ("huggingface.co", "www.huggingface.co"):
+        if new.scheme != "https":
+            return False
+        return (new_host == "huggingface.co"
+                or new_host.endswith(".huggingface.co")
+                or new_host == "hf.co" or new_host.endswith(".hf.co"))
+    return new_host == old_host
+
+
+def _head_request_once(url, deadline):
     try:
         parts = urllib.parse.urlsplit(str(url))
         host = parts.hostname
         port = parts.port
     except ValueError:
-        return None
+        return None, None
     if parts.scheme not in ("http", "https") or not host:
-        return None
+        return None, None
     port = port or (443 if parts.scheme == "https" else 80)
-    timeout = max(0.05, float(timeout))
-    deadline = time.monotonic() + timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None, None
     sock = None
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
+        sock = socket.create_connection((host, port), timeout=max(0.05, remaining))
         if parts.scheme == "https":
             context = ssl.create_default_context()
             sock = context.wrap_socket(sock, server_hostname=host)
-        path = parts.path or "/"
+        path = urllib.parse.quote(parts.path or "/",
+                                  safe="/%:@!$&'()*+,;=-._~")
         if parts.query:
-            path += "?" + parts.query
+            path += "?" + urllib.parse.quote(parts.query,
+                                             safe="=&%:@!$'()*+,;/-._~?")
         formatted = f"[{host}]" if ":" in host else host
         host_header = formatted if port in (80, 443) else f"{formatted}:{port}"
         request = (f"HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\n"
                    f"User-Agent: colab-t3/{cli.VERSION}\r\n"
-                   "Connection: close\r\n\r\n").encode("ascii", "replace")
-        sock.settimeout(max(0.05, deadline - time.monotonic()))
+                   "Connection: close\r\n\r\n").encode("ascii")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, None
+        sock.settimeout(max(0.05, remaining))
         sock.sendall(request)
         data = b""
         while b"\r\n\r\n" not in data and len(data) < 65536:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return None
+                return None, None
             sock.settimeout(max(0.05, remaining))
             chunk = sock.recv(4096)
             if not chunk:
                 break
             data += chunk
-        line = data.split(b"\r\n", 1)[0].decode("latin-1", "replace")
-        pieces = line.split()
-        return int(pieces[1]) if len(pieces) >= 2 and pieces[1].isdigit() else None
+        lines = data.split(b"\r\n")
+        pieces = lines[0].decode("latin-1", "replace").split() if lines else []
+        status = int(pieces[1]) if len(pieces) >= 2 and pieces[1].isdigit() else None
+        location = None
+        for line in lines[1:]:
+            if b":" not in line:
+                continue
+            key, value = line.split(b":", 1)
+            if key.strip().lower() == b"location":
+                location = value.strip().decode("latin-1", "replace")
+                break
+        return status, location
     except Exception:
-        return None
+        return None, None
     finally:
         if sock is not None:
             try:
                 sock.close()
             except Exception:
                 pass
+
+
+def _catalog_head_status(url, timeout=CATALOG_HEAD_TIMEOUT):
+    """HEAD con deadline total y redirects https controlados (anti-slowloris)."""
+    timeout = max(0.05, float(timeout))
+    deadline = time.monotonic() + timeout
+    current = str(url)
+    for _ in range(6):
+        status, location = _head_request_once(current, deadline)
+        if status is None:
+            return None
+        if status in (301, 302, 303, 307, 308) and location:
+            target = urllib.parse.urljoin(current, location)
+            if not _head_redirect_allowed(current, target):
+                return None
+            current = target
+            continue
+        return status
+    return None
 
 
 def catalog_head_check(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
