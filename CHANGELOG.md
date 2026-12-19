@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.5.1 — 2026-12-19
+
+Resumen de la auditoría 1.5.0 integrada en las PR #27 (parte 1), #28 (parte 2) y #26 (parte 3).
+
+### Seguridad y sesión
+
+- `check_endpoint` y la apertura o reutilización del túnel público cloudflared exigen 401/403 con clave ausente o falsa: si el motor no exige auth, se aborta sin exponer el túnel.
+- Adopción de servidores remotos huérfanos endurecida: sin `rotate_key` ni `--restart`, exige PID, identidad de proceso y cmdline de motor/modelo, escribe `.api-key` 0600 también para vLLM, detiene el cloudflared huérfano del puerto y fija un `instance_id` estable.
+- Parada honesta: `terminate_pid` distingue parado / no era mío / no se pudo parar, espera a que grupo y puerto queden libres, y `down` conserva credencial y estado si la parada no confirma; UI recuperable con servidor caído y VM viva, y `reconnect` actualiza OpenCode tras validar el endpoint público.
+- El agente valida antes de descargar: whitelist de `reasoning_parser`, rangos finitos de sampling, límites de contexto/salida y rechazo de combinaciones backend/formato incoherentes.
+
+### Token HF e instalación
+
+- El token HF solo viaja para modelos gated y ya no en PARAMS: la UI marca `--needs-hf-token`, el CLI bloquea sin token antes de reservar y lo sube con `colab upload` a un archivo temporal 0600 que el agente valida, consume y borra.
+- No se reenvían el token HF ni el catálogo en redirects no confiables (cabeceras no redirigidas y opener que solo admite https en hosts esperados); el HEAD del catálogo sigue redirects controlados y codifica rutas UTF-8.
+- Las fichas muestran licencia y acceso gated; el token se redacta en salidas/logs y no se hereda en subprocesos (run_stream/run_capture, túnel SSH, taskkill, cloudflared).
+- Limpiezas protegidas (staging propio marcado, solo se borra lo marcado o reconocible) y mutex en `install()`; locks locales y remotos que no rompen locks con dueño vivo, con heartbeat remoto y deadlines por kind y del HEAD del catálogo.
+- Pins exactos de huggingface_hub/hf-xet, vLLM, fork Mistral y google-colab-cli; llama.cpp se re-extrae desde archivos verificados por SHA-256 y vLLM valida el árbol del paquete antes de reutilizarlo.
+
+### API, visión y rendimiento
+
+- La visión se respeta en Safetensors y degenera a texto con aviso honesto ante fallo, sin anunciar visión que no funciona.
+- El parser de tools solo se activa por arquitectura verificada.
+- Las descargas HF muuestrean cada 2-5 s solo en destino e incompletos (sin falso stall), con heartbeat en hash/extracción/login y sin hash duplicado.
+- Login con timeouts generosos (900 s) e idle watchdog (600 s).
+- Presupuesto único de VRAM (0.92) y derivación de contexto/KV para GGUF y vLLM.
+
 ## 1.5.0 — 2026-12-19
 
 Resumen de la revisión completa integrada en las PR #21, #22, #23, #24 y #25.
