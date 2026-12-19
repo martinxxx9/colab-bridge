@@ -3331,12 +3331,9 @@ class Studio(QWidget):
                 return
             if m.gated and not models.hf_token():
                 self.error(self.t(
-                    "This model is gated on Hugging Face. Set HF_TOKEN in the environment before "
-                    "launching Colab Bridge so it can be sent to the VM for the download.",
-                    "Este modelo es gated en Hugging Face. Define HF_TOKEN en el entorno antes de "
-                    "abrir Colab Bridge para enviarlo a la VM en la descarga.",
-                    "Este modelo é gated en Hugging Face. Define HF_TOKEN no contorno antes de "
-                    "abrir Colab Bridge para envialo á VM na descarga."))
+                    "Gated model: set HF_TOKEN in the environment before installing.",
+                    "Modelo gated: define HF_TOKEN en el entorno antes de instalar.",
+                    "Modelo gated: define HF_TOKEN no contorno antes de instalar."))
                 return
             self.selected = (m, ctx)
             args = m.args(ctx, self.vision.isChecked())

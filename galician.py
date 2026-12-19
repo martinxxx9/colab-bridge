@@ -279,5 +279,5 @@ TEXT = {
     'Gated — requiere token de Hugging Face': 'Gated — require token de Hugging Face',
     '   ·   Gated (token HF)': '   ·   Gated (token HF)',
     'Modelo gated: define HF_TOKEN antes de instalar': 'Modelo gated: define HF_TOKEN antes de instalar',
-    'Este modelo es gated en Hugging Face. Define HF_TOKEN en el entorno antes de abrir Colab Bridge para enviarlo a la VM en la descarga.': 'Este modelo é gated en Hugging Face. Define HF_TOKEN no contorno antes de abrir Colab Bridge para envialo á VM na descarga.',
+    'Modelo gated: define HF_TOKEN en el entorno antes de instalar.': 'Modelo gated: define HF_TOKEN no contorno antes de instalar.',
 }
