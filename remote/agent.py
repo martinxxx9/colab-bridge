@@ -51,6 +51,7 @@ STATUS_GPU_TIMEOUT = 12
 STATUS_HEALTH_TIMEOUT = 3
 STATUS_MODELS_TIMEOUT = 5
 STATUS_PROPS_TIMEOUT = 4
+CLOUDFLARED_READY_TIMEOUT = 45
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
 KNOWN_SECRETS: set[str] = set()
@@ -2935,6 +2936,17 @@ def _url_works(root_url, api_key):
     return _auth_enforced(base, api_key, timeout=12)
 
 
+def _wait_url_works(root_url, api_key, timeout=None, interval=1.5):
+    """Espera a que el tunel publico sirva /v1/models con auth obligatoria."""
+    deadline = time.monotonic() + (CLOUDFLARED_READY_TIMEOUT if timeout is None else timeout)
+    while True:
+        if _url_works(root_url, api_key):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
 def _local_server_ready(port, api_key, alias=""):
     """Comprueba health, /v1/models con clave y rechazo sin clave/clave falsa."""
     alive, health_status, _body = server_health(port, timeout=STATUS_HEALTH_TIMEOUT)
@@ -3128,6 +3140,10 @@ def action_cloudflared(params):
         state["cloudflared_identity"] = process_identity(proc.pid)
         state["tunnel_url"] = tunnel_url
         write_json(STATE_PATH, state)
+        if not _wait_url_works(tunnel_url, api_key):
+            raise RuntimeError(
+                "El tunel Cloudflare se abrio pero el endpoint publico no valido "
+                "(health/models/API key); se detiene el tunel recien creado.")
     except BaseException:
         stopped_new = False
         try:

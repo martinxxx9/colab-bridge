@@ -623,5 +623,110 @@ class StudioServerDownTests(unittest.TestCase):
         self.assertFalse(w.has_gpu())
 
 
+class ReconnectAndCloudflaredTests(unittest.TestCase):
+    def test_reconnect_new_cloudflared_url_rewrites_opencode(self):
+        state = {
+            "active": True, "api_key": "k", "session": "s", "alias": "m",
+            "resolved_model_id": "m", "provider": "colab", "display_name": "M",
+            "context": 4096, "output": 2048, "configured": True,
+            "opencode_config": "C:/tmp/opencode.jsonc",
+            "tunnel_mode": "cloudflared", "tunnel_url": "https://old.trycloudflare.com/v1",
+        }
+        args = type("Args", (), {})()
+        with mock.patch.object(ct, "load_state", return_value=state), \
+                mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab")), \
+                mock.patch.object(ct, "get_sessions", return_value={"s": {"hardware": "A100"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(
+                    0, "", {"ok": True, "tunnel_url": "https://new.trycloudflare.com"})), \
+                mock.patch.object(ct, "wait_endpoint", return_value={"ok": True}), \
+                mock.patch.object(ct, "save_state") as save, \
+                mock.patch.object(ct, "_save_opencode") as save_opencode, \
+                mock.patch.object(ct, "reload_opencode_service"):
+            rc = ct.cmd_reconnect(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(state["tunnel_url"], "https://new.trycloudflare.com/v1")
+        save.assert_called_once_with(state)
+        save_opencode.assert_called_once_with(
+            state, base_url="https://new.trycloudflare.com/v1",
+            context=4096, output=2048, served_model_id="m")
+
+    def test_reconnect_same_cloudflared_url_does_not_rewrite_opencode(self):
+        state = {
+            "active": True, "api_key": "k", "session": "s", "alias": "m",
+            "resolved_model_id": "m", "provider": "colab", "display_name": "M",
+            "context": 4096, "output": 2048, "configured": True,
+            "opencode_config": "C:/tmp/opencode.jsonc",
+            "tunnel_mode": "cloudflared", "tunnel_url": "https://same.trycloudflare.com/v1",
+        }
+        with mock.patch.object(ct, "load_state", return_value=state), \
+                mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab")), \
+                mock.patch.object(ct, "get_sessions", return_value={"s": {"hardware": "A100"}}), \
+                mock.patch.object(ct, "run_remote", return_value=(
+                    0, "", {"ok": True, "tunnel_url": "https://same.trycloudflare.com"})), \
+                mock.patch.object(ct, "wait_endpoint", return_value={"ok": True}), \
+                mock.patch.object(ct, "save_state"), \
+                mock.patch.object(ct, "_save_opencode") as save_opencode:
+            ct.cmd_reconnect(type("Args", (), {})())
+        save_opencode.assert_not_called()
+
+    def test_cloudflared_rejects_dead_server_before_spawning(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.STATE_PATH = tmp / "server.json"
+        agent.CLOUDFLARED_BIN = tmp / "cloudflared"
+        agent.TUNNEL_LOG = tmp / "cloudflared.log"
+        cfg = {"port": 8090, "api_key": "k", "alias": "m"}
+        state = {"pid": 1, "config": cfg, "instance_id": "inst",
+                 "config_hash": agent.config_hash(cfg)}
+        agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+        with mock.patch.object(agent, "_local_server_ready", return_value=(False, "health=None")), \
+                mock.patch.object(agent, "ensure_cloudflared_bin") as ensure, \
+                mock.patch.object(agent.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(RuntimeError, "no esta sano|API key"):
+                agent.action_cloudflared({})
+        ensure.assert_not_called()
+        popen.assert_not_called()
+
+    def test_cloudflared_stops_new_tunnel_when_public_endpoint_invalid(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        agent.TUNNEL_LOG = tmp / "cloudflared.log"
+        agent.CLOUDFLARED_BIN = tmp / "cloudflared"
+        agent.CLOUDFLARED_BIN.write_bytes(b"x")
+        cfg = {"port": 8090, "api_key": "k", "alias": "m"}
+        state = {"pid": 1, "config": cfg, "instance_id": "inst",
+                 "config_hash": agent.config_hash(cfg),
+                 "cloudflared_pid": None, "tunnel_url": None}
+        agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+        proc = mock.Mock(pid=222)
+
+        def fake_popen(*args, **kwargs):
+            agent.TUNNEL_LOG.write_text(
+                "INF |  https://bad.trycloudflare.com  |\n", encoding="utf-8")
+            return proc
+
+        with mock.patch.object(agent, "_local_server_ready", return_value=(True, "")), \
+                mock.patch.object(agent, "ensure_cloudflared_bin",
+                                  return_value=agent.CLOUDFLARED_BIN), \
+                mock.patch.object(agent.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(agent, "start_log_pump"), \
+                mock.patch.object(agent, "reap_async"), \
+                mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "process_identity",
+                                  return_value={"starttime": "1", "cmdline": "cloudflared"}), \
+                mock.patch.object(agent, "_wait_url_works", return_value=False), \
+                mock.patch.object(agent, "terminate_pid",
+                                  return_value=agent.TERMINATE_STOPPED) as terminate:
+            with self.assertRaisesRegex(RuntimeError, "no valido|detiene"):
+                agent.action_cloudflared({})
+        terminate.assert_called_once()
+        self.assertEqual(terminate.call_args.args[:2], (222, "cloudflared"))
+        disk = json.loads(agent.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertIsNone(disk["cloudflared_pid"])
+        self.assertIsNone(disk["tunnel_url"])
+
+
 if __name__ == "__main__":
     unittest.main()

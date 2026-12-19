@@ -3673,10 +3673,12 @@ def _cmd_up_locked(args):
         emit("")
         try:
             _save_opencode(state, base_url=base_url, context=context, output=output, served_model_id=served_id)
+            state["configured"] = True
         except BaseException:
             _mark_up_failed(state)
             raise
     else:
+        state["configured"] = False
         emit("[--] Configuracion de OpenCode omitida (--no-configure).")
 
     state["updated_at"] = _utc_now()
@@ -3809,6 +3811,26 @@ def cmd_logs(args):
     return 0
 
 
+def _refresh_opencode_after_reconnect(state, base_url):
+    """Re-guarda OpenCode tras reconnect si cambio la URL del tunel."""
+    if state.get("configured") is not True:
+        return
+    context = _state_int(state.get("context"), 0) or 0
+    output = _state_int(state.get("output"), DEFAULT_OUTPUT) or DEFAULT_OUTPUT
+    try:
+        _save_opencode(
+            state,
+            base_url=base_url,
+            context=context,
+            output=output,
+            served_model_id=state.get("resolved_model_id") or state.get("alias"),
+        )
+    except Exception as exc:
+        raise ToolError(
+            f"El tunel se recupero en {base_url}, pero no se pudo actualizar OpenCode: {exc}. "
+            "Ejecuta `colab-t3 configure`.")
+
+
 def cmd_reconnect(args):
     with operation_lock():
         state = load_state()
@@ -3820,12 +3842,15 @@ def cmd_reconnect(args):
         if session not in get_sessions(colab):
             raise ToolError("La VM ya no está disponible.")
         model_id = state.get("resolved_model_id") or state.get("alias")
+        old_url = state.get("tunnel_url")
         if mode == "ssh":
             identity = ensure_ssh_identity(state.get("identity") or None)
             url, pid = open_ssh_tunnel(state, colab, session, Path(identity),
                 state["local_port"], state["remote_port"], state["api_key"], model_id)
             state.update(tunnel_url=url, tunnel_mode="ssh", tunnel_pid=pid, updated_at=_utc_now())
             save_state(state)
+            if old_url != url:
+                _refresh_opencode_after_reconnect(state, url)
             ok("Túnel SSH comprobado.")
             return 0
         rc, out, res = run_remote(
@@ -3854,6 +3879,8 @@ def cmd_reconnect(args):
                      updated_at=_utc_now())
         state.pop("tunnel_identity", None)
         save_state(state)
+        if old_url != base_url:
+            _refresh_opencode_after_reconnect(state, base_url)
         ok(f"Túnel Cloudflare comprobado: {base_url}")
         return 0
 
