@@ -281,17 +281,17 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
         with output_lock:
             chunks.append(text)
             total[0] += len(text)
-            while total[0] > STREAM_OUTPUT_LIMIT and len(chunks) > 1:
-                total[0] -= len(chunks.popleft())
-            while total[0] > STREAM_OUTPUT_LIMIT and chunks:
-                excess = total[0] - STREAM_OUTPUT_LIMIT
+            excess = total[0] - STREAM_OUTPUT_LIMIT
+            while excess > 0 and chunks:
                 head = chunks[0]
                 if len(head) <= excess:
+                    excess -= len(head)
                     total[0] -= len(head)
                     chunks.popleft()
                 else:
                     chunks[0] = head[excess:]
                     total[0] -= excess
+                    excess = 0
 
     hidden = tuple(hide_prefixes or ())
     pending = ""
