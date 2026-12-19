@@ -152,7 +152,7 @@ def connection_details(state, lang="en"):
         context, output = max(0, int(context)), max(0, int(output))
     except (TypeError, ValueError):
         context = output = 0
-    vision = bool(state.get("vision") or state.get("mmproj_file"))
+    vision = bool(state.get("vision_ok"))
     tools = bool(state.get("tools_ok"))
     if lang == "gl":
         label_ctx, label_out = "Contexto", "Saída máxima"

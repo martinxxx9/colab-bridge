@@ -157,7 +157,8 @@ def gpu_compute_capability(gpu_name="", compute_capability=None):
     return None
 
 
-def estimate_memory_gib(size_gib, kv_kib, context, backend_id="llamacpp", vision=False):
+def estimate_memory_gib(size_gib, kv_kib, context, backend_id="llamacpp", vision=False,
+                        projection_gib=0.0):
     """Pesos (parametros TOTALES tambien en MoE) + KV + runtime/margen."""
     size = float(size_gib or 0)
     if backend_id == "llamacpp":
@@ -166,8 +167,8 @@ def estimate_memory_gib(size_gib, kv_kib, context, backend_id="llamacpp", vision
         overhead = max(4.0, size * .07)   # CUDA graphs, kernels, MTP, vision
     else:
         overhead = max(3.0, size * .08)   # runtime vLLM + activaciones
-    kv = max(0, int(context or 0)) * max(0, int(kv_kib or 0)) / 1048576
-    return size + overhead + kv + (1.2 if vision else 0)
+    kv = max(0, float(context or 0)) * max(0, float(kv_kib or 0)) / 1048576
+    return size + overhead + kv + max(0.0, float(projection_gib or 0)) + (1.2 if vision else 0)
 
 
 def compatibility(backend_id, gpu_name="", vram_gib=0, compute_capability=None,

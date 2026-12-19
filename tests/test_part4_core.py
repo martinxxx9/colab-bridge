@@ -179,7 +179,7 @@ class AgentContractTests(unittest.TestCase):
 
     def test_gguf_context_is_capped_to_model_limit_in_auto_and_cli(self):
         params = {"format": "gguf", "model_file": "Qwen2.5-Coder-32B-Instruct-Q4_K_M.gguf",
-                  "context": 0, "context_limit": 32768}
+                  "size_gib": 20.0, "kv_kib": 128, "context": 0, "context_limit": 32768}
         gpu = {"name": "NVIDIA A100", "vram_mib": 81920}
         self.assertEqual(self.agent.resolve_context(params, gpu), 32768)
         self.assertEqual(self.agent.resolve_context(dict(params, context=131072), gpu), 32768)
@@ -192,6 +192,7 @@ class AgentContractTests(unittest.TestCase):
         opts = cli.resolve_up_options(args, {})
         self.assertEqual(opts["context_limit"], 32768)
         params2 = {"format": "gguf", "model_file": opts["model_file"],
+                   "size_gib": opts["size_gib"], "kv_kib": opts["kv_kib"],
                    "context": opts["context_requested"], "context_limit": opts["context_limit"]}
         self.assertEqual(self.agent.resolve_context(params2, gpu), 32768)
 
@@ -393,6 +394,7 @@ class AgentContractTests(unittest.TestCase):
             gpu = {"name": "NVIDIA A100", "vram_mib": 81920, "driver": "580", "compute_capability": "8.0"}
             params = {"action": "bootstrap", "format": "gguf", "repo": "org/model",
                       "model_file": "m.gguf", "mmproj_file": "", "alias": "alias",
+                      "size_gib": 10.0, "kv_kib": 128,
                       "context": 0, "context_limit": 32768, "output": 8192,
                       "port": 8090, "api_key": "k", "llama_tag": "b13335",
                       "temperature": 0.7, "top_p": 0.8, "top_k": 20,
@@ -457,6 +459,7 @@ class AgentContractTests(unittest.TestCase):
             gpu = {"name": "NVIDIA A100", "vram_mib": 81920, "driver": "580", "compute_capability": "8.0"}
             params = {"action": "bootstrap", "format": "gguf", "repo": "org/unknown-GGUF",
                       "model_file": "unknown.gguf", "mmproj_file": "", "alias": "alias",
+                      "size_gib": 10.0, "kv_kib": 128,
                       "context": 0, "output": 16384, "port": 8090, "api_key": "k",
                       "llama_tag": "b13335"}  # sin context_limit: externo desconocido
             proc = mock.Mock(pid=4444)

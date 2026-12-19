@@ -56,6 +56,8 @@ STATUS_PROPS_TIMEOUT = 4
 CLOUDFLARED_READY_TIMEOUT = 45
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
+MEMORY_UTILIZATION = 0.92
+CONTEXT_OPTIONS = (1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096)
 KNOWN_SECRETS: set[str] = set()
 
 # --- Multimotor (espejo de backends.py; test de paridad) ---------------------
@@ -624,48 +626,53 @@ else:
 """
 
 
-def _download_progress_bytes(folder):
-    """Bytes en destino y caches HF/Xet, deduplicando raices anidadas."""
-    raw_roots = [Path(folder)]
-    for var in ("HF_HOME", "HF_HUB_CACHE", "HF_XET_CACHE", "XDG_CACHE_HOME"):
-        value = os.environ.get(var)
-        if value:
-            raw_roots.append(Path(value))
-            if var == "XDG_CACHE_HOME":
-                raw_roots.append(Path(value) / "huggingface")
-    try:
-        raw_roots.append(Path.home() / ".cache" / "huggingface")
-    except Exception:
-        pass
-    raw_roots.append(Path("/root/.cache/huggingface"))
-    resolved = []
-    for root in raw_roots:
-        try:
-            p = root.resolve()
-        except Exception:
-            p = root
-        try:
-            if not p.is_dir():
-                continue
-        except OSError:
-            continue
-        if any(p == q or q in p.parents for q in resolved):
-            continue
-        resolved.append(p)
-    roots = []
-    for p in sorted(resolved, key=lambda item: len(str(item))):
-        # Un ancestro ya incluido cubre a sus descendientes.
-        if any(p == q or q in p.parents for q in roots):
-            continue
-        roots.append(p)
-    total = 0
-    for root in roots:
-        for dirpath, _dirnames, filenames in os.walk(root):
-            for name in filenames:
+def _download_progress_bytes(folder, files=None):
+    """Bytes de progreso de la descarga en curso.
+
+    Con `files` solo cuentan esos destinos finales, los `.incomplete` directos
+    y los temporales `*.incomplete` bajo `.cache/huggingface/download/**`
+    (huggingface_hub los nombra `<hash>.<etag>.incomplete` y solo renombra al
+    destino al completar). Nunca recorre las caches globales HF/Xet: escrituras
+    ajenas no deben simular progreso ni competir con la descarga.
+    """
+    root = Path(folder)
+    names = [str(name) for name in (files or ()) if name]
+    if names:
+        total = 0
+        for name in names:
+            for candidate in (root / name, root / (name + ".incomplete")):
                 try:
-                    total += os.path.getsize(os.path.join(dirpath, name))
+                    if candidate.is_file():
+                        total += candidate.stat().st_size
                 except OSError:
                     pass
+        download_cache = root / ".cache" / "huggingface" / "download"
+        try:
+            has_cache = download_cache.is_dir()
+        except OSError:
+            has_cache = False
+        if has_cache:
+            for dirpath, _dirnames, filenames in os.walk(download_cache):
+                for filename in filenames:
+                    if not filename.endswith(".incomplete"):
+                        continue
+                    try:
+                        total += os.path.getsize(os.path.join(dirpath, filename))
+                    except OSError:
+                        pass
+        return total
+    try:
+        if not root.is_dir():
+            return 0
+    except OSError:
+        return 0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                pass
     return total
 
 
@@ -741,18 +748,26 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
         last_change = started
         last_bytes = bytes_fn()
         last_report = started
+        last_sample = started
+        sample_interval = max(0.05, float(interval))
         failure = None
         while True:
             try:
-                proc.wait(timeout=min(0.25, max(0.05, interval)))
+                proc.wait(timeout=min(0.25, max(0.05, sample_interval)))
                 break
             except subprocess.TimeoutExpired:
                 pass
             now = time.monotonic()
-            current = bytes_fn()
-            if current != last_bytes:
-                last_bytes = current
-                last_change = now
+            current = last_bytes
+            if now - last_sample >= sample_interval:
+                last_sample = now
+                current = bytes_fn()
+                if current != last_bytes:
+                    last_bytes = current
+                    last_change = now
+                if progress is not None and now - last_report >= sample_interval:
+                    last_report = now
+                    progress(now, current, started)
             if now - started >= deadline_seconds:
                 failure = (f"La descarga de {label} supero el plazo maximo de "
                            f"{int(deadline_seconds)} s sin completarse.")
@@ -761,9 +776,6 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
                 failure = (f"La descarga de {label} esta estancada sin progreso durante "
                            f"{int(stall_timeout)} s.")
                 break
-            if progress is not None and now - last_report >= interval:
-                last_report = now
-                progress(now, current, started)
         if failure is not None:
             _terminate_process_tree(proc)
         drain_thread.join(timeout=2)
@@ -1317,12 +1329,44 @@ def parse_compute_capability(value, gpu_name=""):
     return None
 
 
-def estimate_memory_gib(size_gib, kv_kib, context, backend="llamacpp"):
+def estimate_memory_gib(size_gib, kv_kib, context, backend="llamacpp", projection_gib=0.0,
+                        kv_full_kib=0, kv_sliding_kib=0, kv_window=0):
     size = float(size_gib or 0)
     overhead = (max(2.4, size * .12) if backend == "llamacpp" else
                 max(4.0, size * .07) if backend == "vllm-mistral-fork" else
                 max(3.0, size * .08))
-    return size + overhead + max(0, int(context or 0)) * max(0, int(kv_kib or 0)) / 1048576
+    ctx = max(0, int(context or 0))
+    window = int(kv_window or 0)
+    sliding = max(0.0, float(kv_sliding_kib or 0))
+    if window and sliding:
+        full = max(0.0, float(kv_full_kib or 0))
+        kv_total_kib = full * ctx + sliding * min(ctx, window)
+        kv = kv_total_kib / 1048576
+    else:
+        kv = ctx * max(0, float(kv_kib or 0)) / 1048576
+    return size + overhead + kv + max(0.0, float(projection_gib or 0))
+
+
+def _estimate_for_params(params, context, backend=None, projection=None):
+    if backend is None:
+        backend = str(params.get("backend") or "llamacpp")
+    if projection is None:
+        projection = _projection_reserve(params) if backend == "llamacpp" else 0.0
+    return estimate_memory_gib(
+        params.get("size_gib"), params.get("kv_kib") or 128, context, backend, projection,
+        params.get("kv_full_kib") or 0, params.get("kv_sliding_kib") or 0,
+        params.get("kv_window") or 0)
+
+
+def _projection_reserve(params):
+    """Reserva de VRAM del mmproj; conservadora si el catalogo no trae tamano."""
+    if not params.get("mmproj_file"):
+        return 0.0
+    try:
+        value = float(params.get("projection_gib") or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    return value if value > 0 else 2.0
 
 
 def gpu_compatibility(params, gpu, context=0):
@@ -1339,13 +1383,13 @@ def gpu_compatibility(params, gpu, context=0):
     if vram and vram < BACKEND_MIN_VRAM_GIB.get(backend, 0):
         return "incompatible", "vram"
     size = float(params.get("size_gib") or 0)
+    projection = _projection_reserve(params) if backend == "llamacpp" else 0.0
     if vram and size:
-        needed = estimate_memory_gib(size, params.get("kv_kib") or 128, context, backend)
-        if needed > vram:
-            floor = estimate_memory_gib(size, params.get("kv_kib") or 128, 4096, backend)
-            return ("limited", "reduce-context") if floor <= vram else ("incompatible", "vram")
-        if needed > vram * .92:
-            return "limited", "tight-vram"
+        needed = _estimate_for_params(params, context, backend, projection)
+        budget = vram * MEMORY_UTILIZATION
+        if needed > budget:
+            floor = _estimate_for_params(params, 4096, backend, projection)
+            return ("limited", "reduce-context") if floor <= budget else ("incompatible", "vram")
     return "compatible", ""
 
 
@@ -1379,6 +1423,14 @@ def resolve_context(params, gpu):
         raise RuntimeError("context no valido.")
     if requested < 0:
         raise RuntimeError("context no puede ser negativo.")
+    size_gib = float(params.get("size_gib") or 0)
+    if size_gib <= 0:
+        raise RuntimeError(
+            "Tamano del modelo desconocido; indica --size-gib para calcular el "
+            "contexto sin riesgo de OOM.")
+    if vram_mib <= 0:
+        raise RuntimeError(
+            "VRAM de la GPU desconocida; no se puede calcular el contexto con seguridad.")
     if str(params.get("format") or "gguf") == "safetensors":
         # Gating ANTES de instalar/descargar: una GPU incompatible no debe
         # provocar la descarga de decenas de GB.
@@ -1386,39 +1438,40 @@ def resolve_context(params, gpu):
         if state == "incompatible":
             raise RuntimeError(incompatible_message(params, gpu, reason))
         limit = int(params.get("context_limit") or 32768)
-        ladder = [1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096]
-        options = ([requested] + [n for n in ladder if n < requested]) if requested else ladder
+        options = ([requested] + [n for n in CONTEXT_OPTIONS if n < requested]) if requested else list(CONTEXT_OPTIONS)
         for option in options:
-            if option <= limit and (not requested or option <= requested) and estimate_memory_gib(
-                    params.get("size_gib"), params.get("kv_kib") or 128,
-                    option, str(params.get("backend") or "vllm")) <= vram_mib / 1024 * .95:
-                if requested and option != requested:
-                    pass
-                log(f"Contexto Safetensors: {option} (limite {limit}, "
-                    f"VRAM {vram_mib / 1024:.1f} GiB, estimacion "
-                    f"{estimate_memory_gib(params.get('size_gib'), params.get('kv_kib') or 128, option, str(params.get('backend') or 'vllm')):.1f} GiB)")
-                return option
+            if option <= limit and (not requested or option <= requested):
+                needed = _estimate_for_params(params, option, str(params.get("backend") or "vllm"))
+                if needed <= vram_mib / 1024 * MEMORY_UTILIZATION:
+                    log(f"Contexto Safetensors: {option} (limite {limit}, "
+                        f"VRAM {vram_mib / 1024:.1f} GiB, estimacion {needed:.1f} GiB)")
+                    return option
         raise RuntimeError(incompatible_message(params, gpu, "vram"))
     limit = int(params.get("context_limit") or 0)
-    if requested > 0:
-        if limit and requested > limit:
-            log(f"Contexto solicitado {requested} supera el limite del modelo {limit}; se ajusta a {limit}.")
-            requested = limit
-        log(f"Contexto solicitado: {requested}")
-        return requested
-    if vram_mib >= 70000:
-        context = 131072
-    elif vram_mib >= 35000:
-        context = 32768
-    elif vram_mib >= 20000:
-        context = 16384
-    else:
-        context = 8192
-    if limit and context > limit:
-        log(f"Contexto automatico {context} supera el limite del modelo {limit}; se ajusta a {limit}.")
-        context = limit
-    log(f"Contexto automatico para {vram_mib / 1024:.1f} GiB de VRAM: {context}")
-    return context
+    effective_limit = limit if limit > 0 else 32768
+    if requested > 0 and requested > effective_limit:
+        log(f"Contexto solicitado {requested} supera el limite del modelo {effective_limit}; se ajusta a {effective_limit}.")
+        requested = effective_limit
+    projection = _projection_reserve(params)
+    if size_gib > 0 and vram_mib > 0:
+        # GGUF con la misma reserva 0.92 que el motor: peso + runtime + KV + mmproj.
+        budget = vram_mib / 1024 * MEMORY_UTILIZATION
+        options = ([requested] + [n for n in CONTEXT_OPTIONS if n < requested]
+                   if requested > 0 else list(CONTEXT_OPTIONS))
+        floor = _estimate_for_params(params, 4096, "llamacpp", projection)
+        if floor > budget:
+            raise RuntimeError(incompatible_message(params, gpu, "vram"))
+        for option in options:
+            if option > effective_limit:
+                continue
+            needed = _estimate_for_params(params, option, "llamacpp", projection)
+            if needed <= budget:
+                log(f"Contexto {'solicitado' if requested > 0 else 'automatico'} GGUF: {option} "
+                    f"(limite {effective_limit}, VRAM {vram_mib / 1024:.1f} GiB, "
+                    f"estimacion {needed:.1f} GiB)")
+                return option
+        raise RuntimeError(incompatible_message(params, gpu, "vram"))
+    raise RuntimeError("No se pudo calcular un contexto valido.")
 
 
 def resolve_output(requested_output, context):
@@ -1504,7 +1557,8 @@ def _extract_llama(tag_dir, archives):
     try:
         for archive, filename in archives:
             log(f"Extrayendo {filename}...")
-            run(["tar", "-xzf", str(archive), "-C", temp_dir], timeout=300)
+            with Heartbeat(f"Extrayendo {filename}"):
+                run(["tar", "-xzf", str(archive), "-C", temp_dir], timeout=1200)
         if find_llama_server(temp_dir) is None:
             raise RuntimeError("No se encontro llama-server tras extraer.")
         if tag_dir.exists() or tag_dir.is_symlink():
@@ -1560,7 +1614,8 @@ def ensure_llama(tag):
         archive_ok = False
         if archive.is_file() and not archive.is_symlink():
             try:
-                archive_ok = sha256_file(archive).lower() == expected_hash.lower()
+                with Heartbeat(f"Comprobando SHA-256 de {filename}"):
+                    archive_ok = sha256_file(archive).lower() == expected_hash.lower()
             except OSError:
                 archive_ok = False
         if not archive_ok:
@@ -1579,7 +1634,8 @@ def ensure_llama(tag):
                 raise RuntimeError(
                     f"No se pudo descargar {filename} del release {tag} de llama.cpp: {exc}"
                 )
-            actual_hash = sha256_file(archive).lower()
+            with Heartbeat(f"Comprobando SHA-256 de {filename}"):
+                actual_hash = sha256_file(archive).lower()
             if actual_hash != expected_hash.lower():
                 try:
                     archive.unlink()
@@ -1644,7 +1700,7 @@ def ensure_model(repo, filename):
                 return cached
     folder.mkdir(parents=True, exist_ok=True)
 
-    baseline_bytes = _download_progress_bytes(folder)
+    baseline_bytes = _download_progress_bytes(folder, [filename])
 
     def progress(now, current, started):
         log(f"TRANSFER_GIB={current / 1024**3:.2f}")
@@ -1659,8 +1715,8 @@ def ensure_model(repo, filename):
             payload["token"] = token
         _run_hf_download_worker(
             filename, payload,
-            lambda: max(0, _download_progress_bytes(folder) - baseline_bytes),
-            progress=progress, interval=2.0,
+            lambda: max(0, _download_progress_bytes(folder, [filename]) - baseline_bytes),
+            progress=progress, interval=3.0,
         )
         path = folder / filename
     else:
@@ -1723,46 +1779,57 @@ def safetensors_cached(folder, files, sizes=None, hashes=None):
     folder = Path(folder)
     files = [str(f) for f in files or []]
     sizes, hashes = _normalize_expected(files, sizes, hashes)
-    for index, filename in enumerate(files):
-        path = folder / filename
-        if not path.is_file():
-            return False
-        try:
-            actual = path.stat().st_size
-        except OSError:
-            return False
-        if actual <= 0:
-            return False
-        if sizes:
-            if actual != sizes[index]:
+    needs_hash = bool(hashes and any(hashes))
+    with (Heartbeat("Comprobando SHA-256 de Safetensors")
+          if needs_hash else contextlib.nullcontext()):
+        for index, filename in enumerate(files):
+            path = folder / filename
+            if not path.is_file():
                 return False
-        elif filename.lower().endswith(".safetensors") and actual < 1024 * 1024:
-            return False
-        if hashes and hashes[index]:
             try:
-                if _sha256_file(path) != hashes[index]:
-                    return False
+                actual = path.stat().st_size
             except OSError:
                 return False
+            if actual <= 0:
+                return False
+            if sizes:
+                if actual != sizes[index]:
+                    return False
+            elif filename.lower().endswith(".safetensors") and actual < 1024 * 1024:
+                return False
+            if needs_hash and hashes[index]:
+                try:
+                    if _sha256_file(path) != hashes[index]:
+                        return False
+                except OSError:
+                    return False
     return True
 
 
-def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, verified=False):
+def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, verified=False,
+                       cache_checked=False):
     """Descarga HF -> VM (nunca via PC local), con reanudacion y progreso.
 
     Solo los archivos necesarios (allow_patterns); si ya estan completos en
-    la VM o en Drive se reutilizan sin descargar duplicados.
+    la VM o en Drive se reutilizan sin descargar duplicados. Con
+    `cache_checked=True` el llamador ya verifico la cache (y su hash): no se
+    hashea dos veces seguidas antes de descargar.
     """
     repo = validate_repo(repo)
     files = validate_model_files(files)
     sizes, hashes = _normalize_expected(files, sizes, hashes)
     folder = MODELS / str(repo)
-    if verified and safetensors_cached(folder, files, sizes):
-        log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
-        return folder
-    if safetensors_cached(folder, files, sizes, hashes):
-        log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
-        return folder
+    if cache_checked:
+        if verified:
+            log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
+            return folder
+    else:
+        if verified and safetensors_cached(folder, files, sizes):
+            log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
+            return folder
+        if safetensors_cached(folder, files, sizes, hashes):
+            log(f"Reutilizando modelo Safetensors ya descargado: {repo}")
+            return folder
     hub = ensure_hf_hub()
     try:
         hub.utils.disable_progress_bars()
@@ -1773,10 +1840,15 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
     last = [0, 0.0]
 
     def downloaded_bytes():
-        try:
-            return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
-        except OSError:
-            return 0
+        total_done = 0
+        for name in files:
+            try:
+                path = folder / name
+                if path.is_file():
+                    total_done += path.stat().st_size
+            except OSError:
+                pass
+        return total_done
 
     def progress(now, done, started):
         speed = max(0.0, (done - last[0]) / max(1.0, now - last[1]))
@@ -1786,7 +1858,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
         log(f"Descargando {repo} en la VM: {done / 1024**3:.2f} GiB{percent} · "
             f"{speed / 1024**2:.1f} MiB/s · {int(now - started)} s")
 
-    baseline_bytes = _download_progress_bytes(folder)
+    baseline_bytes = _download_progress_bytes(folder, files)
     started_at = time.monotonic()
     last[1] = started_at
     log(f"Descargando {repo} directamente de Hugging Face a la VM "
@@ -1799,7 +1871,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
             payload["token"] = token
         _run_hf_download_worker(
             repo, payload,
-            lambda: max(0, _download_progress_bytes(folder) - baseline_bytes),
+            lambda: max(0, _download_progress_bytes(folder, files) - baseline_bytes),
             progress=progress, interval=5.0,
         )
     else:
@@ -2141,25 +2213,66 @@ def reasoning_parser_for(backend, architecture="", model_type="", requested="", 
 
 
 def tool_call_parser_for(architecture="", model_type="", repo=""):
-    text = f"{architecture} {model_type} {repo}".lower()
-    # qwen3_coder es solo para Qwen3-Coder; Qwen2.5-Coder usa formato hermes.
-    if "qwen3" in text and "coder" in text:
-        return "qwen3_coder"
+    """Parser de tool calls verificado por arquitectura/familia; '' si no consta.
+
+    No se asume hermes para todo lo desconocido: Gemma, Phi3/4, CommandR,
+    InternLM2, StarCoder2, Falcon, Mixtral o Llama-2 no usan ese formato.
+    """
+    arch = str(architecture or "").strip().lower()
+    kind = str(model_type or "").strip().lower()
+    text = f"{arch} {kind} {repo or ''}".strip().lower()
+    # DeepSeek-R1 (tambien distills) no usa el parser de tools de V3.
+    if "deepseek" in text and any(tag in text for tag in (
+            "deepseek-r1", "deepseek_r1", "deepseekr1", "-r1", "_r1", " r1", "reasoner")):
+        return ""
+    # Qwen: qwen3_coder es solo para Qwen3-Coder; Qwen2.5-Coder y Qwen normales usan hermes.
     if "qwen" in text:
+        if "qwen3" in text and "coder" in text:
+            return "qwen3_coder"
         return "hermes"
-    if "llama" in text:
-        return "llama3_json"
-    if "mixtral" in text or "mistral" in text or "pixtral" in text:
+    # Llama: version explicita; Llama-4 tiene parser propio y Llama 2/Vicuna/
+    # CodeLlama o un LlamaForCausalLM sin version no asumen llama3_json.
+    if "llama" in text or arch == "llamaforcausallm":
+        if any(tag in text for tag in ("llama-2", "llama2", "llama_2",
+                                       "llama-1", "llama1", "llama_1")):
+            return ""
+        if any(tag in text for tag in ("llama-4", "llama4", "llama_4")):
+            return "llama4_json"
+        if any(tag in text for tag in ("llama-3", "llama3", "llama_3")):
+            return "llama3_json"
+        return ""
+    # Mixtral antiguo no usa el formato mistral de tools.
+    if "mixtral" in text:
+        return ""
+    if "mistral" in text or "pixtral" in text:
+        # Mistral-7B v0.1/v0.2 no declaran tools; v0.3+ y modelos nuevos si.
+        if "pixtral" not in text and any(tag in text for tag in (
+                "v0.1", "v0.2", "v0_1", "v0_2")):
+            return ""
         return "mistral"
+    # DeepSeek V3.1/V3.2 usan su parser propio; V2/V3 base usan deepseek_v3.
     if "deepseek" in text:
-        return "deepseek_v3"
+        if any(tag in text for tag in ("deepseek-v3.1", "deepseek_v3.1", "deepseek_v31",
+                                       "deepseek-v3_1", "deepseekv31", "deepseek-v3.2",
+                                       "deepseek_v3.2", "deepseek_v32", "deepseekv32",
+                                       "deepseek-v3_2")):
+            return "deepseek_v31"
+        if arch in ("deepseekv2forcausallm", "deepseekv3forcausallm") or any(tag in text for tag in (
+                "deepseek-v2", "deepseek_v2", "deepseekv2",
+                "deepseek-v3", "deepseek_v3", "deepseekv3")):
+            return "deepseek_v3"
+        return ""
+    # GLM-4.5/4.6/4.7 usan glm45; GLM-4 antiguo y GLM-5 (sin verificar) no.
     if "glm" in text:
-        return "glm45"
+        if any(tag in text for tag in ("glm-4.5", "glm-4.6", "glm-4.7",
+                                       "glm4.5", "glm4.6", "glm4.7")):
+            return "glm45"
+        return ""
     if "granite" in text:
         return "granite"
     if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
         return "openai"
-    return "hermes"
+    return ""
 
 
 def _sampling_values(values):
@@ -2204,7 +2317,7 @@ def serve_command(backend, model, alias, port, api_key, context, *,
     base = ["vllm", "serve", str(model), "--host", "127.0.0.1",
             "--port", str(int(port)),
             "--served-model-name", alias,
-            "--gpu-memory-utilization", "0.92",
+            "--gpu-memory-utilization", str(MEMORY_UTILIZATION),
             "--max-model-len", str(int(context))]
     if backend == "vllm-mistral-fork":
         # El fork fijado no se ha probado en VM con --override-generation-config:
@@ -2227,8 +2340,14 @@ def serve_command(backend, model, alias, port, api_key, context, *,
         if override:
             base += ["--override-generation-config", json.dumps(override, separators=(",", ":"))]
         parser = reasoning_parser_for(backend, architecture, model_type, reasoning_parser, repo)
-        extra = ["--enable-auto-tool-choice",
-                 "--tool-call-parser", tool_call_parser_for(architecture, model_type, repo)]
+        extra = []
+        tool_parser = tool_call_parser_for(architecture, model_type, repo)
+        if tool_parser:
+            extra += ["--enable-auto-tool-choice", "--tool-call-parser", tool_parser]
+        else:
+            log(f"Aviso: sin tool-call-parser verificado para "
+                f"{architecture or model_type or repo or 'este modelo'}; "
+                "las herramientas quedan desactivadas.")
         if parser:
             extra += ["--reasoning-parser", parser]
         return base + extra
@@ -2314,6 +2433,10 @@ def expected_config(params, context):
         cfg["reasoning"] = True
         if params.get("reasoning_parser"):
             cfg["reasoning_parser"] = str(params["reasoning_parser"])
+    for key in ("kv_full_kib", "kv_sliding_kib", "kv_window"):
+        value = params.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0 and value:
+            cfg[key] = value
     for key, kind in (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float)):
         value = params.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -2473,6 +2596,41 @@ def validate_bootstrap_params(params):
     if raw_parser not in (None, ""):
         if not isinstance(raw_parser, str) or raw_parser not in REASONING_PARSERS:
             raise RuntimeError(f"Parser de razonamiento no permitido: {raw_parser!r}.")
+    for key in ("size_gib", "projection_gib", "download_gib"):
+        raw_value = params.get(key)
+        if raw_value in (None, ""):
+            continue
+        if isinstance(raw_value, bool):
+            raise RuntimeError(f"{key} no valido.")
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"{key} no valido.")
+        if not math.isfinite(value) or value < 0 or value > 10000:
+            raise RuntimeError(f"{key} fuera de rango (0-10000): {raw_value!r}.")
+    for key in ("kv_kib", "kv_full_kib", "kv_sliding_kib"):
+        raw_value = params.get(key)
+        if raw_value in (None, ""):
+            continue
+        if isinstance(raw_value, bool):
+            raise RuntimeError(f"{key} no valido.")
+        try:
+            value = int(raw_value)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"{key} no valido.")
+        if value < 0 or value > 65536:
+            raise RuntimeError(f"{key} fuera de rango (0-65536): {value}.")
+    raw_window = params.get("kv_window")
+    if raw_window not in (None, ""):
+        if isinstance(raw_window, bool):
+            raise RuntimeError("kv_window no valido.")
+        try:
+            window = int(raw_window)
+        except (TypeError, ValueError):
+            raise RuntimeError("kv_window no valido.")
+        if window < 0 or window > MAX_CONTEXT_TOKENS:
+            raise RuntimeError(
+                f"kv_window fuera de rango (0-{MAX_CONTEXT_TOKENS}): {window}.")
     _sampling_values(params)
     if fmt == "safetensors":
         validate_model_files(params.get("model_files") or [])
@@ -2553,6 +2711,7 @@ def bootstrap_result(state, served, context, output, reused):
         "api_key": cfg.get("api_key", ""),
         "instance_id": state.get("instance_id"),
         "config_hash": state.get("config_hash"),
+        "tools_supported": bool(state.get("tools_supported", True)),
     }
 
 
@@ -3113,7 +3272,7 @@ def action_bootstrap(params):
         model_path = ensure_safetensors(params["repo"], cfg.get("model_files") or [],
                                         params.get("download_gib"),
                                         model_sizes, model_hashes,
-                                        verified=model_cached)
+                                        verified=model_cached, cache_checked=True)
         tag_dir, env = WORK, engine_env()
         env["VLLM_API_KEY"] = api_key
         cmd = serve_command(backend, model_path, alias, port, api_key, context,
@@ -3164,6 +3323,11 @@ def action_bootstrap(params):
     )
     start_log_pump(proc, SERVER_LOG)
     reap_async(proc)
+    tools_supported = True
+    if backend == "vllm":
+        tools_supported = bool(tool_call_parser_for(
+            cfg.get("architecture", ""), str(params.get("model_type") or ""),
+            str(params.get("repo") or "")))
     try:
         pid_identity = process_identity(proc.pid)
         state = {
@@ -3171,6 +3335,7 @@ def action_bootstrap(params):
             "pid_identity": pid_identity,
             "ready": False,
             "config": cfg,
+            "tools_supported": tools_supported,
             "instance_id": secrets.token_hex(16),
             "config_hash": config_hash(cfg),
             "gpu": gpu["name"],
