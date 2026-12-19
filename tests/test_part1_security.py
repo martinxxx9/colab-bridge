@@ -245,6 +245,42 @@ class TestValidationAndLocks(unittest.TestCase):
         self.assertIn("b", doc["providers"])
         self.assertFalse((tmp / "opencode.jsonc.lock").exists())
 
+    def test_ssh_pid_identity_strict_and_stop_preserves_state_on_kill_failure(self):
+        info = {"name": "ssh.exe",
+                "cmdline": "ssh.exe -N ProxyCommand=... ssh --proxy-mode -s colab-bridge root@colab-runtime",
+                "starttime": "100"}
+        with mock.patch.object(ct, "pid_alive", return_value=True), \
+                mock.patch.object(ct, "_local_process_info", return_value=info):
+            self.assertTrue(ct._is_ssh_pid(111, session="colab-bridge",
+                                           expected={"starttime": "100"}))
+            self.assertFalse(ct._is_ssh_pid(111, session="otra", expected={"starttime": "100"}))
+            self.assertFalse(ct._is_ssh_pid(111, session="colab-bridge",
+                                            expected={"starttime": "999"}))
+        with mock.patch.object(ct, "pid_alive", return_value=True), \
+                mock.patch.object(ct, "_local_process_info",
+                                  return_value={"name": "ssh-agent.exe", "cmdline": "ssh colab-runtime --proxy-mode -s colab-bridge", "starttime": "100"}):
+            self.assertFalse(ct._is_ssh_pid(111, session="colab-bridge"))
+        state = {"tunnel_pid": 111, "tunnel_identity": {"starttime": "100"}}
+        with mock.patch.object(ct, "pid_alive", return_value=True), \
+                mock.patch.object(ct, "_is_ssh_pid", return_value=True), \
+                mock.patch.object(ct, "kill_process_tree", return_value=False), \
+                mock.patch.object(ct, "warn"):
+            self.assertFalse(ct.stop_local_tunnel(state, session="colab-bridge"))
+            self.assertEqual(state["tunnel_pid"], 111)
+        with mock.patch.object(ct, "pid_alive", return_value=True), \
+                mock.patch.object(ct, "_is_ssh_pid", return_value=True), \
+                mock.patch.object(ct, "kill_process_tree", return_value=True):
+            self.assertTrue(ct.stop_local_tunnel(state, session="colab-bridge"))
+            self.assertIsNone(state["tunnel_pid"])
+            self.assertNotIn("tunnel_identity", state)
+
+    def test_open_ssh_tunnel_refuses_unverified_healthy_endpoint(self):
+        state = {}
+        with mock.patch.object(ct, "check_endpoint", return_value={"ok": True}):
+            with self.assertRaisesRegex(ct.ToolError, "no es un tunel SSH verificable"):
+                ct.open_ssh_tunnel(state, Path("colab.exe"), "colab-bridge",
+                                   Path("key"), 18080, 8090, "key", "model")
+
     def test_replace_json_preserves_symlink(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         target = tmp / "real.json"
