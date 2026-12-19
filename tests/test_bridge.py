@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -88,7 +89,8 @@ class Features(unittest.TestCase):
             root = bridge.download(release)
             self.assertEqual((root / "Colab-Bridge.exe").read_bytes(),
                              b"fixture-Colab-Bridge.exe")
-            self.assertEqual(list(root.parent.iterdir()), [root])
+            self.assertEqual({p.name for p in root.parent.iterdir()},
+                             {"Colab-Bridge", bridge.STAGING_MARKER})
 
     def test_download_validates_size_limits_and_deadline(self):
         raw = package_bytes()
@@ -126,6 +128,7 @@ class Features(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
             home, root = Path(home), Path(root)
             extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0", manifest=True)
+            bridge._mark_staging(extracted.parent)
             # Falta runtime/pythonw.exe en una instalacion existente: no es valida.
             broken = write_install(root / "2.0.0" / "Colab-Bridge", "2.0.0", manifest=True)
             (broken / "runtime" / "pythonw.exe").unlink()
@@ -158,11 +161,16 @@ class Features(unittest.TestCase):
             stale = Path(root) / "2.0.0" / ".2.0.0-orphan"
             stale.mkdir(parents=True)
             (stale / "partial").write_bytes(b"x")
+            bridge._mark_staging(stale)
+            user_old = Path(root) / "2.0.0" / ".2.0.0-user"
+            user_old.mkdir(parents=True)
+            (user_old / "keep").write_bytes(b"keep")
             unrelated = Path(root) / "2.0.0" / ".no-tocar"
             unrelated.mkdir(parents=True)
             executable = bridge.install(release, root=Path(root))
             self.assertEqual(executable, Path(root) / "2.0.0" / "Colab-Bridge" / "Colab-Bridge.exe")
             self.assertFalse(stale.exists())
+            self.assertTrue(user_old.is_dir())
             self.assertTrue(unrelated.is_dir())
             self.assertTrue(executable.is_file())
             self.assertEqual(list(Path(home).iterdir()), [])
@@ -173,6 +181,7 @@ class Features(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
             home, root = Path(home), Path(root)
             extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0", manifest=True)
+            bridge._mark_staging(extracted.parent)
             for version, manifest in (("1.0.0", False), ("1.5.0", True)):
                 write_install(root / version / "Colab-Bridge", version, manifest=manifest)
             incomplete = root / "2.0.0" / "Colab-Bridge"
@@ -192,6 +201,7 @@ class Features(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
             home, root = Path(home), Path(root)
             extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0", manifest=True)
+            bridge._mark_staging(extracted.parent)
             with patch.object(bridge, "download", return_value=extracted), \
                     patch.object(bridge.shutil, "copytree", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
@@ -225,6 +235,47 @@ class Features(unittest.TestCase):
             self.assertTrue((root / "2.0.0").is_dir())
             self.assertFalse((root / "1.0.0").exists())
 
+    def test_cleanup_preserves_unrecognized_folders_and_user_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            write_install(root / "1.0.0" / "Colab-Bridge", "1.0.0")
+            (root / "1.0.0" / "notas.txt").write_text("usuario", encoding="utf-8")
+            (root / "1.2.0").mkdir()
+            (root / "1.2.0" / "mio.txt").write_text("usuario", encoding="utf-8")
+            write_install(root / "1.5.0" / "Colab-Bridge", "1.5.0")
+            bridge._cleanup_old_installs(root, "2.0.0", "1.5.0")
+            self.assertFalse((root / "1.0.0" / "Colab-Bridge").exists())
+            self.assertTrue((root / "1.0.0" / "notas.txt").is_file())
+            self.assertTrue((root / "1.2.0" / "mio.txt").is_file())
+            self.assertTrue((root / "1.5.0" / "Colab-Bridge" / "Colab-Bridge.exe").is_file())
+
+    def test_install_holds_mutex_during_cleanup_and_download(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
+            home, root = Path(home), Path(root)
+            extracted = write_install(home / "ColabBridge-test" / "Colab-Bridge", "2.0.0", manifest=True)
+            bridge._mark_staging(extracted.parent)
+            acquired, release = threading.Event(), threading.Event()
+
+            def holder():
+                with cli.file_lock(root / ".install.lock", timeout=1):
+                    acquired.set()
+                    release.wait(timeout=5)
+
+            thread = threading.Thread(target=holder)
+            thread.start()
+            try:
+                self.assertTrue(acquired.wait(timeout=2))
+                with patch.object(bridge, "INSTALL_LOCK_TIMEOUT", 0.1), \
+                        patch.object(bridge, "download", side_effect=AssertionError("no debe descargar")):
+                    with self.assertRaises(cli.ToolError):
+                        bridge.install({"tag_name": "v2.0.0"}, root=root)
+            finally:
+                release.set()
+                thread.join(timeout=5)
+            with patch.object(bridge, "download", return_value=extracted):
+                executable = bridge.install({"tag_name": "v2.0.0"}, root=root)
+            self.assertEqual(executable, root / "2.0.0" / "Colab-Bridge" / "Colab-Bridge.exe")
+
     def test_manifest_required_for_new_packages_but_legacy_install_ok(self):
         import shutil
         sandbox = Path(tempfile.mkdtemp(prefix="cb-legacy-"))
@@ -257,16 +308,27 @@ class Features(unittest.TestCase):
     def test_download_cleans_old_staging_and_checks_free_space(self):
         with tempfile.TemporaryDirectory() as home:
             home = Path(home)
-            old = home / "ColabBridge-old"
+            old = home / "ColabBridge-copia"
             old.mkdir()
-            (old / "partial").write_bytes(b"x")
+            (old / "notas.txt").write_bytes(b"usuario")
             os.utime(old, (1, 1))
+            legacy_own = home / "ColabBridge-old"
+            legacy_own.mkdir()
+            (legacy_own / "partial").write_bytes(b"x")
+            os.utime(legacy_own, (1, 1))
+            own_old = home / "ColabBridge-own-old"
+            own_old.mkdir()
+            (own_old / "partial").write_bytes(b"x")
+            bridge._mark_staging(own_old)
+            os.utime(own_old, (1, 1))
             fresh = home / "ColabBridge-fresh"
             fresh.mkdir()
-            (fresh / "partial").write_bytes(b"x")
+            bridge._mark_staging(fresh)
             with patch.object(Path, "home", return_value=home):
                 bridge._cleanup_download_staging()
-            self.assertFalse(old.exists())
+            self.assertEqual((old / "notas.txt").read_bytes(), b"usuario")
+            self.assertTrue(legacy_own.is_dir())
+            self.assertFalse(own_old.exists())
             self.assertTrue(fresh.is_dir())
         release = release_for(package_bytes())
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root, \
