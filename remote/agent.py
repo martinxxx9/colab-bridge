@@ -1424,6 +1424,52 @@ def tail_file_text(text, lines=10):
     return "\n".join(rows[-lines:])
 
 
+def _extract_llama(tag_dir, archives):
+    """Extrae siempre los archivos verificados en un directorio nuevo y lo reemplaza."""
+    tag_dir = Path(tag_dir)
+    parent = tag_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix=f".llama-{tag_dir.name}-", dir=str(parent)))
+    backup = None
+    try:
+        for archive, filename in archives:
+            log(f"Extrayendo {filename}...")
+            run(["tar", "-xzf", str(archive), "-C", temp_dir], timeout=300)
+        if find_llama_server(temp_dir) is None:
+            raise RuntimeError("No se encontro llama-server tras extraer.")
+        if tag_dir.exists() or tag_dir.is_symlink():
+            backup = parent / f"{tag_dir.name}.old-{secrets.token_hex(4)}"
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+            os.replace(str(tag_dir), str(backup))
+        try:
+            os.replace(str(temp_dir), str(tag_dir))
+        except BaseException:
+            if backup is not None and backup.exists() and not tag_dir.exists():
+                try:
+                    os.replace(str(backup), str(tag_dir))
+                    backup = None
+                except OSError:
+                    pass
+            raise
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+            backup = None
+        return tag_dir
+    finally:
+        if temp_dir.exists():
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        if backup is not None and backup.exists():
+            # Restaurar si algo fallo antes del reemplazo definitivo.
+            if not tag_dir.exists():
+                try:
+                    os.replace(str(backup), str(tag_dir))
+                except OSError:
+                    pass
+            else:
+                shutil.rmtree(backup, ignore_errors=True)
+
+
 def ensure_llama(tag):
     tag = str(tag or "b13335")
     if not SAFE_TAG_RE.fullmatch(tag):
@@ -1434,51 +1480,48 @@ def ensure_llama(tag):
             f"Release de llama.cpp no fijada: {tag!r}. Este cliente solo admite "
             "releases con SHA-256 conocido.")
     tag_dir = WORK / f"llama-{tag}"
-    server = find_llama_server(tag_dir)
-    # llama-server alone can be left behind when the CUDA download fails.
+    DOWNLOADS.mkdir(parents=True, exist_ok=True)
+    archives = []
     for filename, label in llama_assets(tag):
         expected_hash = hashes.get(filename)
         if not expected_hash:
             raise RuntimeError(f"Sin SHA-256 fijado para {filename}.")
-        complete = tag_dir / f".{filename}.complete"
-        if complete.is_file() and server is not None:
-            try:
-                marker_ok = complete.read_text(encoding="ascii").strip() == expected_hash.lower()
-            except OSError:
-                marker_ok = False
-            if marker_ok:
-                continue
-        complete.unlink(missing_ok=True)
-        DOWNLOADS.mkdir(parents=True, exist_ok=True)
-        tag_dir.mkdir(parents=True, exist_ok=True)
         archive = DOWNLOADS / filename
-        url = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{filename}"
-        log(f"Descargando {label} ({filename})...")
-        try:
-            with Heartbeat(f"Descargando {filename}"):
-                run(["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3",
-                     "--connect-timeout", "20", "-sS", "-o", archive, url],
-                    quiet=True, timeout=900)
-        except Exception as exc:
-            raise RuntimeError(
-                f"No se pudo descargar {filename} del release {tag} de llama.cpp: {exc}"
-            )
-        actual_hash = sha256_file(archive).lower()
-        if actual_hash != expected_hash.lower():
+        archive_ok = False
+        if archive.is_file() and not archive.is_symlink():
             try:
-                archive.unlink()
+                archive_ok = sha256_file(archive).lower() == expected_hash.lower()
+            except OSError:
+                archive_ok = False
+        if not archive_ok:
+            try:
+                archive.unlink(missing_ok=True)
             except OSError:
                 pass
-            raise RuntimeError(
-                f"SHA-256 no coincide para {filename}: esperado {expected_hash}, "
-                f"obtenido {actual_hash}.")
-        log(f"Extrayendo {filename}...")
-        run(["tar", "-xzf", archive, "-C", tag_dir], timeout=300)
-        try:
-            archive.unlink()
-        except OSError:
-            pass
-        complete.write_text(expected_hash.lower(), encoding="ascii")
+            url = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{filename}"
+            log(f"Descargando {label} ({filename})...")
+            try:
+                with Heartbeat(f"Descargando {filename}"):
+                    run(["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3",
+                         "--connect-timeout", "20", "-sS", "-o", archive, url],
+                        quiet=True, timeout=900)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"No se pudo descargar {filename} del release {tag} de llama.cpp: {exc}"
+                )
+            actual_hash = sha256_file(archive).lower()
+            if actual_hash != expected_hash.lower():
+                try:
+                    archive.unlink()
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"SHA-256 no coincide para {filename}: esperado {expected_hash}, "
+                    f"obtenido {actual_hash}.")
+        archives.append((archive, filename))
+    # Los binarios extraidos nunca se reutilizan sin re-extraer desde los
+    # archivos fijados por SHA-256 (un binario corrupto se repara siempre).
+    _extract_llama(tag_dir, archives)
     server = find_llama_server(tag_dir)
     if server is None:
         raise RuntimeError(f"No se encontro llama-server tras extraer el release {tag}.")
@@ -1738,7 +1781,16 @@ def mistral_fork_install_commands(workdir):
     ]
 
 
-def _git_clone_valid(target):
+def _is_build_artifact(path):
+    path = path.replace("\\", "/").strip().strip('"')
+    parts = [part for part in path.split("/") if part]
+    if any(part.endswith(".egg-info") or part in ("build", ".eggs", "__pycache__")
+           for part in parts):
+        return True
+    return path.endswith((".pyc", ".pyo"))
+
+
+def _git_clone_valid(target, allow_build_artifacts=False):
     target = Path(target)
     if not (target / ".git").is_dir():
         return False
@@ -1758,7 +1810,23 @@ def _git_clone_valid(target):
             return False
         clean = run(["git", "-C", str(target), "diff-index", "--quiet", "HEAD", "--"],
                     quiet=True, check=False, timeout=30)
-        return clean.returncode == 0
+        if clean.returncode != 0:
+            return False
+        status = run(["git", "-C", str(target), "status", "--porcelain",
+                      "--untracked-files=all"], quiet=True, check=False, timeout=30)
+        if status.returncode != 0:
+            return False
+        for line in (status.stdout or "").splitlines():
+            if not line.strip():
+                continue
+            code, path = line[:2], line[3:].strip() if len(line) > 3 else ""
+            if code != "??":
+                return False
+            # Un clon editable solo puede tener artefactos de build de pip;
+            # cualquier archivo untracked (codigo incluido) invalida el clon.
+            if not (allow_build_artifacts and _is_build_artifact(path)):
+                return False
+        return True
     except Exception:
         return False
 
@@ -1801,6 +1869,66 @@ def _vllm_version_status(timeout=30):
         return "unknown", ""
 
 
+def _vllm_package_roots():
+    roots = []
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("vllm")
+        if spec is not None:
+            for location in spec.submodule_search_locations or ():
+                path = Path(location)
+                if path.is_dir():
+                    roots.append(path)
+            if not roots and spec.origin:
+                path = Path(spec.origin).parent
+                if path.is_dir():
+                    roots.append(path)
+    except Exception:
+        pass
+    return roots
+
+
+def _vllm_content_digest(extra_roots=()):
+    """SHA-256 del arbol de codigo vLLM (ficheros clave, no solo el launcher)."""
+    roots = []
+    for root in list(extra_roots) + _vllm_package_roots():
+        path = Path(root)
+        if not path.is_dir():
+            continue
+        resolved = str(path.resolve())
+        if resolved not in roots:
+            roots.append(resolved)
+    digest = hashlib.sha256()
+    files = 0
+    for root in sorted(roots):
+        root_path = Path(root)
+        try:
+            entries = sorted(root_path.rglob("*"),
+                             key=lambda p: p.relative_to(root_path).as_posix())
+        except OSError:
+            return ""
+        for path in entries:
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(root_path)
+            if any(part in (".git", "__pycache__", "build") or part.endswith(".egg-info")
+                   for part in rel.parts):
+                continue
+            if path.suffix in (".pyc", ".pyo"):
+                continue
+            digest.update(rel.as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            try:
+                with path.open("rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+            except OSError:
+                return ""
+            digest.update(b"\0")
+            files += 1
+    return digest.hexdigest() if files else ""
+
+
 def _vllm_works():
     status, _ = _vllm_version_status(timeout=30)
     return status == "ok"
@@ -1817,23 +1945,29 @@ def ensure_vllm(backend):
             bin_hash = sha256_file(bin_path)
         except OSError:
             bin_hash = ""
-    if (bin_path and bin_hash and isinstance(marker_data, dict)
-            and marker_data.get("backend") == backend
-            and marker_data.get("vllm_bin_sha256") == bin_hash
-            and (backend != "vllm-mistral-fork"
-                 or marker_data.get("wheel_commit") == MISTRAL_FORK_WHEEL_COMMIT)
-            and (backend != "vllm"
-                 or marker_data.get("vllm_version") == VLLM_VERSION)):
+    target = WORK / "mistral5-vllm"
+    extra_roots = (target,) if backend == "vllm-mistral-fork" else ()
+    package_hash = _vllm_content_digest(extra_roots)
+    marker_ok = bool(
+        bin_path and bin_hash and isinstance(marker_data, dict)
+        and marker_data.get("backend") == backend
+        and marker_data.get("vllm_bin_sha256") == bin_hash
+        and marker_data.get("vllm_package_sha256") == package_hash
+        and (backend != "vllm-mistral-fork"
+             or marker_data.get("wheel_commit") == MISTRAL_FORK_WHEEL_COMMIT)
+        and (backend != "vllm"
+             or marker_data.get("vllm_version") == VLLM_VERSION))
+    if marker_ok and backend == "vllm-mistral-fork":
+        marker_ok = _git_clone_valid(target, allow_build_artifacts=True)
+    if marker_ok:
         status, current = _vllm_version_status(timeout=30)
         stored = marker_data.get("version_output")
         if status == "ok" and (not stored or stored == current):
             log(f"Motor {backend} ya instalado en la VM; se reutiliza.")
             return
-        if status == "timeout" or status == "unknown":
-            # Un timeout/fallo de ejecucion de --version no demuestra que la
-            # instalacion este rota; no reinstalar en bucle.
-            log(f"Aviso: `vllm --version` no respondio; se conserva {backend}.")
-            return
+        # Un timeout/error de `vllm --version` con marker valido no demuestra
+        # que el motor este sano: se reinstala en lugar de reutilizarlo.
+        log(f"Aviso: `vllm --version` devolvio {status}; se reinstala {backend}.")
     # Cualquier instalacion previa de otro backend comparte el binario `vllm`:
     # se invalidan todos los markers antes de reinstalar.
     for old_marker in Path(WORK).glob(".backend-*.json"):
@@ -1852,7 +1986,6 @@ def ensure_vllm(backend):
         commands = mistral_fork_install_commands(WORK)
         env = dict(os.environ, VLLM_USE_PRECOMPILED="1",
                    VLLM_PRECOMPILED_WHEEL_COMMIT=MISTRAL_FORK_WHEEL_COMMIT)
-        target = Path(commands[0][-1])
         if not _git_clone_valid(target):
             if target.is_dir():
                 shutil.rmtree(target, ignore_errors=True)
@@ -1894,12 +2027,14 @@ def ensure_vllm(backend):
     status, version_output = _vllm_version_status(timeout=120)
     if status not in ("ok", "unknown"):
         raise RuntimeError(f"La instalacion de {backend} no dejo un comando vllm funcional.")
+    installed_package = _vllm_content_digest(extra_roots)
     write_json(marker, {"backend": backend,
                         "version_output": version_output,
                         "wheel_commit": MISTRAL_FORK_WHEEL_COMMIT
                         if backend == "vllm-mistral-fork" else "",
                         "vllm_version": VLLM_VERSION if backend == "vllm" else "",
                         "vllm_bin_sha256": installed_hash,
+                        "vllm_package_sha256": installed_package,
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 

@@ -766,7 +766,9 @@ class TestRemoteAgentHardening(unittest.TestCase):
         binary.write_text("v1", encoding="utf-8")
         calls = []
         self.agent.run = lambda cmd, **kwargs: calls.append([str(c) for c in cmd])
-        with mock.patch.object(self.agent.shutil, "which", return_value=str(binary)):
+        with mock.patch.object(self.agent.shutil, "which", return_value=str(binary)), \
+                mock.patch.object(self.agent, "_vllm_content_digest", return_value="pkg"), \
+                mock.patch.object(self.agent, "_vllm_version_status", return_value=("ok", "0.35")):
             self.agent.ensure_vllm("vllm")
             self.assertEqual(len(calls), 1)
             self.agent.ensure_vllm("vllm")

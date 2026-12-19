@@ -439,11 +439,13 @@ class TestRemoteCaches(unittest.TestCase):
         marker = tmp / ".backend-vllm.json"
         marker.write_text(json.dumps({
             "backend": "vllm", "version_output": "0.9", "vllm_version": agent.VLLM_VERSION,
-            "vllm_bin_sha256": "hash", "wheel_commit": ""}), encoding="utf-8")
+            "vllm_bin_sha256": "hash", "vllm_package_sha256": "pkg-hash",
+            "wheel_commit": ""}), encoding="utf-8")
         def fake_run(cmd, **kwargs):
             raise AssertionError("no debe reinstalar")
         with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
                 mock.patch.object(agent, "sha256_file", return_value="hash"), \
+                mock.patch.object(agent, "_vllm_content_digest", return_value="pkg-hash"), \
                 mock.patch.object(agent, "run", side_effect=fake_run), \
                 mock.patch.object(agent, "_vllm_version_status", return_value=("ok", "0.9")) as version:
             agent.ensure_vllm("vllm")
@@ -452,20 +454,63 @@ class TestRemoteCaches(unittest.TestCase):
                 mock.patch.object(agent, "_vllm_version_status", return_value=("error", "")):
             self.assertFalse(agent._vllm_works())
 
-    def test_vllm_version_timeout_does_not_reinstall_loop(self):
+    def test_vllm_package_tamper_forces_reinstall(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        bin_file = self._fake_vllm_bin(tmp)
+        package_dir = tmp / "site" / "vllm"
+        package_dir.mkdir(parents=True)
+        (package_dir / "__init__.py").write_text("v1", encoding="utf-8")
+        marker = tmp / ".backend-vllm.json"
+        marker.write_text(json.dumps({
+            "backend": "vllm", "version_output": "0.9", "vllm_version": agent.VLLM_VERSION,
+            "vllm_bin_sha256": "hash",
+            "vllm_package_sha256": agent.VLLM_VERSION, "wheel_commit": ""}), encoding="utf-8")
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append([str(c) for c in cmd])
+            return subprocess.CompletedProcess(cmd, 0, "", None)
+        with mock.patch.object(agent, "_vllm_package_roots", return_value=[package_dir]), \
+                mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
+                mock.patch.object(agent, "sha256_file", return_value="hash"), \
+                mock.patch.object(agent, "run", side_effect=fake_run), \
+                mock.patch.object(agent, "_vllm_version_status",
+                                  side_effect=[("ok", "0.9"), ("ok", "0.9")]):
+            # Contenido correcto y version ok: reutiliza sin reinstalar.
+            marker.write_text(json.dumps({
+                "backend": "vllm", "version_output": "0.9", "vllm_version": agent.VLLM_VERSION,
+                "vllm_bin_sha256": "hash",
+                "vllm_package_sha256": agent._vllm_content_digest(), "wheel_commit": ""}),
+                encoding="utf-8")
+            agent.ensure_vllm("vllm")
+            self.assertEqual(calls, [])
+            # Manipular el paquete invalida el marker y reinstala.
+            (package_dir / "__init__.py").write_text("tampered", encoding="utf-8")
+            agent.ensure_vllm("vllm")
+        self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
+
+    def test_vllm_version_timeout_repairs_installation(self):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
         bin_file = self._fake_vllm_bin(tmp)
         (tmp / ".backend-vllm.json").write_text(json.dumps({
             "backend": "vllm", "vllm_version": agent.VLLM_VERSION,
-            "vllm_bin_sha256": "hash"}), encoding="utf-8")
+            "vllm_bin_sha256": "hash", "vllm_package_sha256": "pkg-hash"}),
+            encoding="utf-8")
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append([str(c) for c in cmd])
+            return subprocess.CompletedProcess(cmd, 0, "", None)
         with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
                 mock.patch.object(agent, "sha256_file", return_value="hash"), \
-                mock.patch.object(agent, "run", side_effect=AssertionError("no reinstalar")), \
-                mock.patch.object(agent, "_vllm_version_status", return_value=("timeout", "")) as version:
+                mock.patch.object(agent, "_vllm_content_digest", return_value="pkg-hash"), \
+                mock.patch.object(agent, "run", side_effect=fake_run), \
+                mock.patch.object(agent, "_vllm_version_status",
+                                  side_effect=[("timeout", ""), ("ok", "0.35")]):
             agent.ensure_vllm("vllm")
-        version.assert_called_once_with(timeout=30)
+        self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
 
     def test_vllm_other_backend_marker_cleared(self):
         agent = load_agent_module()
@@ -487,7 +532,7 @@ class TestRemoteCaches(unittest.TestCase):
         self.assertEqual(written["backend"], "vllm")
         self.assertEqual(written["version_output"], "vanilla 1.0")
 
-    def test_vllm_version_timeout_keeps_install(self):
+    def test_vllm_version_error_repairs_installation(self):
         agent = load_agent_module()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent.WORK = tmp
@@ -495,13 +540,20 @@ class TestRemoteCaches(unittest.TestCase):
         marker = tmp / ".backend-vllm.json"
         marker.write_text(json.dumps({
             "backend": "vllm", "vllm_version": agent.VLLM_VERSION,
-            "vllm_bin_sha256": "hash"}), encoding="utf-8")
+            "vllm_bin_sha256": "hash", "vllm_package_sha256": "pkg-hash"}),
+            encoding="utf-8")
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append([str(c) for c in cmd])
+            return subprocess.CompletedProcess(cmd, 0, "", None)
         with mock.patch.object(agent.shutil, "which", return_value=str(bin_file)), \
                 mock.patch.object(agent, "sha256_file", return_value="hash"), \
-                mock.patch.object(agent, "run", side_effect=AssertionError("no reinstalar")), \
-                mock.patch.object(agent, "_vllm_version_status", return_value=("timeout", "")) as version:
+                mock.patch.object(agent, "_vllm_content_digest", return_value="pkg-hash"), \
+                mock.patch.object(agent, "run", side_effect=fake_run), \
+                mock.patch.object(agent, "_vllm_version_status",
+                                  side_effect=[("error", ""), ("ok", "0.35")]):
             agent.ensure_vllm("vllm")
-        version.assert_called_once_with(timeout=30)
+        self.assertTrue(any("vllm==0.35.0" in cmd for cmd in calls), calls)
 
     def test_progress_bytes_dedupes_nested_roots(self):
         agent = load_agent_module()
@@ -587,6 +639,19 @@ class TestRemoteCaches(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "setup.py\n", None)
         with mock.patch.object(agent, "run", side_effect=wrong_commit):
             self.assertFalse(agent._git_clone_valid(tmp))
+        def with_untracked(text):
+            def fake(cmd, **kwargs):
+                if "status" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, text, None)
+                return ok_run(cmd, **kwargs)
+            return fake
+        with mock.patch.object(agent, "run", side_effect=with_untracked("?? evil.py\n")):
+            self.assertFalse(agent._git_clone_valid(tmp))
+            self.assertFalse(agent._git_clone_valid(tmp, allow_build_artifacts=True))
+        with mock.patch.object(agent, "run",
+                               side_effect=with_untracked("?? pkg.egg-info/PKG-INFO\n")):
+            self.assertFalse(agent._git_clone_valid(tmp))
+            self.assertTrue(agent._git_clone_valid(tmp, allow_build_artifacts=True))
 
 
 class TestReservationAndOrder(unittest.TestCase):

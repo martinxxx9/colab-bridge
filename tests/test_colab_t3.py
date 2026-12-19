@@ -471,6 +471,39 @@ class TestLifecycle(unittest.TestCase):
             llama, cuda = agent.llama_assets("test")
             self.assertEqual(downloads, [llama[0], cuda[0], cuda[0]])
 
+    def test_tampered_llama_binary_is_re_extracted_from_verified_archive(self):
+        agent = load_agent_module()
+        downloads = []
+        with tempfile.TemporaryDirectory() as tmp:
+            asset_dir = Path(tmp) / "assets"
+            asset_dir.mkdir()
+            hashes = {}
+            for filename, _label in agent.llama_assets("test"):
+                content = filename.encode("ascii")
+                (asset_dir / filename).write_bytes(content)
+                hashes[filename] = hashlib.sha256(content).hexdigest()
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "curl":
+                    archive = Path(cmd[-2])
+                    downloads.append(archive.name)
+                    archive.write_bytes((asset_dir / archive.name).read_bytes())
+                elif cmd[0] == "tar":
+                    (Path(cmd[-1]) / "llama-server").write_bytes(b"clean-binary")
+
+            agent.LLAMA_ASSET_SHA256["test"] = hashes
+            self.addCleanup(lambda: agent.LLAMA_ASSET_SHA256.pop("test", None))
+            agent.WORK = Path(tmp)
+            agent.DOWNLOADS = Path(tmp) / "downloads"
+            agent.run = fake_run
+            agent.validate_llama = mock.Mock()
+            server, tag_dir, _env = agent.ensure_llama("test")
+            self.assertEqual(server.read_bytes(), b"clean-binary")
+            server.write_bytes(b"tampered-binary")
+            server, _tag_dir, _env = agent.ensure_llama("test")
+            self.assertEqual(server.read_bytes(), b"clean-binary")
+            self.assertEqual(len(downloads), 2)  # archivos verificados reutilizados
+
     def test_restart_bypasses_reuse(self):
         agent = load_agent_module()
         params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
