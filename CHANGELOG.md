@@ -28,12 +28,12 @@ Catálogo de 2026 con Qwen3.5 9B/4B para T4 y Nemotron Labs Cascade 3.
 
 ## 1.5.2 — 2026-12-19
 
-Visión y vídeo de Muse Glimmer 1.5 (mmproj en el catálogo, pin de llama.cpp actualizado a b13489).
+Visión de Muse Glimmer 1.5 (mmproj en el catálogo, pin de llama.cpp actualizado a b13489).
 
 ### Visión
 
-- La entrada «Muse Glimmer 1.5 30B (Meta INT4)» del catálogo ahora incluye el proyector `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (1.55 GiB), habilitando visión y vídeo con llama.cpp ≥ b13489 (PR ggml-org/llama.cpp#35153).
-- El pin de llama.cpp se actualiza de b13335 a b13489, con SHA-256 verificados de los assets CUDA 12.8 x64.
+- La entrada «Muse Glimmer 1.5 30B (Meta INT4)» del catálogo ahora incluye el proyector `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (1.55 GiB), habilitando visión de imágenes con llama.cpp b13489 (PR ggml-org/llama.cpp#35153); el puente no ofrece ruta de vídeo.
+- El pin de llama.cpp se actualiza de b13335 a b13489, con SHA-256 verificados de los assets CUDA 12.8 x64; los modelos con mmproj (Glimmer) quedan ligados a b13489 en el cliente y el agente.
 - El smoke de visión funciona para Glimmer con el checkbox «Visión» marcado, degradando a texto con aviso si falla.
 
 ## 1.5.1 — 2026-12-19
@@ -53,15 +53,15 @@ Resumen de la auditoría 1.5.0 integrada en las PR #27 (parte 1), #28 (parte 2) 
 - No se reenvían el token HF ni el catálogo en redirects no confiables (cabeceras no redirigidas y opener que solo admite https en hosts esperados); el HEAD del catálogo sigue redirects controlados y codifica rutas UTF-8.
 - Las fichas muestran licencia y acceso gated; el token se redacta en salidas/logs y no se hereda en subprocesos (run_stream/run_capture, túnel SSH, taskkill, cloudflared).
 - Limpiezas protegidas (staging propio marcado, solo se borra lo marcado o reconocible) y mutex en `install()`; locks locales y remotos que no rompen locks con dueño vivo, con heartbeat remoto y deadlines por kind y del HEAD del catálogo.
-- Pins exactos de huggingface_hub/hf-xet, vLLM, fork Mistral y google-colab-cli; llama.cpp se re-extrae desde archivos verificados por SHA-256 y vLLM valida el árbol del paquete antes de reutilizarlo.
+- Pins exactos solo de las dependencias directas (huggingface_hub/hf-xet, vLLM, fork Mistral y google-colab-cli); llama.cpp se re-extrae desde archivos verificados por SHA-256 y vLLM valida el árbol del paquete antes de reutilizarlo.
 
 ### API, visión y rendimiento
 
-- La visión se respeta en Safetensors y degenera a texto con aviso honesto ante fallo, sin anunciar visión que no funciona.
-- El parser de tools solo se activa por arquitectura verificada.
-- Las descargas HF muuestrean cada 2-5 s solo en destino e incompletos (sin falso stall), con heartbeat en hash/extracción/login y sin hash duplicado.
+- La visión se respeta en Safetensors y degrada a texto con aviso honesto ante fallo, sin anunciar visión que no funciona.
+- El parser de tools solo se activa por arquitectura/model_type exactos verificados (el repositorio solo desempata versiones), sin heredar parser por substring.
+- Las descargas HF muestrean cada 2-5 s solo el progreso de destino e incompletos del archivo esperado, con crecimiento monótono; hay heartbeat durante hash/extracción y se verifica el hash tras la descarga y de nuevo en cada `up`.
 - Login con timeouts generosos (900 s) e idle watchdog (600 s).
-- Presupuesto único de VRAM (0.92) y derivación de contexto/KV para GGUF y vLLM.
+- Presupuesto de VRAM del 0.92 aplicado de forma coherente en estimaciones, compatibilidad y arranque de vLLM, y derivación de contexto/KV para GGUF y vLLM.
 
 ## 1.5.0 — 2026-12-19
 
