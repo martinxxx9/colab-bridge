@@ -566,7 +566,7 @@ class DownRecoveryTests(unittest.TestCase):
                 mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
                 mock.patch.object(ct, "run_stream", side_effect=[
                     (1, "session not found"),
-                    (0, ""),
+                    (0, "[colab] No active sessions found on server.\n"),
                 ]), \
                 mock.patch.object(ct, "stop_local_tunnel", return_value=True) as stop:
             rc = ct.cmd_down(args)
@@ -799,7 +799,7 @@ class ReconnectAndCloudflaredTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         save_opencode.assert_called_once()
 
-    def test_reconnect_same_cloudflared_url_does_not_rewrite_opencode(self):
+    def test_reconnect_same_cloudflared_url_rewrites_opencode_again(self):
         state = {
             "active": True, "api_key": "k", "session": "s", "alias": "m",
             "resolved_model_id": "m", "provider": "colab", "display_name": "M",
@@ -816,7 +816,9 @@ class ReconnectAndCloudflaredTests(unittest.TestCase):
                 mock.patch.object(ct, "save_state"), \
                 mock.patch.object(ct, "_save_opencode") as save_opencode:
             ct.cmd_reconnect(type("Args", (), {})())
-        save_opencode.assert_not_called()
+        save_opencode.assert_called_once_with(
+            state, base_url="https://same.trycloudflare.com/v1",
+            context=4096, output=2048, served_model_id="m")
 
     def test_wait_url_works_bounds_total_time_to_deadline(self):
         agent = load_agent_module()

@@ -3237,13 +3237,16 @@ class Studio(QWidget):
                 self.cost.setText(usage + " · " + self.t("account estimate", "estimación de la cuenta"))
             else:
                 self.cost.setText(self.t("Usage unavailable", "Consumo no disponible"))
+            online = data.get("online")
             if status_ok is True:
-                if info.get("server_running") is False:
+                # El endpoint respondiendo manda: un status contradictorio no
+                # debe alertar de servidor caido con el servidor conectado.
+                if info.get("server_running") is True or online is True:
+                    self._clear_server_down_state()
+                elif info.get("server_running") is False:
                     self.server_down_streak += 1
                     if self.server_down_streak >= STATUS_FAILURE_THRESHOLD:
                         self._show_server_down(info)
-                elif info.get("server_running") is True:
-                    self._clear_server_down_state()
                 else:
                     self.server_down_streak = 0
             if "online" in data:
