@@ -3,13 +3,14 @@
     colab exec -s SESION --timeout 0 -f <archivo>
 
 El orquestador local antepone una linea `PARAMS = json.loads(...)`. Acciones:
-bootstrap, cloudflared, status, logs y stop.
+bootstrap, cloudflared, status, logs, stop, secure_hf_token y cleanup_hf_token.
 
 Solo usa la biblioteca estandar; instala `huggingface_hub[hf_xet]` si falta.
 Los motores Safetensors (vLLM / fork Mistral) se instalan solo en esta VM y
 solo cuando el modelo elegido los necesita. Nunca trust_remote_code.
 """
 
+import base64
 import contextlib
 import codecs
 import hashlib
@@ -23,6 +24,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -46,6 +48,8 @@ API_KEY_FILE = WORK / ".api-key"
 _DEFAULT_API_KEY_FILE = API_KEY_FILE
 AGENT_LOCK = WORK / ".agent.lock"
 HF_TOKEN_FILE = Path("/content/.colab-t3-hf-token")
+HF_TOKEN_NAME_RE = re.compile(
+    r"/content/\.colab-t3-hf-token\.[0-9a-f]{32}")
 RESULT_PREFIX = "COLAT3_RESULT="
 HF_STALL_TIMEOUT = 300.0
 HF_DOWNLOAD_DEADLINE = 6 * 3600.0
@@ -79,6 +83,10 @@ HF_XET_VERSION = "1.8.2"
 SETUPTOOLS_VERSION = "80.9.0"
 SETUPTOOLS_RUST_VERSION = "1.13.0"
 MISTRAL_COMMON_VERSION = "2.0.0rc1"
+# Pins directos comprobados al reutilizar/instalar. Residual declarado: las
+# dependencias transitivas de pip y la wheel precompilada del fork (fijada por
+# commit, sin SHA-256) no llevan --require-hashes porque deben validarse antes
+# en una VM real.
 HF_HUB_PINS = (f"huggingface_hub[hf_xet]=={HF_HUB_VERSION}",
                f"hf-xet=={HF_XET_VERSION}")
 VLLM_PINS = (f"vllm=={VLLM_VERSION}", f"torch=={TORCH_VERSION}",
@@ -101,8 +109,10 @@ SAFE_REPO_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 SAFE_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SAFE_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+SAFE_MODEL_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 MAX_CONTEXT_TOKENS = 1048576
 MAX_OUTPUT_TOKENS = 1048576
+MAX_LOAD_TIMEOUT = 86400
 BACKEND_FORMATS = {
     "llamacpp": "gguf",
     "vllm": "safetensors",
@@ -140,6 +150,15 @@ LLAMA_ASSET_SHA256 = {
             "9d438ae3f734860ef512a60695941c4094c5822a3f393c43c159011cd8bf67d6",
     },
 }
+# El proyector mmproj nuevo (p. ej. muse-glimmer-1.5) necesita >= b13489.
+MIN_MMPROJ_LLAMA_TAG = "b13489"
+
+
+def _llama_tag_supports_mmproj(tag):
+    def number(value):
+        match = re.fullmatch(r"b(\d+)", str(value or ""))
+        return int(match.group(1)) if match else -1
+    return number(tag) >= number(MIN_MMPROJ_LLAMA_TAG)
 
 # Debe fijarse antes de importar huggingface_hub para que no llene la salida de
 # `colab exec` con barras de progreso (miles de lineas con \r).
@@ -178,11 +197,28 @@ def set_hf_download_token(value):
     return token
 
 
+def _valid_hf_token_path(value):
+    if not isinstance(value, str):
+        return False
+    return value == str(HF_TOKEN_FILE) or bool(HF_TOKEN_NAME_RE.fullmatch(value))
+
+
 def _consume_hf_token_file(path=None):
     """Lee y borra el archivo temporal subido por `colab upload`."""
     path = Path(path or HF_TOKEN_FILE)
     if path.is_symlink() or not path.is_file():
         raise RuntimeError("No se encontro el archivo temporal del token HF en la VM.")
+    if os.name != "nt":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError as exc:
+            raise RuntimeError("No se pudo comprobar el archivo temporal del token HF en la VM.") from exc
+        if mode != 0o600:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise RuntimeError("El archivo temporal del token HF debe tener permisos 0600.")
     try:
         raw = path.read_text(encoding="utf-8")[:1024].strip()
     except OSError as exc:
@@ -194,6 +230,47 @@ def _consume_hf_token_file(path=None):
             path.unlink()
         except OSError:
             pass
+
+
+def action_secure_hf_token(params):
+    """Fija permisos 0600 al archivo unico subido, sin leer ni exponer el secreto."""
+    token_path = params.get("hf_token_file")
+    if not isinstance(token_path, str) or not HF_TOKEN_NAME_RE.fullmatch(token_path):
+        raise RuntimeError("Ruta de token HF no permitida.")
+    path = Path(token_path)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("No se encontro el archivo temporal del token HF en la VM.")
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        raise RuntimeError("No se pudieron fijar permisos 0600 al token HF en la VM.") from exc
+    if os.name != "nt":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError as exc:
+            raise RuntimeError("No se pudo comprobar el archivo temporal del token HF en la VM.") from exc
+        if mode != 0o600:
+            raise RuntimeError("El archivo temporal del token HF debe tener permisos 0600.")
+    return {"action": "secure_hf_token", "secured": True}
+
+
+def action_cleanup_hf_token(params):
+    """Borra solo el archivo unico de esta subida si el `up` aborto."""
+    token_path = params.get("hf_token_file")
+    if token_path in (None, ""):
+        return {"action": "cleanup_hf_token", "removed": False}
+    if not isinstance(token_path, str) or not HF_TOKEN_NAME_RE.fullmatch(token_path):
+        raise RuntimeError("Ruta de token HF no permitida.")
+    removed = False
+    try:
+        path = Path(token_path)
+        if path.exists() and not path.is_symlink():
+            path.unlink()
+            removed = True
+    except OSError as exc:
+        return {"action": "cleanup_hf_token", "removed": False,
+                "error": redact(str(exc))}
+    return {"action": "cleanup_hf_token", "removed": removed}
 
 
 def _hf_download_token():
@@ -215,8 +292,10 @@ def redact(text, secrets=()):
         if secret:
             out = out.replace(str(secret), "***")
     out = re.sub(r"hf_[A-Za-z0-9]{8,}", "***", out)
-    return re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
-                  r"\1***", out)
+    out = re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
+                 r"\1***", out)
+    return re.sub(r"https?://[a-z0-9-]+\.trycloudflare\.com(?::\d+)?(?:/[^\s\"'<>]*)?",
+                  "***", out, flags=re.I)
 
 
 def log(message=""):
@@ -327,6 +406,11 @@ def _lock_run_id(raw):
     return parts[4] if len(parts) >= 5 else ""
 
 
+def _lock_owner_start(raw):
+    parts = str(raw or "").split(":")
+    return parts[5] if len(parts) >= 6 and parts[5] else None
+
+
 def _lock_snapshot(path):
     try:
         raw = Path(path).read_text(encoding="ascii", errors="ignore").strip()
@@ -358,9 +442,14 @@ def _lock_is_stale(path):
     if snapshot is None:
         return False
     raw, pid, created = snapshot
+    owner_start = _lock_owner_start(raw)
     if pid is None:
         return bool(raw) or (created is not None and time.time() - created > 5)
     if pid == os.getpid():
+        if owner_start:
+            current_start = _proc_starttime(os.getpid())
+            if current_start is not None and str(current_start) != owner_start:
+                return True
         run_id = _lock_run_id(raw)
         if run_id == LOCK_RUN_ID:
             with _ACTIVE_LOCK_GUARD:
@@ -374,7 +463,7 @@ def _lock_is_stale(path):
             return True
         # Token legado sin run_id: si nacio hace demasiado, caducado.
         return not run_id and created is not None and now - created > LOCK_HEARTBEAT_STALE
-    if pid_alive(pid):
+    if pid_alive(pid, owner_start):
         return False
     return True
 
@@ -466,8 +555,9 @@ def file_lock(path, timeout=5.0):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    owner_start = _proc_starttime(os.getpid()) or ""
     token = (f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:"
-             f"{time.time():.6f}:{LOCK_RUN_ID}")
+             f"{time.time():.6f}:{LOCK_RUN_ID}:{owner_start}")
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -559,10 +649,64 @@ def tail_file(path, lines=40):
     return "\n".join(text.splitlines()[-lines:])
 
 
+def _ensure_private_file(path, mode=0o600):
+    """POSIX: ajusta permisos de un archivo regular sin seguir symlinks."""
+    if os.name == "nt":
+        return True
+    path = Path(path)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if stat.S_IMODE(info.st_mode) != mode:
+            os.fchmod(fd, mode)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _open_private_log(path):
+    """Crea/trunca un log 0600 sin seguir symlinks."""
+    path = Path(path)
+    if path.is_symlink():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    if os.name != "nt":
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+    return os.fdopen(fd, "wb")
+
+
 def prepare_log(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb"):
+    backup = Path(str(path) + ".1")
+    try:
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+            os.replace(str(path), str(backup))
+            _ensure_private_file(backup, 0o600)
+    except OSError:
+        pass
+    with _open_private_log(path):
         pass
     return path
 
@@ -571,10 +715,14 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
     """Lee la salida del hijo y la escribe en un log acotado con rotacion propia.
 
     Al ser este hilo el unico escritor del archivo, la rotacion no compite con
-    el proceso servidor (que escribe en su pipe, no en el log).
+    el proceso servidor (que escribe en su pipe, no en el log). Los logs se
+    crean con permisos 0600.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    def open_current():
+        return _open_private_log(path)
 
     def pump():
         stream = getattr(proc, "stdout", None)
@@ -582,7 +730,7 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
         size = 0
         try:
             try:
-                current = open(path, "wb")
+                current = open_current()
             except OSError:
                 current = None
             while stream is not None:
@@ -608,9 +756,10 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
                         backup = Path(str(path) + ".1")
                         try:
                             os.replace(str(path), str(backup))
+                            _ensure_private_file(backup, 0o600)
                         except OSError:
                             pass
-                        current = open(path, "wb")
+                        current = open_current()
                         size = 0
                     except OSError:
                         current = None
@@ -678,40 +827,80 @@ else:
 """
 
 
-def _download_progress_bytes(folder, files=None):
+def _hf_short_hash(metadata_name):
+    """Prefijo que usa huggingface_hub en local_dir para los .incomplete."""
+    return base64.urlsafe_b64encode(
+        hashlib.sha1(metadata_name.encode("utf-8")).digest()).decode("ascii")
+
+
+def _download_progress_bytes(folder, files=None, include_incomplete=True):
     """Bytes de progreso de la descarga en curso.
 
-    Con `files` solo cuentan esos destinos finales, los `.incomplete` directos
-    y los temporales `*.incomplete` bajo `.cache/huggingface/download/**`
-    (huggingface_hub los nombra `<hash>.<etag>.incomplete` y solo renombra al
-    destino al completar). Nunca recorre las caches globales HF/Xet: escrituras
-    ajenas no deben simular progreso ni competir con la descarga.
+    Con `files` solo cuentan esos destinos finales y los `.incomplete` que
+    corresponden a cada archivo esperado: por nombre (`<archivo>.incomplete`
+    o `<archivo>.*.incomplete`) o por el prefijo hash que huggingface_hub
+    deriva del `<archivo>.metadata` (`<hash>.<etag>[.<uuid>].incomplete`).
+    Los incompletos ajenos (otros archivos o descargas anteriores) se ignoran.
+    Si hay varios `.incomplete` del mismo archivo (restos de otro etag), solo
+    cuenta el modificado mas recientemente, que es la descarga activa. Por
+    archivo se cuenta el mayor de destino e incompleto, nunca su suma, para no
+    inflar el progreso. Con `include_incomplete=False` solo se miden destinos
+    finales (se usa para lineas base). Nunca se recorre la cache global HF/Xet.
     """
     root = Path(folder)
     names = [str(name) for name in (files or ()) if name]
     if names:
-        total = 0
-        for name in names:
-            for candidate in (root / name, root / (name + ".incomplete")):
+        cache_root = root / ".cache" / "huggingface" / "download"
+        scanned = {}
+
+        def cache_incompletes(directory):
+            if directory not in scanned:
+                items = []
                 try:
-                    if candidate.is_file():
-                        total += candidate.stat().st_size
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            if not entry.name.endswith(".incomplete"):
+                                continue
+                            try:
+                                if entry.is_file():
+                                    info = entry.stat()
+                                    items.append((entry.name, info.st_size,
+                                                  info.st_mtime_ns))
+                            except OSError:
+                                pass
                 except OSError:
                     pass
-        download_cache = root / ".cache" / "huggingface" / "download"
-        try:
-            has_cache = download_cache.is_dir()
-        except OSError:
-            has_cache = False
-        if has_cache:
-            for dirpath, _dirnames, filenames in os.walk(download_cache):
-                for filename in filenames:
-                    if not filename.endswith(".incomplete"):
-                        continue
-                    try:
-                        total += os.path.getsize(os.path.join(dirpath, filename))
-                    except OSError:
-                        pass
+                scanned[directory] = items
+            return scanned[directory]
+
+        def file_info(path):
+            try:
+                info = path.stat()
+                return info.st_size, info.st_mtime_ns
+            except OSError:
+                return 0, 0
+
+        total = 0
+        for name in names:
+            rel = Path(name)
+            base = rel.name
+            short = _hf_short_hash(base + ".metadata")
+            best = file_info(root / name)[0]
+            if include_incomplete:
+                candidates = []
+                direct = root / (name + ".incomplete")
+                size, mtime = file_info(direct)
+                if size > 0:
+                    candidates.append((size, mtime))
+                for filename, size, mtime in cache_incompletes(cache_root / rel.parent):
+                    if filename.startswith(short + ".") or filename.startswith(base + "."):
+                        candidates.append((size, mtime))
+                if candidates:
+                    # El incompleto activo es el de mtime mas reciente; un resto
+                    # viejo (otro etag) de mayor tamano no debe taparlo.
+                    active = max(candidates, key=lambda item: item[1])
+                    best = max(best, active[0])
+            total += best
         return total
     try:
         if not root.is_dir():
@@ -810,16 +999,17 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
             except subprocess.TimeoutExpired:
                 pass
             now = time.monotonic()
-            current = last_bytes
             if now - last_sample >= sample_interval:
                 last_sample = now
-                current = bytes_fn()
-                if current != last_bytes:
-                    last_bytes = current
+                sampled = bytes_fn()
+                # Solo el crecimiento cuenta como progreso: un retroceso o una
+                # escritura ajena no resetea el stall ni hace bajar el contador.
+                if sampled > last_bytes:
+                    last_bytes = sampled
                     last_change = now
                 if progress is not None and now - last_report >= sample_interval:
                     last_report = now
-                    progress(now, current, started)
+                    progress(now, last_bytes, started)
             if now - started >= deadline_seconds:
                 failure = (f"La descarga de {label} supero el plazo maximo de "
                            f"{int(deadline_seconds)} s sin completarse.")
@@ -1372,7 +1562,7 @@ def served_context(port, api_key, fallback, timeout=8):
     return fallback if value is None else value
 
 
-def pid_alive(pid):
+def pid_alive(pid, starttime=None):
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -1391,6 +1581,10 @@ def pid_alive(pid):
             if state_char == "Z":
                 return False
         except (OSError, IndexError):
+            return False
+    if starttime:
+        current = _proc_starttime(pid)
+        if current is not None and str(current) != str(starttime):
             return False
     return True
 
@@ -1967,22 +2161,70 @@ def ensure_llama(tag):
 # GGUF (Hugging Face Hub)
 # ---------------------------------------------------------------------------
 
-def ensure_hf_hub():
+def _installed_dist_version(name):
+    try:
+        from importlib import metadata
+        return str(metadata.version(name))
+    except Exception:
+        return ""
+
+
+def _hf_hub_usable():
+    """Devuelve (modulo, motivo). Solo acepta las versiones fijadas."""
     try:
         import huggingface_hub
         import hf_xet  # noqa: F401
-        if hasattr(huggingface_hub, "hf_hub_download"):
-            return huggingface_hub
+    except Exception as exc:
+        return None, "no importable: " + exc.__class__.__name__
+    if not hasattr(huggingface_hub, "hf_hub_download"):
+        return None, "huggingface_hub sin hf_hub_download"
+    hub_version = (_installed_dist_version("huggingface_hub")
+                   or str(getattr(huggingface_hub, "__version__", "") or ""))
+    xet_version = (_installed_dist_version("hf-xet")
+                   or str(getattr(hf_xet, "__version__", "") or ""))
+    if hub_version != HF_HUB_VERSION:
+        return None, (f"huggingface_hub {hub_version or 'desconocida'} "
+                      f"!= {HF_HUB_VERSION}")
+    if xet_version != HF_XET_VERSION:
+        return None, f"hf-xet {xet_version or 'desconocida'} != {HF_XET_VERSION}"
+    return huggingface_hub, ""
+
+
+def _reimport_if_real(name, importlib):
+    """Recarga un paquete real tras pip; deja intactos modulos simulados en tests."""
+    loaded = sys.modules.get(name)
+    if loaded is not None and getattr(loaded, "__spec__", None) is None:
+        return
+    for module_name in list(sys.modules):
+        if module_name == name or module_name.startswith(name + "."):
+            sys.modules.pop(module_name, None)
+    try:
+        importlib.import_module(name)
     except Exception:
         pass
-    log("Instalando huggingface_hub[hf_xet] (para descargar el GGUF)...")
+
+
+def ensure_hf_hub():
+    hub, reason = _hf_hub_usable()
+    if hub is not None:
+        return hub
+    if reason and not reason.startswith("no importable"):
+        log(f"huggingface_hub fuera del pin fijado ({reason}); se reinstala...")
+    else:
+        log("Instalando huggingface_hub[hf_xet] (para descargar el GGUF)...")
     with Heartbeat("Instalando huggingface_hub"):
         run([sys.executable, "-m", "pip", "install", "-q",
              "--disable-pip-version-check", *HF_HUB_PINS], timeout=600)
     import importlib
     importlib.invalidate_caches()
-    import huggingface_hub
-    return huggingface_hub
+    _reimport_if_real("hf_xet", importlib)
+    _reimport_if_real("huggingface_hub", importlib)
+    hub, reason = _hf_hub_usable()
+    if hub is None:
+        raise RuntimeError(
+            "No se pudo dejar huggingface_hub en los pins fijados "
+            f"(huggingface_hub=={HF_HUB_VERSION}, hf-xet=={HF_XET_VERSION}): {reason}.")
+    return hub
 
 
 def _models_in_drive():
@@ -2101,7 +2343,7 @@ def ensure_model(repo, filename, expected_size=None, expected_hash=None):
             pass
     folder.mkdir(parents=True, exist_ok=True)
 
-    baseline_bytes = _download_progress_bytes(folder, [filename])
+    baseline_bytes = _download_progress_bytes(folder, [filename], include_incomplete=False)
 
     def progress(now, current, started):
         log(f"TRANSFER_GIB={current / 1024**3:.2f}")
@@ -2276,7 +2518,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
         log(f"Descargando {repo} en la VM: {done / 1024**3:.2f} GiB{percent} · "
             f"{speed / 1024**2:.1f} MiB/s · {int(now - started)} s")
 
-    baseline_bytes = _download_progress_bytes(folder, files)
+    baseline_bytes = _download_progress_bytes(folder, files, include_incomplete=False)
     started_at = time.monotonic()
     last[1] = started_at
     log(f"Descargando {repo} directamente de Hugging Face a la VM "
@@ -2598,98 +2840,228 @@ def ensure_vllm(backend):
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
-def reasoning_parser_for(backend, architecture="", model_type="", requested="", repo=""):
+_DEEPSEEK_ARCHITECTURES = frozenset({
+    "deepseekv2forcausallm", "deepseekv3forcausallm", "deepseekv32forcausallm",
+})
+_DEEPSEEK_MODEL_TYPES = frozenset({
+    "deepseek_v2", "deepseek_v3", "deepseek_v32",
+})
+_QWEN_ARCHITECTURES = frozenset({
+    "qwen2forcausallm", "qwen2moeforcausallm",
+    "qwen2vlforconditionalgeneration", "qwen2_5_vlforconditionalgeneration",
+    "qwen3forcausallm", "qwen3moeforcausallm",
+    "qwen3vlforconditionalgeneration", "qwen3vlmoeforconditionalgeneration",
+})
+_QWEN_MODEL_TYPES = frozenset({
+    "qwen2", "qwen2_moe", "qwen2_vl", "qwen2_5_vl",
+    "qwen3", "qwen3_moe", "qwen3_vl", "qwen3_vl_moe",
+})
+_QWEN3_ARCHITECTURES = frozenset({
+    "qwen3forcausallm", "qwen3moeforcausallm",
+    "qwen3vlforconditionalgeneration", "qwen3vlmoeforconditionalgeneration",
+})
+_QWEN3_MODEL_TYPES = frozenset({
+    "qwen3", "qwen3_moe", "qwen3_vl", "qwen3_vl_moe",
+})
+_QWEN35_ARCHITECTURES = frozenset({
+    "qwen3_5forcausallm", "qwen3_5moeforcausallm",
+})
+_QWEN35_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe", "qwen3.5", "qwen3.5_moe"})
+_NEMOTRON_ARCHITECTURES = frozenset({
+    "nemotronhforcausallm", "nemotronforcausallm", "cascadeforcausallm",
+})
+_NEMOTRON_MODEL_TYPES = frozenset({
+    "nemotron_h", "nemotron", "nemotronh", "cascade3", "cascade_3",
+})
+_LLAMA_ARCHITECTURES = frozenset({"llamaforcausallm"})
+_LLAMA_MODEL_TYPES = frozenset({"llama"})
+_MIXTRAL_ARCHITECTURES = frozenset({"mixtralforcausallm"})
+_MIXTRAL_MODEL_TYPES = frozenset({"mixtral"})
+_MISTRAL_ARCHITECTURES = frozenset({
+    "mistralforcausallm", "mistral3forcausallm",
+    "pixtralforconditionalgeneration",
+})
+_MISTRAL_MODEL_TYPES = frozenset({"mistral", "mistral3", "pixtral"})
+_GLM_ARCHITECTURES = frozenset({"glm4forcausallm"})
+_GLM_MODEL_TYPES = frozenset({"glm4"})
+_GPTOSS_ARCHITECTURES = frozenset({"gptossforcausallm"})
+_GPTOSS_MODEL_TYPES = frozenset({"gpt_oss"})
+_CASCADE_REPO_RE = re.compile(
+    r"(?:^|[/\s_-])(?:nemotron[-_ ]labs[-_ ])?cascade[-_ ]?3(?:[/\s_.-]|$)")
+
+
+def _family(arch, kind, architectures, model_types):
+    return arch in architectures or kind in model_types
+
+
+def _repo_marks_qwen35_or_cascade(repo_text):
+    return (any(tag in repo_text for tag in ("qwen3.5", "qwen3_5"))
+            or bool(_CASCADE_REPO_RE.search(repo_text)))
+
+
+def _reasoning_parsers_allowed(arch, kind, repo_text, backend=""):
+    """Parsers de razonamiento verificados para la familia exacta del modelo."""
+    allowed = set()
     if backend == "vllm-mistral-fork":
+        return {"mistral"}
+    if _repo_marks_qwen35_or_cascade(repo_text):
+        return allowed  # Qwen3.5/Cascade 3 no tienen parser verificado
+    if _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES):
+        return allowed
+    if _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES):
+        return allowed
+    if _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES):
+        allowed.update({"deepseek_r1", "deepseek_v3"})
+    if _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES):
+        if _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES):
+            allowed.add("qwen3")
+        allowed.add("deepseek_r1")
+    if _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES):
+        allowed.add("deepseek_r1")
+    if _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES):
+        allowed.add("mistral")
+    if _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES):
+        allowed.add("glm45")
+    if _family(arch, kind, _GPTOSS_ARCHITECTURES, _GPTOSS_MODEL_TYPES):
+        allowed.add("openai_gptoss")
+    return allowed
+
+
+def reasoning_parser_for(backend, architecture="", model_type="", requested="", repo=""):
+    # La arquitectura/model_type exactos deciden la familia; el repo solo
+    # desempata la variante de razonamiento (R1, Thinking, Magistral...).
+    arch = str(architecture or "").strip().lower()
+    kind = str(model_type or "").strip().lower()
+    repo_text = str(repo or "").lower()
+    if backend == "vllm-mistral-fork":
+        if requested:
+            parser = str(requested)
+            if parser not in REASONING_PARSERS:
+                raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
+            if parser != "mistral":
+                raise RuntimeError(
+                    f"Parser de razonamiento no permitido para este modelo: {parser!r}.")
         return "mistral"
+    repo_override = _repo_marks_qwen35_or_cascade(repo_text)
+    qwen35 = _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES) or any(
+        tag in repo_text for tag in ("qwen3.5", "qwen3_5"))
+    nemotron = _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES) or bool(
+        _CASCADE_REPO_RE.search(repo_text))
+    deepseek = _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES)
+    qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES) and not repo_override
+    qwen = _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES) and not repo_override
+    llama = _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES)
+    glm = _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES)
+    mistral = _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES)
+    gptoss = _family(arch, kind, _GPTOSS_ARCHITECTURES, _GPTOSS_MODEL_TYPES)
     if requested:
         parser = str(requested)
         if parser not in REASONING_PARSERS:
             raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
+        if parser not in _reasoning_parsers_allowed(arch, kind, repo_text, backend):
+            raise RuntimeError(
+                f"Parser de razonamiento no permitido para este modelo: {parser!r}.")
         return parser
-    # La arquitectura sola no decide: DeepSeek-V3, GLM-4 o Qwen3-Instruct no
-    # razonan. Solo se infiere de marcadores explicitos de variante.
-    text = f"{architecture} {model_type} {repo}".lower()
-    if "qwq" in text:
+    if qwen35 or nemotron:
+        return ""
+    r1_markers = ("deepseek-r1", "deepseek_r1", "deepseekr1")
+    if (qwen or llama) and any(tag in repo_text for tag in r1_markers):
         return "deepseek_r1"
-    if "magistral" in text:
+    if qwen and "qwq" in repo_text:
+        return "deepseek_r1"
+    if mistral and "magistral" in repo_text:
         return "mistral"
-    if "deepseek" in text and any(tag in text for tag in ("-r1", "_r1", " r1", "reasoner")):
+    if deepseek and (any(tag in repo_text for tag in r1_markers) or any(
+            tag in repo_text for tag in ("-r1", "_r1", " r1", "reasoner"))):
         return "deepseek_r1"
-    if "thinking" in text:
-        if "qwen" in text:
+    if "thinking" in repo_text:
+        if qwen3:
             return "qwen3"
-        if "glm" in text:
+        if glm:
             return "glm45"
-        if "deepseek" in text:
+        if deepseek:
             return "deepseek_r1"
-    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
+    if gptoss:
         return "openai_gptoss"
-    if "glm" in text and any(tag in text for tag in (
-            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
+    if glm and any(tag in repo_text for tag in (
+            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7",
+            "glm-5", "glm5")):
         return "glm45"
     return ""
 
 
 def tool_call_parser_for(architecture="", model_type="", repo=""):
-    """Parser de tool calls verificado por arquitectura/familia; '' si no consta.
+    """Parser de tool calls por arquitectura/model_type exactos; '' si no consta.
 
-    No se asume hermes para todo lo desconocido: Gemma, Phi3/4, CommandR,
-    InternLM2, StarCoder2, Falcon, Mixtral o Llama-2 no usan ese formato.
+    La familia se decide solo por arquitectura/model_type exactos (el repo no
+    puede convertir un Gemma en Llama ni un Qwen base en hermes). El repo solo
+    desempata version/variante dentro de una familia ya identificada.
+    Granite/OpenAI GPT-OSS no tienen parser verificado para la vLLM fijada.
     """
     arch = str(architecture or "").strip().lower()
     kind = str(model_type or "").strip().lower()
-    text = f"{arch} {kind} {repo or ''}".strip().lower()
-    # DeepSeek-R1 (tambien distills) no usa el parser de tools de V3.
-    if "deepseek" in text and any(tag in text for tag in (
-            "deepseek-r1", "deepseek_r1", "deepseekr1", "-r1", "_r1", " r1", "reasoner")):
+    repo_text = str(repo or "").lower()
+    if _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES):
         return ""
-    # Qwen: qwen3_coder es solo para Qwen3-Coder; Qwen2.5-Coder y Qwen normales usan hermes.
-    if "qwen" in text:
-        if "qwen3" in text and "coder" in text:
+    if _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES):
+        return ""
+    if _repo_marks_qwen35_or_cascade(repo_text):
+        return ""
+    # DeepSeek-R1 y sus destilados Qwen/Llama no usan parser de tools.
+    if any(tag in repo_text for tag in ("deepseek-r1", "deepseek_r1", "deepseekr1")):
+        return ""
+    # DeepSeek-R1 (tambien distills) no usa el parser de tools de V3.
+    if _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES):
+        if any(tag in repo_text for tag in (
+                "deepseek-r1", "deepseek_r1", "deepseekr1", "-r1", "_r1",
+                " r1", "reasoner")):
+            return ""
+        if (arch == "deepseekv32forcausallm" or kind == "deepseek_v32"
+                or any(tag in repo_text for tag in (
+                    "deepseek-v3.1", "deepseek_v3.1", "deepseek_v31",
+                    "deepseek-v3_1", "deepseekv31", "deepseek-v3.2",
+                    "deepseek_v3.2", "deepseek_v32", "deepseekv32",
+                    "deepseek-v3_2"))):
+            return "deepseek_v31"
+        return "deepseek_v3"
+    # Qwen2/Qwen2.5/Qwen3 usan hermes; solo Qwen3-Coder usa qwen3_coder.
+    # Qwen original y Qwen3.5 (qwen3_5 / qwen3.5) no estan en los conjuntos
+    # y tampoco heredan parser si el repo los delata como variante 3.5.
+    if _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES):
+        if any(tag in repo_text for tag in ("qwen3.5", "qwen3_5")):
+            return ""
+        is_qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES)
+        if is_qwen3 and ("qwen3-coder" in repo_text or "qwen3_coder" in repo_text
+                         or "qwen3 coder" in repo_text):
             return "qwen3_coder"
         return "hermes"
-    # Llama: version explicita; Llama-4 tiene parser propio y Llama 2/Vicuna/
-    # CodeLlama o un LlamaForCausalLM sin version no asumen llama3_json.
-    if "llama" in text or arch == "llamaforcausallm":
-        if any(tag in text for tag in ("llama-2", "llama2", "llama_2",
-                                       "llama-1", "llama1", "llama_1")):
-            return ""
-        if any(tag in text for tag in ("llama-4", "llama4", "llama_4")):
-            return "llama4_json"
-        if any(tag in text for tag in ("llama-3", "llama3", "llama_3")):
-            return "llama3_json"
-        return ""
     # Mixtral antiguo no usa el formato mistral de tools.
-    if "mixtral" in text:
+    if _family(arch, kind, _MIXTRAL_ARCHITECTURES, _MIXTRAL_MODEL_TYPES):
         return ""
-    if "mistral" in text or "pixtral" in text:
-        # Mistral-7B v0.1/v0.2 no declaran tools; v0.3+ y modelos nuevos si.
-        if "pixtral" not in text and any(tag in text for tag in (
+    # Mistral-7B v0.1/v0.2 no declaran tools; v0.3+ y modelos nuevos si.
+    if _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES):
+        is_pixtral = arch == "pixtralforconditionalgeneration" or kind == "pixtral"
+        if not is_pixtral and any(tag in repo_text for tag in (
                 "v0.1", "v0.2", "v0_1", "v0_2")):
             return ""
         return "mistral"
-    # DeepSeek V3.1/V3.2 usan su parser propio; V2/V3 base usan deepseek_v3.
-    if "deepseek" in text:
-        if any(tag in text for tag in ("deepseek-v3.1", "deepseek_v3.1", "deepseek_v31",
-                                       "deepseek-v3_1", "deepseekv31", "deepseek-v3.2",
-                                       "deepseek_v3.2", "deepseek_v32", "deepseekv32",
-                                       "deepseek-v3_2")):
-            return "deepseek_v31"
-        if arch in ("deepseekv2forcausallm", "deepseekv3forcausallm") or any(tag in text for tag in (
-                "deepseek-v2", "deepseek_v2", "deepseekv2",
-                "deepseek-v3", "deepseek_v3", "deepseekv3")):
-            return "deepseek_v3"
+    # Llama: version explicita; Llama-4 tiene parser propio y Llama 2/Vicuna/
+    # CodeLlama o un LlamaForCausalLM sin version no asumen llama3_json.
+    if _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES):
+        if any(tag in repo_text for tag in ("llama-2", "llama2", "llama_2",
+                                            "llama-1", "llama1", "llama_1")):
+            return ""
+        if any(tag in repo_text for tag in ("llama-4", "llama4", "llama_4")):
+            return "llama4_json"
+        if any(tag in repo_text for tag in ("llama-3", "llama3", "llama_3")):
+            return "llama3_json"
         return ""
     # GLM-4.5/4.6/4.7 usan glm45; GLM-4 antiguo y GLM-5 (sin verificar) no.
-    if "glm" in text:
-        if any(tag in text for tag in ("glm-4.5", "glm-4.6", "glm-4.7",
-                                       "glm4.5", "glm4.6", "glm4.7")):
+    if _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES):
+        if any(tag in repo_text for tag in ("glm-4.5", "glm-4.6", "glm-4.7",
+                                            "glm4.5", "glm4.6", "glm4.7")):
             return "glm45"
         return ""
-    if "granite" in text:
-        return "granite"
-    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
-        return "openai"
     return ""
 
 
@@ -2834,6 +3206,8 @@ def expected_config(params, context):
         "api_key": str(params.get("api_key") or ""),
         "llama_tag": str(params.get("llama_tag") or "b13489"),
     }
+    if params.get("model_type"):
+        cfg["model_type"] = str(params["model_type"])
     if str(params.get("format") or "gguf") == "safetensors":
         cfg.update({
             "backend": str(params.get("backend") or "vllm"),
@@ -2960,6 +3334,25 @@ def config_hash(cfg):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _strict_int_param(params, key, *, default=None, low=None, high=None, label=None):
+    name = label or key
+    raw = params.get(key)
+    if raw is None or raw == "":
+        if default is None:
+            return None
+        value = default
+    else:
+        if type(raw) is not int:
+            raise RuntimeError(f"{name} no valido.")
+        value = raw
+    if low is not None and value < low:
+        raise RuntimeError(f"{name} no puede ser negativo." if low == 0
+                           else f"{name} fuera de rango.")
+    if high is not None and value > high:
+        raise RuntimeError(f"{name} fuera de rango (0-{high}): {value}.")
+    return value
+
+
 def validate_bootstrap_params(params):
     fmt = str(params.get("format") or "gguf")
     if fmt not in ("gguf", "safetensors"):
@@ -2971,84 +3364,65 @@ def validate_bootstrap_params(params):
     if fmt != expected_format:
         raise RuntimeError(
             f"Motor {backend} incompatible con formato {fmt}; requiere {expected_format}.")
-    if params.get("repo") is not None:
-        validate_repo(params.get("repo"))
-    alias = str(params.get("alias") or "")
-    if not SAFE_ALIAS_RE.fullmatch(alias):
+    if params.get("repo") in (None, "") or not isinstance(params.get("repo"), str):
+        raise RuntimeError("Falta repo o no es valido.")
+    validate_repo(params.get("repo"))
+    alias = params.get("alias")
+    if not isinstance(alias, str) or not SAFE_ALIAS_RE.fullmatch(alias):
         raise RuntimeError(f"Alias no valido: {alias!r}.")
-    raw_port = params.get("port")
-    try:
-        port = 8090 if raw_port in (None, "") else int(raw_port)
-    except (TypeError, ValueError):
-        raise RuntimeError("Puerto no valido.")
-    if not 1 <= port <= 65535:
-        raise RuntimeError(f"Puerto fuera de rango (1-65535): {port}.")
-    try:
-        context = int(params.get("context") or 0)
-    except (TypeError, ValueError):
-        raise RuntimeError("context no valido.")
-    if context < 0:
-        raise RuntimeError("context no puede ser negativo.")
-    if context > MAX_CONTEXT_TOKENS:
-        raise RuntimeError(f"context fuera de rango (0-{MAX_CONTEXT_TOKENS}): {context}.")
-    raw_limit = params.get("context_limit")
-    if raw_limit not in (None, ""):
-        try:
-            context_limit = int(raw_limit)
-        except (TypeError, ValueError):
-            raise RuntimeError("context_limit no valido.")
-        if context_limit < 0 or context_limit > MAX_CONTEXT_TOKENS:
-            raise RuntimeError(
-                f"context_limit fuera de rango (0-{MAX_CONTEXT_TOKENS}): {context_limit}.")
-    raw_output = params.get("output")
-    if raw_output not in (None, ""):
-        try:
-            output = int(raw_output)
-        except (TypeError, ValueError):
-            raise RuntimeError("output no valido.")
-        if output < 0:
-            raise RuntimeError("output no puede ser negativo.")
-        if output > MAX_OUTPUT_TOKENS:
-            raise RuntimeError(f"output fuera de rango (0-{MAX_OUTPUT_TOKENS}): {output}.")
+    params["port"] = _strict_int_param(
+        params, "port", default=8090, low=1, high=65535, label="Puerto")
+    _strict_int_param(params, "context", default=0, low=0,
+                      high=MAX_CONTEXT_TOKENS, label="context")
+    _strict_int_param(params, "context_limit", low=0,
+                      high=MAX_CONTEXT_TOKENS, label="context_limit")
+    _strict_int_param(params, "output", low=0,
+                      high=MAX_OUTPUT_TOKENS, label="output")
+    _strict_int_param(params, "load_timeout", low=1,
+                      high=MAX_LOAD_TIMEOUT, label="load_timeout")
     raw_parser = params.get("reasoning_parser")
     if raw_parser not in (None, ""):
         if not isinstance(raw_parser, str) or raw_parser not in REASONING_PARSERS:
             raise RuntimeError(f"Parser de razonamiento no permitido: {raw_parser!r}.")
+    raw_model_type = params.get("model_type")
+    if raw_model_type in (None, ""):
+        raw_model_type = ""
+    elif (not isinstance(raw_model_type, str)
+          or not SAFE_MODEL_TYPE_RE.fullmatch(raw_model_type)):
+        raise RuntimeError(f"model_type no valido: {raw_model_type!r}.")
+    architecture = params.get("architecture")
+    if architecture in (None, ""):
+        architecture = ""
+    elif not isinstance(architecture, str):
+        raise RuntimeError(f"architecture no valida: {architecture!r}.")
+    if raw_parser not in (None, "") and (architecture or raw_model_type):
+        allowed = _reasoning_parsers_allowed(
+            architecture.strip().lower(), raw_model_type.strip().lower(),
+            str(params.get("repo") or "").lower(), backend)
+        if raw_parser not in allowed:
+            raise RuntimeError(
+                f"Parser de razonamiento no permitido para este modelo: {raw_parser!r}.")
+    elif raw_parser not in (None, ""):
+        if backend == "vllm-mistral-fork":
+            if raw_parser != "mistral":
+                raise RuntimeError(
+                    f"Parser de razonamiento no permitido para este modelo: {raw_parser!r}.")
+        elif backend == "vllm":
+            raise RuntimeError(
+                "Parser de razonamiento no permitido sin arquitectura/model_type "
+                "verificados para este modelo.")
     for key in ("size_gib", "projection_gib", "download_gib"):
         raw_value = params.get(key)
         if raw_value in (None, ""):
             continue
-        if isinstance(raw_value, bool):
+        if type(raw_value) not in (int, float):
             raise RuntimeError(f"{key} no valido.")
-        try:
-            value = float(raw_value)
-        except (TypeError, ValueError):
-            raise RuntimeError(f"{key} no valido.")
+        value = float(raw_value)
         if not math.isfinite(value) or value < 0 or value > 10000:
             raise RuntimeError(f"{key} fuera de rango (0-10000): {raw_value!r}.")
     for key in ("kv_kib", "kv_full_kib", "kv_sliding_kib"):
-        raw_value = params.get(key)
-        if raw_value in (None, ""):
-            continue
-        if isinstance(raw_value, bool):
-            raise RuntimeError(f"{key} no valido.")
-        try:
-            value = int(raw_value)
-        except (TypeError, ValueError):
-            raise RuntimeError(f"{key} no valido.")
-        if value < 0 or value > 65536:
-            raise RuntimeError(f"{key} fuera de rango (0-65536): {value}.")
-    raw_window = params.get("kv_window")
-    if raw_window not in (None, ""):
-        if isinstance(raw_window, bool):
-            raise RuntimeError("kv_window no valido.")
-        try:
-            window = int(raw_window)
-        except (TypeError, ValueError):
-            raise RuntimeError("kv_window no valido.")
-        if window < 0 or window > MAX_CONTEXT_TOKENS:
-            raise RuntimeError(
-                f"kv_window fuera de rango (0-{MAX_CONTEXT_TOKENS}): {window}.")
+        _strict_int_param(params, key, low=0, high=65536)
+    _strict_int_param(params, "kv_window", low=0, high=MAX_CONTEXT_TOKENS)
     _sampling_values(params)
     if fmt == "safetensors":
         validate_model_files(params.get("model_files") or [])
@@ -3064,13 +3438,17 @@ def validate_bootstrap_params(params):
         if not SAFE_TAG_RE.fullmatch(tag) or tag not in LLAMA_ASSET_SHA256:
             raise RuntimeError(
                 f"Release de llama.cpp no fijada: {tag!r}.")
+        if params.get("mmproj_file") and not _llama_tag_supports_mmproj(tag):
+            raise RuntimeError(
+                f"El proyector mmproj requiere llama.cpp >= {MIN_MMPROJ_LLAMA_TAG}; "
+                f"la release {tag!r} no lo soporta.")
     if "api_key" in params and params.get("api_key") is not None:
         validate_api_key(params.get("api_key"))
     if params.get("hf_token") not in (None, ""):
         raise RuntimeError("El token HF no se envia en PARAMS; usa el archivo temporal de la VM.")
     token_file = params.get("hf_token_file")
     if token_file not in (None, ""):
-        if not isinstance(token_file, str) or token_file != str(HF_TOKEN_FILE):
+        if not _valid_hf_token_path(token_file):
             raise RuntimeError("Ruta de token HF no permitida.")
     return params
 
@@ -3159,40 +3537,113 @@ def wait_ready(pid, port, api_key, alias, timeout, describe=False):
     raise RuntimeError(f"El servidor no estuvo listo tras {timeout} s.\n" + redact(tail_file(SERVER_LOG, 40), [api_key]))
 
 
-def stop_server(state=None):
+def _stop_port_bridge_listener(port):
+    """Para un servidor bridge no registrado en el puerto; None si queda libre."""
+    if not port_in_use(port):
+        return None
+    listener = find_listener_pid(port)
+    identity = process_identity(listener) if listener else None
+    bridge_kind = _bridge_server_kind(listener, port) if listener and identity else None
+    if not bridge_kind:
+        return TERMINATE_FAILED
+    markers = ("llama-server",) if bridge_kind == "llamacpp" else ("vllm",)
+    result = terminate_pid(listener, "servidor del modelo", identity, markers, port=port)
+    return None if terminate_succeeded(result) else result
+
+
+def _valid_port(value):
+    """Puerto TCP valido: entero no booleano en 1..65535; None si no lo es."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 1 <= value <= 65535 else None
+
+
+def stop_server(state=None, port_hint=None):
     state = state if state is not None else read_json(STATE_PATH)
     problems = []
-    if isinstance(state, dict):
-        cfg = state.get("config") if isinstance(state.get("config"), dict) else {}
-        port = cfg.get("port")
-        try:
-            port = int(port) if port not in (None, "") else None
-        except (TypeError, ValueError):
-            port = None
-        cf_pid = state.get("cloudflared_pid")
+    state_dict = state if isinstance(state, dict) and state else None
+    state_port = None
+    if state_dict:
+        cfg = state_dict.get("config") if isinstance(state_dict.get("config"), dict) else {}
+        raw_port = cfg.get("port")
+        if raw_port not in (None, ""):
+            state_port = _valid_port(raw_port)
+    hint_present = port_hint not in (None, "")
+    hint_port = None
+    if hint_present:
+        hint_port = _valid_port(port_hint)
+        if hint_port is None:
+            problems.append(("puerto remoto", "unverified"))
+    ports = []
+    for candidate in (state_port, hint_port):
+        if candidate is not None and candidate not in ports:
+            ports.append(candidate)
+    cf_pid = None
+    terminated_port = None
+    if state_dict:
+        cf_pid = state_dict.get("cloudflared_pid")
         if cf_pid:
             result = terminate_pid(cf_pid, "cloudflared",
-                                   state.get("cloudflared_identity"),
+                                   state_dict.get("cloudflared_identity"),
                                    ("cloudflared",))
             if not terminate_succeeded(result):
                 problems.append(("cloudflared", result))
-        pid = state.get("pid")
+        pid = state_dict.get("pid")
         if pid:
-            backend = str(((state.get("config") or {}).get("backend")
+            backend = str(((state_dict.get("config") or {}).get("backend")
                            or "llamacpp"))
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
             result = terminate_pid(pid, "servidor del modelo",
-                                   state.get("pid_identity"), markers, port=port)
+                                   state_dict.get("pid_identity"), markers, port=state_port)
             if not terminate_succeeded(result):
                 problems.append(("servidor del modelo", result))
-        elif port is not None and port_in_use(port):
-            problems.append(("servidor del modelo", TERMINATE_FAILED))
+            else:
+                terminated_port = state_port
+    for port in ports:
+        if port == terminated_port:
+            continue
+        failure = _stop_port_bridge_listener(port)
+        if failure is not None:
+            problems.append(("servidor del modelo", failure))
+    seen_cf = set()
+    for port in ports:
+        # Buscar cloudflared huerfanos en los puertos conocidos aunque cloudflared_pid sea nulo.
+        for other_cf in find_cloudflared_pids_for_port(port):
+            try:
+                other_int = int(other_cf)
+                same_cf = bool(cf_pid) and other_int == int(cf_pid)
+            except (TypeError, ValueError):
+                other_int = None
+                same_cf = False
+            if same_cf or (other_int is not None and other_int in seen_cf):
+                continue
+            if other_int is not None:
+                seen_cf.add(other_int)
+            identity = process_identity(other_cf)
+            if not identity:
+                problems.append(("cloudflared", TERMINATE_NOT_OURS))
+                continue
+            result = terminate_pid(other_cf, "cloudflared",
+                                   identity, ("cloudflared",))
+            if not terminate_succeeded(result):
+                problems.append(("cloudflared", result))
+    if not ports and not any(label == "puerto remoto" for label, _ in problems):
+        problems.append(("puerto remoto", "unverified"))
     if problems:
         labels = ", ".join(label for label, _ in problems)
-        if any(result == TERMINATE_NOT_OURS for _, result in problems):
+        if any(label == "cloudflared" for label, _ in problems) and len(problems) == 1 \
+                and problems[0][1] == TERMINATE_NOT_OURS:
+            message = (
+                "El proceso de cloudflared no coincide con la identidad guardada; "
+                "no se ha detenido y se conserva el estado.")
+        elif any(result == TERMINATE_NOT_OURS for _, result in problems):
             message = (
                 f"El proceso de {labels} no coincide con la identidad guardada; "
                 "no se ha detenido y se conserva el estado.")
+        elif any(label == "puerto remoto" for label, _ in problems):
+            message = (
+                "No se pudo verificar el estado del servidor remoto (falta el puerto "
+                "o el estado es ilegible); no se declara parado y se conserva la clave.")
         else:
             message = (
                 f"No se pudo detener por completo {labels} (proceso o puerto siguen ocupados); "
@@ -3287,6 +3738,18 @@ def _flag_value(tokens, flag):
     return None
 
 
+def _model_token_matches(token, repo, model_file):
+    """True si el token del cmdline apunta a <repo>/<model_file>; sin repo no valida."""
+    if not token or not model_file:
+        return False
+    repo_clean = str(repo or "").replace("\\", "/").strip("/")
+    if not repo_clean:
+        return False
+    normalized = str(token).replace("\\", "/").rstrip("/")
+    expected = f"{repo_clean}/{model_file}"
+    return normalized == expected or normalized.endswith("/" + expected)
+
+
 def _looks_like_expected_server(pid, cfg, any_port=False):
     if not pid:
         return False
@@ -3314,16 +3777,58 @@ def _looks_like_expected_server(pid, cfg, any_port=False):
         if not alias_ok:
             return False
     if is_llama:
+        repo = str(cfg.get("repo") or "").replace("\\", "/").strip("/")
         model_file = str(cfg.get("model_file") or "")
-        if model_file and not any(Path(token).name == model_file for token in tokens):
+        if not repo or not model_file:
+            return False
+        if not any(_model_token_matches(token, repo, model_file) for token in tokens):
+            return False
+        mmproj_file = str(cfg.get("mmproj_file") or "")
+        mmproj_arg = _flag_value(tokens, "--mmproj")
+        if mmproj_file:
+            if not _model_token_matches(mmproj_arg, repo, mmproj_file):
+                return False
+        elif mmproj_arg:
             return False
     else:
         repo = str(cfg.get("repo") or "").replace("\\", "/").strip("/")
-        if repo:
-            paths = [token.replace("\\", "/").rstrip("/") for token in tokens]
-            if not any(path == repo or path.endswith("/" + repo) for path in paths):
-                return False
+        if not repo:
+            return False
+        paths = [token.replace("\\", "/").rstrip("/") for token in tokens]
+        if not any(path == repo or path.endswith("/" + repo) for path in paths):
+            return False
     return True
+
+
+def _bridge_server_kind(pid, port=None):
+    """Motor llama-server/vLLM lanzado por el bridge en ese puerto, sea cual sea su modelo."""
+    if not pid:
+        return None
+    tokens = _server_cmdline_tokens(pid)
+    if not tokens:
+        return None
+    first = Path(tokens[0]).name.lower()
+    joined = " ".join(tokens[:4]).lower()
+    is_llama = "llama-server" in first
+    is_vllm = (not is_llama) and ("vllm" in first or "vllm" in joined)
+    if not (is_llama or is_vllm):
+        return None
+    if port is not None and _flag_value(tokens, "--port") != str(int(port)):
+        return None
+    host = _flag_value(tokens, "--host")
+    if host is not None and host not in ("127.0.0.1", "localhost"):
+        return None
+    if is_llama:
+        if _flag_value(tokens, "--alias") in (None, ""):
+            return None
+        return "llamacpp"
+    if _flag_value(tokens, "--served-model-name") in (None, ""):
+        return None
+    return "vllm"
+
+
+def _looks_like_bridge_server(pid, port):
+    return _bridge_server_kind(pid, port) is not None
 
 
 def _proc_cmdline_tokens(pid):
@@ -3475,6 +3980,33 @@ def _wait_port_free(port, timeout=5.0):
     return True
 
 
+def _check_model_disk_space(params, cfg, backend, safetensors):
+    """Comprueba espacio antes de parar o descargar nada."""
+    free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
+    model_sizes = params.get("model_sizes") or []
+    model_hashes = params.get("model_hashes") or []
+    if safetensors:
+        model_cached = safetensors_cached(
+            MODELS / cfg["repo"], cfg.get("model_files") or [], model_sizes, model_hashes)
+        download = float(params.get("download_gib") or params.get("size_gib") or 0)
+        # Motor vLLM/fork: instalacion pesada (CUDA 13) solo la primera vez.
+        motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
+        needed = motor_space + (2.0 if model_cached else download + 2.0)
+    else:
+        disk_files = disk_files_for(cfg)
+        model_cached = all((MODELS / cfg["repo"] / f).is_file()
+                           and (MODELS / cfg["repo"] / f).stat().st_size > 0 for f in disk_files)
+        download = float(params.get("download_gib") or params.get("size_gib") or 34)
+        needed = 8.0 if model_cached else download + 8.0
+    if free / 1024**3 < needed:
+        raise RuntimeError(
+            f"Poco espacio en disco: {free / 1024**3:.1f} GiB libres; se necesitan "
+            f"~{needed:.0f} GiB. No se ha descargado el modelo."
+        )
+    log(f"Disco: {free / 1024**3:.1f} GiB libres; necesarios ~{needed:.0f} GiB.")
+    return model_cached
+
+
 def action_bootstrap(params):
     global MODELS
     validate_bootstrap_params(params)
@@ -3533,16 +4065,13 @@ def action_bootstrap(params):
             raise RuntimeError(
                 "El servidor remoto no coincide con la instancia esperada; "
                 "si reiniciaste la VM o el servidor, repite con --restart.")
-    if tunnel_mode != "cloudflared" and isinstance(old, dict):
+    tunnel_stop_orphans = tunnel_mode != "cloudflared"
+    if tunnel_stop_orphans and isinstance(old, dict):
         old_url = old.get("tunnel_url")
         if old.get("cloudflared_pid") or (old_url and _is_trycloudflare_url(old_url)):
             # No declarar un endpoint privado si quedo un tunel publico vivo:
             # se detiene en stop_server(old) y se rota la clave.
             rotate_key = True
-    if tunnel_mode != "cloudflared":
-        # Cualquier cloudflared vivo hacia este puerto es un resto de un estado
-        # perdido/corrupto o de un tunel anterior: no dejarlo publico.
-        stop_orphan_cloudflared(port)
     if (not params.get("restart") and not rotate_key
             and isinstance(old, dict) and isinstance(old.get("config"), dict)):
         old_cfg = dict(old["config"])
@@ -3576,6 +4105,10 @@ def action_bootstrap(params):
                     except Exception:
                         pass
                 log("Servidor reutilizado; no hace falta descargar ni reiniciar nada.")
+                if tunnel_stop_orphans:
+                    # Cualquier cloudflared vivo hacia este puerto es un resto de
+                    # un estado perdido/corrupto o de un tunel anterior: no dejarlo publico.
+                    stop_orphan_cloudflared(port)
                 return bootstrap_result(old, served, ctx_now, out_now, reused=True)
             except RuntimeError as exc:
                 log(f"El servidor existente no esta sano ({str(exc).splitlines()[0]}); se reiniciara.")
@@ -3596,6 +4129,9 @@ def action_bootstrap(params):
                           and pid_matches(old.get("pid"), old.get("pid_identity"), ()))
     old_owns_port = (old_process_ok
                      and int((old.get("config") or {}).get("port") or 0) == int(port))
+    disk_checked = False
+    orphans_stopped = False
+    model_cached = False
     if port_in_use(port) and not old_owns_port:
         adopted = None
         if not rotate_key and not params.get("restart"):
@@ -3604,15 +4140,20 @@ def action_bootstrap(params):
                 adopted = adopt_running_server(cfg_probe, context, output, gpu)
                 if adopted is not None:
                     return adopted
-        # Si no se adopta, no dejar un cloudflared viejo exponiendo el puerto.
-        stop_orphan_cloudflared(port)
         pid = find_listener_pid(port)
-        verified_old = (pid and _looks_like_expected_server(pid, cfg_base)
-                        and process_identity(pid) is not None)
+        identity = process_identity(pid) if pid else None
+        expected_old = bool(pid and _looks_like_expected_server(pid, cfg_base))
+        verified_old = expected_old and identity is not None
+        bridge_kind = (_bridge_server_kind(pid, port)
+                       if pid and identity is not None and not expected_old else None)
         if verified_old and (params.get("restart") or rotate_key):
+            model_cached = _check_model_disk_space(params, cfg_base, backend, safetensors)
+            disk_checked = True
+            # Si no se adopta, no dejar un cloudflared viejo exponiendo el puerto.
+            stop_orphan_cloudflared(port)
+            orphans_stopped = True
             log(f"Parando servidor previo verificado en el puerto {port} (PID {pid})...")
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
-            identity = process_identity(pid)
             result = terminate_pid(pid, "servidor del modelo anterior",
                                    identity, markers, port=port)
             if not terminate_succeeded(result):
@@ -3621,15 +4162,48 @@ def action_bootstrap(params):
                 raise RuntimeError(
                     f"El puerto remoto {port} sigue ocupado por otro proceso. Usa --remote-port."
                 )
-        elif pid and _looks_like_expected_server(pid, cfg_base) and rotate_key:
+        elif expected_old and rotate_key:
+            stop_orphan_cloudflared(port)
             raise RuntimeError(
                 f"El puerto remoto {port} esta ocupado por un servidor que no se pudo verificar; "
                 "no se rota la clave ni se descarga nada. Usa --remote-port o revisa el proceso.")
-        else:
+        elif bridge_kind and (params.get("restart") or rotate_key):
+            model_cached = _check_model_disk_space(params, cfg_base, backend, safetensors)
+            disk_checked = True
+            stop_orphan_cloudflared(port)
+            orphans_stopped = True
+            log(f"Parando servidor previo del bridge de otra configuracion en el puerto "
+                f"{port} (PID {pid})...")
+            markers = ("llama-server",) if bridge_kind == "llamacpp" else ("vllm",)
+            result = terminate_pid(pid, "servidor del modelo anterior",
+                                   identity, markers, port=port)
+            if not terminate_succeeded(result):
+                raise RuntimeError("No se pudo detener el servidor previo del bridge; se conserva el estado.")
+            if not _wait_port_free(port):
+                raise RuntimeError(
+                    f"El puerto remoto {port} sigue ocupado por otro proceso. Usa --remote-port."
+                )
+        elif bridge_kind:
+            stop_orphan_cloudflared(port)
             raise RuntimeError(
-                f"El puerto remoto {port} esta ocupado por un proceso que no coincide con "
-                "la configuracion verificada. Usa --remote-port o, si es un servidor propio, --restart."
+                f"El puerto remoto {port} esta ocupado por otro servidor del bridge "
+                "con distinta configuracion. Repite con --restart para reemplazarlo "
+                "o usa --remote-port."
             )
+        else:
+            stop_orphan_cloudflared(port)
+            raise RuntimeError(
+                f"El puerto remoto {port} esta ocupado por otro proceso que no coincide con "
+                "la configuracion verificada; no se detiene. Usa --remote-port."
+            )
+
+    if not disk_checked:
+        model_cached = _check_model_disk_space(params, cfg_base, backend, safetensors)
+    if tunnel_stop_orphans and not orphans_stopped:
+        # Cualquier cloudflared vivo hacia este puerto es un resto de un estado
+        # perdido/corrupto o de un tunel anterior: no dejarlo publico.
+        stop_orphan_cloudflared(port)
+        orphans_stopped = True
 
     # 3) Cualquier servidor anterior registrado debe liberar GPU/puerto.
     if old:
@@ -3655,31 +4229,9 @@ def action_bootstrap(params):
         validate_api_key(api_key)
     remember_secrets(api_key)
     cfg = expected_config(dict(params, api_key=api_key), context)
-
-    # 4) Espacio en disco antes de descargar nada.
-    free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
     gguf_files = gguf_files_for(cfg)
-    disk_files = disk_files_for(cfg)
     model_sizes = params.get("model_sizes") or []
     model_hashes = params.get("model_hashes") or []
-    if safetensors:
-        model_cached = safetensors_cached(
-            MODELS / cfg["repo"], cfg.get("model_files") or [], model_sizes, model_hashes)
-        download = float(params.get("download_gib") or params.get("size_gib") or 0)
-        # Motor vLLM/fork: instalacion pesada (CUDA 13) solo la primera vez.
-        motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
-        needed = motor_space + (2.0 if model_cached else download + 2.0)
-    else:
-        model_cached = all((MODELS / cfg["repo"] / f).is_file()
-                           and (MODELS / cfg["repo"] / f).stat().st_size > 0 for f in disk_files)
-        download = float(params.get("download_gib") or params.get("size_gib") or 34)
-        needed = 8.0 if model_cached else download + 8.0
-    if free / 1024**3 < needed:
-        raise RuntimeError(
-            f"Poco espacio en disco: {free / 1024**3:.1f} GiB libres; se necesitan "
-            f"~{needed:.0f} GiB. No se ha descargado el modelo."
-        )
-    log(f"Disco: {free / 1024**3:.1f} GiB libres; necesarios ~{needed:.0f} GiB.")
 
     # 4) Motor, modelo y arranque. Las dependencias Safetensors se instalan
     # solo en esta VM y solo cuando el backend se usa.
@@ -3695,7 +4247,7 @@ def action_bootstrap(params):
         env["VLLM_API_KEY"] = api_key
         cmd = serve_command(backend, model_path, alias, port, api_key, context,
                             output=output, architecture=cfg.get("architecture", ""),
-                            model_type=str(params.get("model_type") or ""),
+                            model_type=str(cfg.get("model_type", "")),
                             repo=str(params.get("repo") or ""),
                             reasoning_parser=str(params.get("reasoning_parser") or ""),
                             sampling=sampling)
@@ -3752,7 +4304,7 @@ def action_bootstrap(params):
     tools_supported = True
     if backend == "vllm":
         tools_supported = bool(tool_call_parser_for(
-            cfg.get("architecture", ""), str(params.get("model_type") or ""),
+            cfg.get("architecture", ""), str(cfg.get("model_type", "")),
             str(params.get("repo") or "")))
     try:
         pid_identity = process_identity(proc.pid)
@@ -3829,8 +4381,8 @@ def _cloudflared_url():
     return match.group(0) if match else None
 
 
-def _auth_enforced(base_url, api_key, timeout=6):
-    """True solo si /v1/models rechaza sin clave y con una clave falsa (401/403)."""
+def _auth_status(base_url, api_key, timeout=6):
+    """'enforced' (401/403 sin clave y con clave falsa), 'open' (200) o 'unknown'."""
     base = base_url.rstrip("/")
     deadline = time.monotonic() + max(0.05, float(timeout))
     fake_key = "colab-t3-invalid-" + secrets.token_hex(12)
@@ -3839,12 +4391,20 @@ def _auth_enforced(base_url, api_key, timeout=6):
     for key in (None, fake_key):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
+            return "unknown"
         status, _body, _raw = http_json(base + "/models", key,
                                         timeout=max(0.05, remaining))
-        if status not in (401, 403):
-            return False
-    return True
+        if status in (401, 403):
+            continue
+        if status == 200:
+            return "open"
+        return "unknown"
+    return "enforced"
+
+
+def _auth_enforced(base_url, api_key, timeout=6):
+    """True solo si /v1/models rechaza sin clave y con una clave falsa (401/403)."""
+    return _auth_status(base_url, api_key, timeout=timeout) == "enforced"
 
 
 def _url_works(root_url, api_key, timeout=12):
@@ -3891,9 +4451,18 @@ def _local_server_ready(port, api_key, alias=""):
     if alias and alias not in ids:
         return False, f"el modelo {alias!r} no aparece en /v1/models"
     base = f"http://127.0.0.1:{int(port)}/v1"
-    if not _auth_enforced(base, api_key, timeout=STATUS_MODELS_TIMEOUT):
+    auth_state = _auth_status(base, api_key, timeout=STATUS_MODELS_TIMEOUT)
+    if auth_state == "open":
         return False, "el motor no exige la API key (responde sin clave o con clave falsa)"
+    if auth_state != "enforced":
+        return False, "no se pudo comprobar la API key (timeout o error)"
     return True, ""
+
+
+def _is_open_auth_failure(detail):
+    text = str(detail or "")
+    return ("no exige la API key" in text or text.startswith("auth abierta")
+            or "200 sin clave" in text)
 
 
 def _cloudflared_runs(path):
@@ -3990,8 +4559,24 @@ def action_cloudflared(params):
     cf_pid = state.get("cloudflared_pid")
     old_url = state.get("tunnel_url")
     cf_identity = state.get("cloudflared_identity")
-    ready, ready_detail = _local_server_ready(port, api_key, str(cfg.get("alias") or ""))
+    ready, ready_detail = False, ""
+    open_auth = False
+    for attempt in range(3):
+        ready, ready_detail = _local_server_ready(
+            port, api_key, str(cfg.get("alias") or ""))
+        if ready:
+            break
+        if _is_open_auth_failure(ready_detail):
+            open_auth = True
+            break
+        if attempt < 2:
+            time.sleep(0.5)
     if not ready:
+        if not open_auth:
+            # Un timeout o un hipo local no justifica destruir el tunel existente.
+            raise RuntimeError(
+                f"El servidor remoto no esta sano ({ready_detail}); "
+                "no se abre ni reutiliza cloudflared y se conserva el tunel existente.")
         # Si habia un cloudflared nuestro apuntando a este puerto, no dejar la
         # URL publica viva cuando el motor no valida (p. ej. sin auth).
         cleanup_error = None
@@ -4238,7 +4823,10 @@ def action_logs(params):
 
 
 def action_stop(params):
-    stop_server()
+    port_hint = params.get("port")
+    if port_hint in (None, "") and isinstance(params.get("config"), dict):
+        port_hint = params["config"].get("port")
+    stop_server(port_hint=port_hint)
     try:
         TUNNEL_STATE.unlink(missing_ok=True)
     except OSError:
@@ -4270,6 +4858,12 @@ def main():
         elif action == "stop":
             with action_lock():
                 result = action_stop(params)
+        elif action == "secure_hf_token":
+            with action_lock():
+                result = action_secure_hf_token(params)
+        elif action == "cleanup_hf_token":
+            with action_lock():
+                result = action_cleanup_hf_token(params)
         else:
             raise RuntimeError(f"Accion remota desconocida: {action!r}")
         if nonce:
@@ -4283,9 +4877,10 @@ def main():
         # No relanzamos como SystemExit: en Jupyter/IPython eso ensucia la
         # salida con un traceback de ultratb. El orquestador detecta ok=false.
         log("ERROR: " + message.replace("\n", "\n[colab-t3] "))
-        if action == "bootstrap" and params.get("hf_token_file") == str(HF_TOKEN_FILE):
+        token_path = params.get("hf_token_file")
+        if action == "bootstrap" and _valid_hf_token_path(token_path):
             try:
-                HF_TOKEN_FILE.unlink(missing_ok=True)
+                Path(token_path).unlink(missing_ok=True)
             except OSError:
                 pass
         payload = {"action": action, "error": redact(message)}

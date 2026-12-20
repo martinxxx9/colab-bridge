@@ -264,10 +264,11 @@ def serve_command(backend_id, *, model, alias, port, api_key, context,
                 "--gpu-memory-utilization", str(gpu_memory_utilization),
                 "--max-model-len", str(int(context))]
     if backend_id == "vllm":
+        # Sin arquitectura/model_type no hay tool-call-parser verificado: no se
+        # anuncia auto-tool-choice. El agente usa su propio serve_command.
         return ["vllm", "serve", model,
                 "--host", "127.0.0.1", "--port", str(int(port)),
                 "--served-model-name", alias,
-                "--enable-auto-tool-choice",
                 "--gpu-memory-utilization", str(gpu_memory_utilization),
                 "--max-model-len", str(int(context))]
     raise ValueError(f"Sin comando de servidor para el motor {backend_id!r}")
@@ -280,6 +281,9 @@ def redact(text, secrets=()):
         if secret:
             out = out.replace(str(secret), "***")
     import re
+
     out = re.sub(r"hf_[A-Za-z0-9]{8,}", "***", out)
-    return re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
-                  r"\1***", out)
+    out = re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
+                 r"\1***", out)
+    return re.sub(r"https?://[a-z0-9-]+\.trycloudflare\.com(?::\d+)?(?:/[^\s\"'<>]*)?",
+                  "***", out, flags=re.I)
