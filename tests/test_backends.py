@@ -498,6 +498,7 @@ class RemoteAgentTests(unittest.TestCase):
             tmp_path = Path(tmp)
             token_file = tmp_path / "hf-token"
             token_file.write_text("hf_file_secret\n", encoding="utf-8")
+            token_file.chmod(0o600)
             agent.set_hf_download_token("")
             self.addCleanup(agent.set_hf_download_token, "")
             with patch.dict(os.environ, {"HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""}):
@@ -507,6 +508,7 @@ class RemoteAgentTests(unittest.TestCase):
             agent.set_hf_download_token("")
             bad = tmp_path / "bad-token"
             bad.write_text("token con espacio\n", encoding="utf-8")
+            bad.chmod(0o600)
             with self.assertRaises(RuntimeError):
                 agent._consume_hf_token_file(bad)
             self.assertFalse(bad.exists())
@@ -524,6 +526,7 @@ class RemoteAgentTests(unittest.TestCase):
             # La validacion ocurre antes de consumir el archivo.
             pending = tmp_path / "pending-token"
             pending.write_text("hf_pending\n", encoding="utf-8")
+            pending.chmod(0o600)
             with patch.object(agent, "HF_TOKEN_FILE", pending), \
                     patch.object(agent, "validate_bootstrap_params",
                                  side_effect=RuntimeError("invalido")):

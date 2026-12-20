@@ -74,6 +74,105 @@ class LlamaTagGuardTests(unittest.TestCase):
         self.agent.validate_bootstrap_params(dict(base, mmproj_file="", llama_tag="b13335"))
 
 
+class GatedCliTests(unittest.TestCase):
+    def test_gated_inferred_from_catalog_blocks_without_token(self):
+        gated = models.Model("G", "org/gated-GGUF", "g.gguf", "General", 1, 48,
+                             8192, gated=True)
+        args = cli.build_parser().parse_args([
+            "up", "--repo", "org/gated-GGUF", "--model-file", "g.gguf", "--no-mmproj"])
+        with mock.patch.object(models, "catalog", return_value=[gated]):
+            opts = cli.resolve_up_options(args, {})
+        self.assertTrue(opts["gated"])
+        self.assertTrue(opts["needs_hf_token"])
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {
+            "COLAB_T3_HOME": str(tmp / "state"),
+            "HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        with mock.patch.object(cli, "load_state", return_value={}), \
+                mock.patch.object(cli, "_infer_gated", return_value=True), \
+                mock.patch.object(cli, "ensure_colab_cli",
+                                  side_effect=AssertionError("no debe reservar")), \
+                mock.patch.object(cli, "grab_gpu") as grab:
+            with self.assertRaises(cli.ToolError) as caught:
+                cli.cmd_up(args)
+        self.assertIn("HF_TOKEN", str(caught.exception))
+        grab.assert_not_called()
+
+    def test_gated_inferred_from_api_for_external_repo(self):
+        args = cli.build_parser().parse_args([
+            "up", "--repo", "org/external", "--model-file", "x.gguf", "--no-mmproj"])
+        with mock.patch.object(cli, "_catalog_model", return_value=None), \
+                mock.patch.dict(os.environ, {"BRIDGE_OFFLINE": ""}), \
+                mock.patch.object(models, "hf_json",
+                                  return_value={"gated": "manual"}) as api:
+            opts = cli.resolve_up_options(args, {})
+        self.assertTrue(opts["gated"])
+        self.assertTrue(opts["needs_hf_token"])
+        api.assert_called_once_with("/org/external")
+
+    def test_abort_before_bootstrap_cleans_remote_token_file(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {
+            "COLAB_T3_HOME": str(tmp / "state"), "HF_TOKEN": "hf_pc_token_123"})
+        env.start()
+        self.addCleanup(env.stop)
+        args = cli.build_parser().parse_args([
+            "up", "--session", "s", "--no-configure", "--tunnel", "ssh",
+            "--drive", "--needs-hf-token"])
+        with mock.patch.object(cli, "load_state", return_value={}), \
+                mock.patch.object(cli, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(cli, "get_sessions",
+                                  return_value={"s": {"hardware": "A100"}}), \
+                mock.patch.object(cli, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(cli, "port_in_use", return_value=False), \
+                mock.patch.object(cli, "_upload_hf_token") as upload, \
+                mock.patch.object(cli, "run_stream", return_value=(1, "")) as drive, \
+                mock.patch.object(cli, "run_remote",
+                                  return_value=(0, "", {"ok": True, "removed": True})) as remote:
+            with self.assertRaises(cli.ToolError) as caught:
+                cli.cmd_up(args)
+        self.assertIn("Drive", str(caught.exception))
+        upload.assert_called_once()
+        drive.assert_called_once()
+        remote.assert_called_once()
+        self.assertEqual(remote.call_args.args[2], {"action": "cleanup_hf_token"})
+
+    def test_agent_cleanup_action_removes_only_token_file(self):
+        agent = load_agent()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        token = tmp / "token"
+        token.write_text("hf_x\n", encoding="utf-8")
+        other = tmp / "keep"
+        other.write_text("keep", encoding="utf-8")
+        with mock.patch.object(agent, "HF_TOKEN_FILE", token):
+            result = agent.action_cleanup_hf_token({})
+        self.assertTrue(result["removed"])
+        self.assertFalse(token.exists())
+        self.assertTrue(other.exists())
+
+    def test_agent_token_file_requires_0600_on_posix(self):
+        agent = load_agent()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bad = tmp / "bad-mode"
+        bad.write_text("hf_file_secret\n", encoding="utf-8")
+        bad.chmod(0o644)
+        with mock.patch.object(agent.os, "name", "posix"):
+            with self.assertRaisesRegex(RuntimeError, "0600"):
+                agent._consume_hf_token_file(bad)
+        self.assertFalse(bad.exists())
+        if os.name != "nt":
+            good = tmp / "good-mode"
+            good.write_text("hf_file_secret\n", encoding="utf-8")
+            good.chmod(0o600)
+            with mock.patch.dict(os.environ, {
+                    "HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""}):
+                self.assertEqual(agent._consume_hf_token_file(good), "hf_file_secret")
+            self.assertFalse(good.exists())
+
+
 class UpStateTests(unittest.TestCase):
     def _run_up(self, smoke_side_effect, bootstrap_extra=None, args_extra=(),
                 failure=None):

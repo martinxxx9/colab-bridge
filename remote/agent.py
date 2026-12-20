@@ -3,7 +3,7 @@
     colab exec -s SESION --timeout 0 -f <archivo>
 
 El orquestador local antepone una linea `PARAMS = json.loads(...)`. Acciones:
-bootstrap, cloudflared, status, logs y stop.
+bootstrap, cloudflared, status, logs, stop y cleanup_hf_token.
 
 Solo usa la biblioteca estandar; instala `huggingface_hub[hf_xet]` si falta.
 Los motores Safetensors (vLLM / fork Mistral) se instalan solo en esta VM y
@@ -20,6 +20,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -186,6 +187,17 @@ def _consume_hf_token_file(path=None):
     path = Path(path or HF_TOKEN_FILE)
     if path.is_symlink() or not path.is_file():
         raise RuntimeError("No se encontro el archivo temporal del token HF en la VM.")
+    if os.name != "nt":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError as exc:
+            raise RuntimeError("No se pudo comprobar el archivo temporal del token HF en la VM.") from exc
+        if mode != 0o600:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise RuntimeError("El archivo temporal del token HF debe tener permisos 0600.")
     try:
         raw = path.read_text(encoding="utf-8")[:1024].strip()
     except OSError as exc:
@@ -3865,6 +3877,19 @@ def action_stop(params):
     return {"action": "stop", "stopped": True}
 
 
+def action_cleanup_hf_token(params):
+    """Borra el archivo temporal del token si el `up` aborto antes del bootstrap."""
+    removed = False
+    try:
+        if HF_TOKEN_FILE.exists() and not HF_TOKEN_FILE.is_symlink():
+            HF_TOKEN_FILE.unlink()
+            removed = True
+    except OSError as exc:
+        return {"action": "cleanup_hf_token", "removed": False,
+                "error": redact(str(exc))}
+    return {"action": "cleanup_hf_token", "removed": removed}
+
+
 # ---------------------------------------------------------------------------
 # Entrada
 # ---------------------------------------------------------------------------
@@ -3889,6 +3914,8 @@ def main():
         elif action == "stop":
             with action_lock():
                 result = action_stop(params)
+        elif action == "cleanup_hf_token":
+            result = action_cleanup_hf_token(params)
         else:
             raise RuntimeError(f"Accion remota desconocida: {action!r}")
         if nonce:
