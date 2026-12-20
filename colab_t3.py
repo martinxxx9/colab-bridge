@@ -23,6 +23,7 @@ import argparse
 import base64
 import codecs
 import contextlib
+import http.client
 import json
 import math
 import os
@@ -52,6 +53,9 @@ except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None  # type: ignore[assignment]
 
 VERSION = "1.5.5"
+# Si no se conoce la KV real del modelo (p. ej. GGUF externo sin metadatos),
+# margen conservador en KiB/token, alineado con models.UNKNOWN_KV_KIB.
+UNKNOWN_KV_KIB = 512
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -112,6 +116,8 @@ BOOTSTRAP_IDLE_TIMEOUT = 300
 DRIVE_TIMEOUT = 600
 STOP_TIMEOUT = 60
 STREAM_OUTPUT_LIMIT = 256 * 1024
+STREAM_PENDING_LIMIT = 16 * 1024
+CAPTURE_OUTPUT_LIMIT = 256 * 1024
 LOCAL_TIMEOUT_GRACE = 30
 TUNNEL_RETRY_ATTEMPTS = 3
 GRAB_COMMAND_TIMEOUT = 180
@@ -285,11 +291,65 @@ def _upload_hf_token(colab, session, token):
             pass
 
 
+def _start_bounded_reader(stream, limit):
+    """Drena el pipe en segundo plano reteniendo solo los ultimos `limit` chars."""
+    chunks = deque()
+    total = [0]
+
+    def remember(text):
+        if not text:
+            return
+        chunks.append(text)
+        total[0] += len(text)
+        excess = total[0] - limit
+        while excess > 0 and chunks:
+            head = chunks[0]
+            if len(head) <= excess:
+                excess -= len(head)
+                total[0] -= len(head)
+                chunks.popleft()
+            else:
+                chunks[0] = head[excess:]
+                total[0] -= excess
+                excess = 0
+
+    result = [""]
+
+    def worker():
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        try:
+            try:
+                fd = stream.fileno()
+            except Exception:
+                fd = None
+            while True:
+                if fd is not None:
+                    data = os.read(fd, 4096)
+                else:
+                    data = stream.read(4096)
+                if not data:
+                    break
+                if isinstance(data, bytes):
+                    remember(decoder.decode(data))
+                else:
+                    remember(decoder.decode(str(data).encode("utf-8", "replace")))
+            remember(decoder.decode(b"", final=True))
+        except Exception:
+            pass
+        finally:
+            result[0] = "".join(chunks)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return result, thread
+
+
 def run_capture(cmd, timeout=None, env=None, cwd=None):
     """Ejecuta un comando sin mostrar salida; devuelve CompletedProcess (texto).
 
     El proceso tiene su propio grupo/sesion para poder matar tambien a sus
-    descendientes (pip, git, etc.) cuando vence el timeout.
+    descendientes (pip, git, etc.) cuando vence el timeout. La salida se
+    drena siempre pero se retiene acotada para no agotar la memoria.
     """
     if env is None:
         env = colab_env()
@@ -306,16 +366,28 @@ def run_capture(cmd, timeout=None, env=None, cwd=None):
         creationflags=_child_process_flags(new_group=True),
         start_new_session=(os.name != "nt"),
     )
+    holder, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
     try:
-        stdout, _ = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         kill_process_tree(proc.pid)
         try:
-            proc.communicate(timeout=10)
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        reader.join(timeout=5)
+        try:
+            proc.stdout.close()
         except Exception:
             pass
         raise
-    return subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode, stdout or "", None)
+    reader.join(timeout=5)
+    try:
+        proc.stdout.close()
+    except Exception:
+        pass
+    return subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode,
+                                       holder[0] or "", None)
 
 
 def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=None,
@@ -372,6 +444,7 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
 
     hidden = tuple(hide_prefixes or ())
     pending = ""
+    pending_over = False
 
     def show_line(line):
         clean = ANSI_RE.sub("", line)
@@ -380,8 +453,38 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
         sys.stdout.write(_clean(line))
         sys.stdout.flush()
 
+    def feed_pending(text):
+        nonlocal pending, pending_over
+        index = 0
+        while index < len(text):
+            if text[index] == "\n":
+                if pending_over:
+                    pending += "... [linea larga omitida]"
+                    pending_over = False
+                show_line(pending + "\n")
+                pending = ""
+                index += 1
+                continue
+            if pending_over:
+                next_newline = text.find("\n", index)
+                if next_newline < 0:
+                    return
+                index = next_newline
+                continue
+            next_newline = text.find("\n", index)
+            end = len(text) if next_newline < 0 else next_newline
+            part = text[index:end]
+            room = STREAM_PENDING_LIMIT - len(pending)
+            if len(part) > room:
+                pending += part[:max(0, room)]
+                pending_over = True
+                index = end
+            else:
+                pending += part
+                index = end
+
     def reader():
-        nonlocal pending
+        nonlocal pending, pending_over
         try:
             while True:
                 data = os.read(proc.stdout.fileno(), 4096)
@@ -397,10 +500,7 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
                     remember(text)
                     if echo:
                         if hidden:
-                            pending += text
-                            while "\n" in pending:
-                                line, pending = pending.split("\n", 1)
-                                show_line(line + "\n")
+                            feed_pending(text)
                         else:
                             sys.stdout.write(_clean(text))
                             sys.stdout.flush()
@@ -410,11 +510,13 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
                 remember(tail)
                 if echo:
                     if hidden:
-                        pending += tail
+                        feed_pending(tail)
                     else:
                         sys.stdout.write(_clean(tail))
                         sys.stdout.flush()
-            if echo and hidden and pending:
+            if echo and hidden and (pending or pending_over):
+                if pending_over:
+                    pending += "... [linea larga omitida]"
                 show_line(pending)
                 pending = ""
         except Exception:
@@ -1032,7 +1134,7 @@ _STATE_INT_KEYS = set(_STATE_INT_BOUNDS)
 _STATE_FLOAT_KEYS = set(_STATE_FLOAT_BOUNDS)
 _STATE_BOOL_KEYS = {
     "high_mem", "secure", "active", "vision", "configured", "tools_ok",
-    "chat_ok", "tools_supported", "reasoning", "vision_ok",
+    "chat_ok", "tools_supported", "kv_known", "reasoning", "vision_ok",
 }
 _STATE_STR_KEYS = {
     "session", "repo", "quant", "model_file", "mmproj_file", "alias",
@@ -2132,6 +2234,126 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_OPEN_STATE = threading.local()
+
+
+def _open_remaining():
+    state = getattr(_OPEN_STATE, "state", None)
+    if state is None:
+        return None
+    remaining = state["deadline"] - time.monotonic()
+    cap = state.get("max_timeout")
+    return min(remaining, cap) if cap is not None else remaining
+
+
+def _register_open_socket(sock):
+    state = getattr(_OPEN_STATE, "state", None)
+    if state is None:
+        return
+    with state["lock"]:
+        state["sock"] = sock
+        expired = state["expired"]
+        remaining = state["deadline"] - time.monotonic()
+        cap = state.get("max_timeout")
+        if cap is not None:
+            remaining = min(remaining, cap)
+    if expired or remaining <= 0:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise TimeoutError("tiempo total agotado")
+    try:
+        sock.settimeout(max(0.001, remaining))
+    except OSError:
+        pass
+
+
+class _BoundedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        remaining = _open_remaining()
+        if remaining is not None:
+            if remaining <= 0:
+                raise TimeoutError("tiempo total agotado")
+            self.timeout = max(0.001, remaining)
+        super().connect()
+        _register_open_socket(self.sock)
+
+
+class _BoundedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        remaining = _open_remaining()
+        if remaining is not None:
+            if remaining <= 0:
+                raise TimeoutError("tiempo total agotado")
+            self.timeout = max(0.001, remaining)
+        super().connect()
+        _register_open_socket(self.sock)
+
+
+class _BoundedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_BoundedHTTPConnection, req)
+
+
+class _BoundedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_BoundedHTTPSConnection, req, context=self._context)
+
+
+def _open_with_deadline(opener, req, deadline, max_timeout=None):
+    """Abre la peticion con la cota total cubriendo conexion y cabeceras."""
+    now = time.monotonic()
+    remaining = deadline - now
+    if remaining <= 0:
+        raise TimeoutError("tiempo total agotado")
+    cap = remaining if max_timeout is None else max(0.001, float(max_timeout))
+    state = {"deadline": deadline, "lock": threading.Lock(), "sock": None,
+             "expired": False, "done": False, "max_timeout": cap}
+
+    def expire():
+        with state["lock"]:
+            if state["done"] or state["expired"]:
+                return
+            state["expired"] = True
+            sock = state["sock"]
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    timer = threading.Timer(remaining, expire)
+    timer.daemon = True
+    timer.start()
+    _OPEN_STATE.state = state
+    try:
+        resp = opener.open(req, timeout=max(0.001, min(remaining, cap)))
+        with state["lock"]:
+            expired = state["expired"]
+            state["done"] = True
+        timer.cancel()
+        if expired or time.monotonic() > deadline:
+            with contextlib.suppress(Exception):
+                resp.close()
+            raise TimeoutError("tiempo total agotado")
+        return resp
+    except Exception:
+        with state["lock"]:
+            state["done"] = True
+            expired = state["expired"]
+        timer.cancel()
+        if expired or time.monotonic() >= deadline:
+            raise TimeoutError("tiempo total agotado") from None
+        raise
+    finally:
+        _OPEN_STATE.state = None
+
+
 def _read_http_body(resp, deadline):
     chunks = []
     total = 0
@@ -2141,10 +2363,15 @@ def _read_http_body(resp, deadline):
             raise TimeoutError("tiempo total agotado")
         try:
             sock = resp.fp.raw._sock
-            sock.settimeout(max(0.05, remaining))
+            sock.settimeout(max(0.001, remaining))
         except Exception:
             pass
-        chunk = resp.read(65536)
+        try:
+            chunk = resp.read(65536)
+        except Exception as exc:
+            if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+                raise TimeoutError("tiempo total agotado") from None
+            raise
         if not chunk:
             break
         total += len(chunk)
@@ -2167,14 +2394,15 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
     if api_key:
         # La clave pertenece al endpoint original, nunca al destino de una redirección.
         req.add_unredirected_header("Authorization", "Bearer " + api_key)
-    handlers = [_SafeRedirectHandler()]
+    handlers = [_SafeRedirectHandler(), _BoundedHTTPHandler(), _BoundedHTTPSHandler()]
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     if host in ("127.0.0.1", "localhost", "::1"):
         handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
-    deadline = time.monotonic() + max(0.05, float(timeout))
+    timeout_value = max(0.05, float(timeout))
+    deadline = time.monotonic() + timeout_value
     try:
-        with opener.open(req, timeout=max(0.05, float(timeout))) as resp:
+        with _open_with_deadline(opener, req, deadline, timeout_value) as resp:
             if time.monotonic() > deadline:
                 raise TimeoutError("tiempo total agotado")
             raw = _read_http_body(resp, deadline)
@@ -2188,7 +2416,9 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
             return None, None, "tiempo total agotado"
         try:
             raw = _read_http_body(exc, deadline)
-        except Exception:
+        except Exception as body_exc:
+            if isinstance(body_exc, TimeoutError) or time.monotonic() >= deadline:
+                return None, None, "tiempo total agotado"
             raw = ""
         try:
             body = json.loads(raw) if raw.strip() else None
@@ -2196,6 +2426,8 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
             body = None
         return exc.code, body, raw
     except Exception as exc:  # URLError, timeout, conexion rechazada...
+        if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+            return None, None, "tiempo total agotado"
         return None, None, str(exc)
 
 
@@ -3455,9 +3687,9 @@ def resolve_up_options(args, previous):
         raise ToolError("--model-sizes no valido.")
     if raw_hashes and not model_hashes:
         raise ToolError("--model-hashes no valido.")
-    if model_sizes and len(model_sizes) != len(model_files):
+    if model_sizes and len(model_sizes) != (len(model_files) if model_files else (1 if fmt == "gguf" else 0)):
         raise ToolError("--model-sizes debe tener un tamano por archivo de --model-files.")
-    if model_hashes and len(model_hashes) != len(model_files):
+    if model_hashes and len(model_hashes) != (len(model_files) if model_files else (1 if fmt == "gguf" else 0)):
         raise ToolError("--model-hashes debe tener un hash por archivo de --model-files.")
 
     if fmt == "safetensors":
@@ -3605,17 +3837,42 @@ def resolve_up_options(args, previous):
     if context_limit <= 0 and fmt == "gguf":
         context_limit = _catalog_context_limit(repo, model_file, quant)
     raw_kv = getattr(args, "kv_kib", None)
-    if raw_kv is None:
+    if getattr(args, "kv_unknown", False):
+        kv_kib = UNKNOWN_KV_KIB
+        kv_known = False
+    elif raw_kv is None:
         if catalog_model is not None and catalog_model.kv > 0:
             kv_kib = int(catalog_model.kv)
+            kv_known = bool(getattr(catalog_model, "kv_known", True))
+            if not kv_known:
+                kv_kib = max(kv_kib, UNKNOWN_KV_KIB)
         elif repo == base.get("repo"):
-            kv_kib = _state_int(base.get("kv_kib"), 128) or 128
+            inherited_kv = _state_int(base.get("kv_kib"), None)
+            saved_known = base.get("kv_known")
+            if inherited_kv is None or inherited_kv <= 0:
+                kv_kib = UNKNOWN_KV_KIB
+                kv_known = False
+            elif isinstance(saved_known, bool):
+                kv_known = saved_known
+                kv_kib = inherited_kv if kv_known else max(inherited_kv, UNKNOWN_KV_KIB)
+            elif catalog_model is not None and getattr(catalog_model, "kv_known", True):
+                kv_kib = inherited_kv
+                kv_known = True
+            else:
+                # Estado legado sin kv_known de un modelo externo: el 128
+                # antiguo era relleno, no una KV real conocida.
+                kv_kib = UNKNOWN_KV_KIB
+                kv_known = False
         else:
-            kv_kib = 128
+            kv_kib = UNKNOWN_KV_KIB
+            kv_known = False
     else:
         kv_kib = _state_int(raw_kv, None)
         if kv_kib is None or kv_kib <= 0:
-            kv_kib = 128
+            kv_kib = UNKNOWN_KV_KIB
+            kv_known = False
+        else:
+            kv_known = True
     raw_size = getattr(args, "size_gib", None)
     if raw_size is None:
         if catalog_model is not None:
@@ -3677,6 +3934,7 @@ def resolve_up_options(args, previous):
         "model_sizes": model_sizes,
         "model_hashes": model_hashes,
         "kv_kib": kv_kib,
+        "kv_known": kv_known,
         "kv_full_kib": sliding["kv_full_kib"],
         "kv_sliding_kib": sliding["kv_sliding_kib"],
         "kv_window": sliding["kv_window"],
@@ -3729,7 +3987,8 @@ def _provisional_state(opts, previous):
         "model_files": opts.get("model_files", []),
         "model_sizes": opts.get("model_sizes", []),
         "model_hashes": opts.get("model_hashes", []),
-        "kv_kib": opts.get("kv_kib", 128),
+        "kv_kib": opts.get("kv_kib", UNKNOWN_KV_KIB),
+        "kv_known": opts.get("kv_known", False),
         "kv_full_kib": opts.get("kv_full_kib", 0),
         "kv_sliding_kib": opts.get("kv_sliding_kib", 0),
         "kv_window": opts.get("kv_window", 0),
@@ -4187,7 +4446,8 @@ def _cmd_up_locked(args):
             "model_files": opts.get("model_files", []),
             "model_sizes": opts.get("model_sizes", []),
             "model_hashes": opts.get("model_hashes", []),
-            "kv_kib": opts.get("kv_kib", 128),
+            "kv_kib": opts.get("kv_kib", UNKNOWN_KV_KIB),
+            "kv_known": opts.get("kv_known", False),
             "kv_full_kib": opts.get("kv_full_kib", 0),
             "kv_sliding_kib": opts.get("kv_sliding_kib", 0),
             "kv_window": opts.get("kv_window", 0),
@@ -4872,6 +5132,8 @@ def add_up_arguments(parser):
                         help="SHA-256 esperado (LFS OID) de cada archivo, separado por comas.")
     parser.add_argument("--kv-kib", type=int, default=None,
                         help="Coste estimado de KV cache en KiB por token (GGUF y Safetensors).")
+    parser.add_argument("--kv-unknown", action="store_true",
+                        help="Marcar la KV como desconocida (512 KiB/token conservadores; prioridad sobre la herencia).")
     parser.add_argument("--kv-full-kib", type=int, default=None,
                         help="KV por token de las capas full-attention (modelos sliding/hibridos).")
     parser.add_argument("--kv-sliding-kib", type=int, default=None,
