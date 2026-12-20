@@ -238,5 +238,118 @@ class SecretsAndLogsTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
 
 
+class StateMigrationTests(unittest.TestCase):
+    def test_state_is_normalized_and_bounded_on_load(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp)}))
+        raw = {
+            "schema_version": 1, "session": "  colab-bridge  ",
+            "repo": "org/model", "every": -5, "output": -9,
+            "local_port": 99999, "remote_port": 0, "context_requested": 10**12,
+            "kv_kib": -3, "tunnel_pid": -4, "download_gib": -2,
+            "temperature": 99, "top_p": -1, "top_k": 10**9, "min_p": 2,
+            "api_key": "clave con espacio", "tunnel_url": "https://evil.example/v1",
+            "tunnel_mode": "otro", "tunnel_identity": "no",
+            "orphaned_credentials": {"no": "lista"}, "unknown_key": "x",
+            "gpu": 42, "high_mem": "no", "model_files": "a.gguf, b.gguf",
+            "model_sizes": "10, nope", "model_hashes": "bad",
+            "credential_error": "stale", "vram_gib": "Infinity",
+        }
+        ct.state_path().write_text(json.dumps(raw), encoding="utf-8")
+        loaded = ct.load_state()
+        self.assertEqual(loaded["session"], "colab-bridge")
+        self.assertEqual(loaded["every"], ct.MIN_EVERY)
+        self.assertEqual(loaded["output"], 1)
+        self.assertEqual(loaded["local_port"], 65535)
+        self.assertEqual(loaded["remote_port"], 1)
+        self.assertEqual(loaded["context_requested"], 1048576)
+        self.assertEqual(loaded["kv_kib"], 0)
+        self.assertNotIn("tunnel_pid", loaded)
+        self.assertEqual(loaded["download_gib"], 0.0)
+        self.assertEqual(loaded["temperature"], 5.0)
+        self.assertEqual(loaded["top_p"], 0.0)
+        self.assertEqual(loaded["top_k"], 1000000)
+        self.assertEqual(loaded["min_p"], 1.0)
+        self.assertNotIn("api_key", loaded)
+        self.assertNotIn("tunnel_url", loaded)
+        self.assertNotIn("tunnel_mode", loaded)
+        self.assertNotIn("tunnel_identity", loaded)
+        self.assertNotIn("orphaned_credentials", loaded)
+        self.assertEqual(loaded["unknown_key"], "x")
+        self.assertNotIn("gpu", loaded)
+        self.assertNotIn("credential_error", loaded)
+        self.assertNotIn("vram_gib", loaded)
+        self.assertEqual(loaded["model_files"], ["a.gguf", "b.gguf"])
+        self.assertEqual(loaded["model_sizes"], [])
+        self.assertEqual(loaded["model_hashes"], [])
+        self.assertEqual(loaded["schema_version"], ct.STATE_SCHEMA_VERSION)
+        self.assertFalse(loaded["high_mem"])
+        args = ct.build_parser().parse_args(["up", "--opencode-config", "x.json"])
+        opts = ct.resolve_up_options(args, loaded)
+        self.assertTrue(1 <= opts["local_port"] <= 65535)
+        self.assertTrue(opts["output"] > 0)
+
+    def test_load_state_uses_same_lock_as_save_state(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp)}))
+        ct.save_state({"session": "s", "api_key": "k"})
+        seen = []
+        real_lock = ct.file_lock
+
+        @contextlib.contextmanager
+        def spy(path, timeout=15.0):
+            seen.append(Path(path).name)
+            with real_lock(path, timeout=timeout):
+                yield
+
+        with mock.patch.object(ct, "file_lock", spy):
+            self.assertEqual(ct.load_state()["session"], "s")
+            ct.save_state({"session": "s2", "api_key": "k"})
+        self.assertEqual(seen.count("state.lock"), 2)
+        self.assertFalse((tmp / "state.lock").exists())
+
+    def test_partial_legacy_migration_completes_missing_files(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = tmp / "home"
+        legacy = home / ".colab-t3"
+        legacy.mkdir(parents=True)
+        (legacy / "state.json").write_text(
+            json.dumps({"session": "legacy", "schema_version": 1}), encoding="utf-8")
+        (legacy / "studio.ini").write_text("[General]\nlang=es\n", encoding="utf-8")
+        (legacy / "catalog.json").write_text("[]\n", encoding="utf-8")
+        target = tmp / "target"
+        target.mkdir()
+        (target / "state.json").write_text(
+            json.dumps({"session": "partial", "schema_version": 1}), encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("COLAB_T3_HOME", None)
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(Path, "home", return_value=home):
+            self.assertTrue(ct._migrate_legacy_state(target))
+            self.assertEqual((target / "studio.ini").read_text(encoding="utf-8"),
+                             "[General]\nlang=es\n")
+            self.assertTrue((target / "catalog.json").is_file())
+            self.assertTrue((target / ct.LEGACY_MIGRATION_MARKER).is_file())
+            # El estado que ya estaba en el destino no se pisa.
+            self.assertEqual(json.loads((target / "state.json").read_text(encoding="utf-8"))["session"],
+                             "partial")
+            self.assertFalse(ct._migrate_legacy_state(target))
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE((target / "state.json").stat().st_mode), 0o600)
+
+    def test_orphan_cleanup_skips_active_and_unidentifiable_ids(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp)}))
+        vault = mock.Mock()
+        state = {"session": "s", "credential": "s",
+                 "orphaned_credentials": ["s", "old-1", "bad id", "old-1", 7]}
+        with mock.patch.dict(sys.modules, keyring=vault), \
+                mock.patch.object(ct, "warn"):
+            ct._cleanup_orphaned_credentials(state)
+        deleted = [call.args for call in vault.delete_password.call_args_list]
+        self.assertEqual(deleted, [("Colab Bridge", "old-1")])
+        self.assertNotIn("orphaned_credentials", state)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

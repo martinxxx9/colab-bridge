@@ -771,18 +771,18 @@ def _migrate_legacy_state(target=None):
     legacy = (Path.home() / ".colab-t3").resolve()
     if target == legacy:
         return False
+    if (target / LEGACY_MIGRATION_MARKER).exists():
+        return False
+    if not (legacy / "state.json").is_file():
+        return False
     try:
-        if ((target / LEGACY_MIGRATION_MARKER).exists()
-                or (target / "state.json").exists()
-                or (target / "studio.ini").exists()
-                or not (legacy / "state.json").is_file()):
-            return False
         target.mkdir(parents=True, exist_ok=True)
         for name in LEGACY_MIGRATION_FILES:
             source = legacy / name
             destination = target / name
             if source.is_file() and not destination.exists():
-                _atomic_write_bytes(destination, source.read_bytes())
+                mode = 0o600 if name == "state.json" else None
+                _atomic_write_bytes(destination, source.read_bytes(), mode=mode)
         if (target / "state.json").is_file():
             _atomic_write_bytes(target / LEGACY_MIGRATION_MARKER,
                                 b"migrated from ~/.colab-t3\n")
@@ -802,23 +802,58 @@ def state_path():
     return state_dir() / "state.json"
 
 
-_STATE_INT_KEYS = {
-    "every", "context_requested", "output", "local_port", "remote_port",
-    "kv_kib", "kv_full_kib", "kv_sliding_kib", "kv_window", "context_limit",
-    "context", "tunnel_pid", "remote_vram_mib", "vram_gib",
+_STATE_INT_BOUNDS = {
+    "every": (MIN_EVERY, 86400),
+    "context_requested": (0, 1048576),
+    "output": (1, 1048576),
+    "local_port": (1, 65535),
+    "remote_port": (1, 65535),
+    "kv_kib": (0, 1048576),
+    "kv_full_kib": (0, 1048576),
+    "kv_sliding_kib": (0, 1048576),
+    "kv_window": (0, 65536),
+    "context_limit": (0, 1048576),
+    "context": (0, 1048576),
+    "tunnel_pid": (1, 2**31 - 1),
+    "top_k": (0, 1000000),
 }
-_STATE_FLOAT_KEYS = {"download_gib", "model_size_gb", "size_gib", "projection_gib"}
+_STATE_FLOAT_BOUNDS = {
+    "download_gib": (0.0, 1_000_000.0),
+    "model_size_gb": (0.0, 1_000_000.0),
+    "size_gib": (0.0, 1_000_000.0),
+    "projection_gib": (0.0, 1_000_000.0),
+    "vram_gib": (0.0, 1_000_000.0),
+    "remote_vram_mib": (0.0, 1_000_000_000.0),
+    "session_started_at": (0.0, 4102444800.0),
+    "temperature": (0.0, 5.0),
+    "top_p": (0.0, 1.0),
+    "min_p": (0.0, 1.0),
+}
+_STATE_INT_KEYS = set(_STATE_INT_BOUNDS)
+_STATE_FLOAT_KEYS = set(_STATE_FLOAT_BOUNDS)
 _STATE_BOOL_KEYS = {
     "high_mem", "secure", "active", "vision", "configured", "tools_ok",
-    "chat_ok", "tools_supported",
+    "chat_ok", "tools_supported", "reasoning", "vision_ok",
 }
 _STATE_STR_KEYS = {
     "session", "repo", "quant", "model_file", "mmproj_file", "alias",
     "provider", "display_name", "gpu", "max_wait", "tunnel_pref", "tunnel_mode",
     "llama_tag", "opencode_config", "api_key", "identity", "backend", "format",
     "architecture", "resolved_model_id", "client", "updated_at", "gpu_name",
-    "driver", "credential", "gpu_grabbed",
+    "driver", "credential", "gpu_grabbed", "tunnel_url", "reasoning_parser",
+    "remote_instance_id", "remote_config_hash",
 }
+_STATE_STR_LIMITS = {
+    "api_key": 512, "display_name": 300, "session": 128, "alias": 128,
+    "provider": 128, "opencode_config": 4096, "tunnel_url": 2048,
+    "identity": 4096, "model_file": 512, "mmproj_file": 512,
+    "remote_instance_id": 256, "remote_config_hash": 256,
+}
+_STATE_KNOWN_KEYS = (set(_STATE_INT_KEYS) | set(_STATE_FLOAT_KEYS)
+                     | _STATE_BOOL_KEYS | _STATE_STR_KEYS
+                     | {"model_files", "model_sizes", "model_hashes",
+                        "orphaned_credentials", "tunnel_identity",
+                        "schema_version"})
 
 
 def _state_int(value, default=None):
@@ -904,32 +939,31 @@ def _state_hash_list(value):
 
 
 def _normalize_state(data):
-    """Valida/coacciona tipos del estado para no romper con ediciones manuales."""
+    """Valida, normaliza y acota el estado para no romper con ediciones manuales."""
     if not isinstance(data, dict):
         return {}
-        return {}
     result = dict(data)
-    for key in _STATE_INT_KEYS:
+    for key in ("credential_error", "credential_missing"):
+        result.pop(key, None)
+    for key, (low, high) in _STATE_INT_BOUNDS.items():
         if key in result and result[key] is not None:
-            if key in ("vram_gib", "remote_vram_mib"):
-                number = _state_float(result[key])
-                if number is None:
-                    result.pop(key, None)
-                else:
-                    result[key] = number
-                continue
             number = _state_int(result[key])
             if number is None:
                 result.pop(key, None)
+            elif key == "tunnel_pid":
+                if number <= 0 or number > high:
+                    result.pop(key, None)
+                else:
+                    result[key] = number
             else:
-                result[key] = number
-    for key in _STATE_FLOAT_KEYS:
+                result[key] = max(low, min(high, number))
+    for key, (low, high) in _STATE_FLOAT_BOUNDS.items():
         if key in result and result[key] is not None:
             number = _state_float(result[key])
             if number is None:
                 result.pop(key, None)
             else:
-                result[key] = number
+                result[key] = max(low, min(high, number))
     for key in _STATE_BOOL_KEYS:
         if key in result and result[key] is not None:
             value = _state_bool(result[key])
@@ -938,14 +972,77 @@ def _normalize_state(data):
             else:
                 result[key] = value
     for key in _STATE_STR_KEYS:
-        if key in result and not isinstance(result[key], str):
+        if key not in result:
+            continue
+        value = result[key]
+        if not isinstance(value, str):
             result.pop(key, None)
+            continue
+        value = value.strip()
+        limit = _STATE_STR_LIMITS.get(key, 1024)
+        if (len(value) > limit or any(ch in value for ch in "\x00\r\n")):
+            result.pop(key, None)
+            continue
+        if key == "api_key" and value and (
+                len(value) > 512 or any(ch.isspace() or ord(ch) < 32 for ch in value)):
+            result.pop(key, None)
+            continue
+        if key == "tunnel_url" and value and not _trusted_endpoint_url(value):
+            result.pop(key, None)
+            continue
+        if key == "tunnel_mode" and value and value not in ("ssh", "cloudflared"):
+            result.pop(key, None)
+            continue
+        if key == "tunnel_pref" and value and value not in ("auto", "ssh", "cloudflared"):
+            result.pop(key, None)
+            continue
+        if key == "llama_tag" and value and value not in KNOWN_LLAMA_TAGS:
+            result.pop(key, None)
+            continue
+        # No se fuerzan claves desconocidas: pueden venir de ediciones futuras.
+        if key == "format" and value and value not in ("gguf", "safetensors"):
+            result.pop(key, None)
+            continue
+        result[key] = value
     if "model_files" in result:
-        result["model_files"] = _state_string_list(result["model_files"])
+        files = []
+        for item in _state_string_list(result["model_files"]):
+            item = item.strip()
+            if (item and len(item) <= 512
+                    and not any(ch in item for ch in "\x00\r\n")):
+                files.append(item)
+        result["model_files"] = files
     if "model_sizes" in result:
         result["model_sizes"] = _state_int_list(result["model_sizes"])
     if "model_hashes" in result:
         result["model_hashes"] = _state_hash_list(result["model_hashes"])
+    if "orphaned_credentials" in result:
+        raw = result["orphaned_credentials"]
+        items = raw if isinstance(raw, (list, tuple)) else []
+        orphans = []
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            item = item.strip()
+            if item and len(item) <= 128 and item not in orphans:
+                orphans.append(item)
+        if orphans:
+            result["orphaned_credentials"] = orphans
+        else:
+            result.pop("orphaned_credentials", None)
+    if "tunnel_identity" in result:
+        raw = result["tunnel_identity"]
+        identity = {}
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                if (isinstance(key, str) and isinstance(value, str)
+                        and len(value) <= 1024
+                        and not any(ch in value for ch in "\x00\r\n")):
+                    identity[key] = value
+        if identity:
+            result["tunnel_identity"] = identity
+        else:
+            result.pop("tunnel_identity", None)
     result["schema_version"] = STATE_SCHEMA_VERSION
     return result
 
@@ -1173,9 +1270,27 @@ def _cleanup_orphaned_credentials(state, announce=True):
     if not isinstance(orphans, list) or not orphans:
         state.pop("orphaned_credentials", None)
         return False
+    protected = set()
+    for key in ("session", "credential"):
+        value = state.get(key)
+        if isinstance(value, str) and value:
+            protected.add(value)
     remaining = []
+    seen = set()
     for credential_id in orphans:
-        if not credential_id:
+        if not isinstance(credential_id, str):
+            continue
+        credential_id = credential_id.strip()
+        if not credential_id or credential_id in seen:
+            continue
+        seen.add(credential_id)
+        # Solo se borra lo que se identifica con seguridad como huerfano: nunca
+        # la sesion/credencial activa ni identificadores con formato inesperado.
+        if (credential_id in protected
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", credential_id)):
+            if announce:
+                warn(f"Se omite la credencial huerfana '{credential_id}': no se puede "
+                     "identificar con seguridad.")
             continue
         ok, err = _keyring_delete(credential_id)
         if not ok:
@@ -1219,8 +1334,7 @@ def _apply_stored_credential(data):
     return data
 
 
-def load_state(resolve_credentials=True):
-    path = state_path()
+def _load_state_locked(path, resolve_credentials):
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -1254,6 +1368,14 @@ def load_state(resolve_credentials=True):
     if not resolve_credentials:
         return data
     return _apply_stored_credential(data)
+
+
+def load_state(resolve_credentials=True):
+    path = state_path()
+    if not path.parent.is_dir():
+        return {}
+    with file_lock(path.parent / "state.lock", timeout=15.0):
+        return _load_state_locked(path, resolve_credentials)
 
 
 def _replace_json(path, data, mode=None):
