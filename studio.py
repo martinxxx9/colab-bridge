@@ -1178,7 +1178,8 @@ class Studio(QWidget):
         self._catalog_manual = False
         self._version_manual = False
         self.catalog_health = {}
-        self.next_catalog_check = time.monotonic() + CATALOG_HEALTH_INTERVAL
+        # El primer HEAD del catalogo se hace en el siguiente tick, no a +6 h.
+        self.next_catalog_check = time.monotonic()
         self.session_started_at = None
         self._log_secrets = []
         self.session = cli.DEFAULT_SESSION
@@ -3435,10 +3436,15 @@ class Studio(QWidget):
         if not directory:
             return
         try:
+            env = cli.colab_env()
             if os.name == "nt":
-                subprocess.Popen([exe], cwd=directory, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                subprocess.Popen([exe], cwd=directory, env=env,
+                                 creationflags=subprocess.CREATE_NEW_CONSOLE)
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", "-a", "Terminal", directory])
+                # `open -a Terminal` no permite inyectar el entorno en el shell
+                # que abre Terminal; se pasa un entorno limpio al lanzador como
+                # mejor esfuerzo (si Terminal ya esta abierto puede ignorarlo).
+                subprocess.Popen(["open", "-a", "Terminal", directory], env=env)
                 self.hint.setText(self.t("In Terminal run opencode and select the model with /models.",
                                          "En Terminal ejecuta opencode y selecciona el modelo con /models."))
             else:
@@ -3446,7 +3452,7 @@ class Studio(QWidget):
                 if not terminal:
                     return self.error(self.t("Open a terminal in your project and run opencode.",
                                              "Abre una terminal en tu proyecto y ejecuta opencode."))
-                subprocess.Popen([terminal, "-e", exe], cwd=directory)
+                subprocess.Popen([terminal, "-e", exe], cwd=directory, env=env)
         except OSError as exc:
             self.error(str(exc))
 

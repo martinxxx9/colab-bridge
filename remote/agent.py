@@ -10,6 +10,7 @@ Los motores Safetensors (vLLM / fork Mistral) se instalan solo en esta VM y
 solo cuando el modelo elegido los necesita. Nunca trust_remote_code.
 """
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -20,6 +21,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -73,6 +75,10 @@ HF_XET_VERSION = "1.8.2"
 SETUPTOOLS_VERSION = "80.9.0"
 SETUPTOOLS_RUST_VERSION = "1.13.0"
 MISTRAL_COMMON_VERSION = "2.0.0rc1"
+# Pins directos comprobados al reutilizar/instalar. Residual declarado: las
+# dependencias transitivas de pip y la wheel precompilada del fork (fijada por
+# commit, sin SHA-256) no llevan --require-hashes porque deben validarse antes
+# en una VM real.
 HF_HUB_PINS = (f"huggingface_hub[hf_xet]=={HF_HUB_VERSION}",
                f"hf-xet=={HF_XET_VERSION}")
 VLLM_PINS = (f"vllm=={VLLM_VERSION}", f"torch=={TORCH_VERSION}",
@@ -209,8 +215,10 @@ def redact(text, secrets=()):
         if secret:
             out = out.replace(str(secret), "***")
     out = re.sub(r"hf_[A-Za-z0-9]{8,}", "***", out)
-    return re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
-                  r"\1***", out)
+    out = re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
+                 r"\1***", out)
+    return re.sub(r"https?://[a-z0-9-]+\.trycloudflare\.com(?::\d+)?(?:/[^\s\"'<>]*)?",
+                  "***", out, flags=re.I)
 
 
 def log(message=""):
@@ -564,10 +572,64 @@ def tail_file(path, lines=40):
     return "\n".join(text.splitlines()[-lines:])
 
 
+def _ensure_private_file(path, mode=0o600):
+    """POSIX: ajusta permisos de un archivo regular sin seguir symlinks."""
+    if os.name == "nt":
+        return True
+    path = Path(path)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if stat.S_IMODE(info.st_mode) != mode:
+            os.fchmod(fd, mode)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _open_private_log(path):
+    """Crea/trunca un log 0600 sin seguir symlinks."""
+    path = Path(path)
+    if path.is_symlink():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    if os.name != "nt":
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+    return os.fdopen(fd, "wb")
+
+
 def prepare_log(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb"):
+    backup = Path(str(path) + ".1")
+    try:
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+            os.replace(str(path), str(backup))
+            _ensure_private_file(backup, 0o600)
+    except OSError:
+        pass
+    with _open_private_log(path):
         pass
     return path
 
@@ -576,17 +638,21 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
     """Lee la salida del hijo y la escribe en un log acotado con rotacion propia.
 
     Al ser este hilo el unico escritor del archivo, la rotacion no compite con
-    el proceso servidor (que escribe en su pipe, no en el log).
+    el proceso servidor (que escribe en su pipe, no en el log). Los logs se
+    crean con permisos 0600.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    def open_current():
+        return _open_private_log(path)
 
     def pump():
         stream = getattr(proc, "stdout", None)
         current = None
         size = 0
         try:
-            current = open(path, "wb")
+            current = open_current()
             while stream is not None:
                 try:
                     try:
@@ -606,9 +672,10 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
                         backup = Path(str(path) + ".1")
                         try:
                             os.replace(str(path), str(backup))
+                            _ensure_private_file(backup, 0o600)
                         except OSError:
                             pass
-                        current = open(path, "wb")
+                        current = open_current()
                         size = 0
                     except OSError:
                         pass
@@ -669,40 +736,80 @@ else:
 """
 
 
-def _download_progress_bytes(folder, files=None):
+def _hf_short_hash(metadata_name):
+    """Prefijo que usa huggingface_hub en local_dir para los .incomplete."""
+    return base64.urlsafe_b64encode(
+        hashlib.sha1(metadata_name.encode("utf-8")).digest()).decode("ascii")
+
+
+def _download_progress_bytes(folder, files=None, include_incomplete=True):
     """Bytes de progreso de la descarga en curso.
 
-    Con `files` solo cuentan esos destinos finales, los `.incomplete` directos
-    y los temporales `*.incomplete` bajo `.cache/huggingface/download/**`
-    (huggingface_hub los nombra `<hash>.<etag>.incomplete` y solo renombra al
-    destino al completar). Nunca recorre las caches globales HF/Xet: escrituras
-    ajenas no deben simular progreso ni competir con la descarga.
+    Con `files` solo cuentan esos destinos finales y los `.incomplete` que
+    corresponden a cada archivo esperado: por nombre (`<archivo>.incomplete`
+    o `<archivo>.*.incomplete`) o por el prefijo hash que huggingface_hub
+    deriva del `<archivo>.metadata` (`<hash>.<etag>[.<uuid>].incomplete`).
+    Los incompletos ajenos (otros archivos o descargas anteriores) se ignoran.
+    Si hay varios `.incomplete` del mismo archivo (restos de otro etag), solo
+    cuenta el modificado mas recientemente, que es la descarga activa. Por
+    archivo se cuenta el mayor de destino e incompleto, nunca su suma, para no
+    inflar el progreso. Con `include_incomplete=False` solo se miden destinos
+    finales (se usa para lineas base). Nunca se recorre la cache global HF/Xet.
     """
     root = Path(folder)
     names = [str(name) for name in (files or ()) if name]
     if names:
-        total = 0
-        for name in names:
-            for candidate in (root / name, root / (name + ".incomplete")):
+        cache_root = root / ".cache" / "huggingface" / "download"
+        scanned = {}
+
+        def cache_incompletes(directory):
+            if directory not in scanned:
+                items = []
                 try:
-                    if candidate.is_file():
-                        total += candidate.stat().st_size
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            if not entry.name.endswith(".incomplete"):
+                                continue
+                            try:
+                                if entry.is_file():
+                                    info = entry.stat()
+                                    items.append((entry.name, info.st_size,
+                                                  info.st_mtime_ns))
+                            except OSError:
+                                pass
                 except OSError:
                     pass
-        download_cache = root / ".cache" / "huggingface" / "download"
-        try:
-            has_cache = download_cache.is_dir()
-        except OSError:
-            has_cache = False
-        if has_cache:
-            for dirpath, _dirnames, filenames in os.walk(download_cache):
-                for filename in filenames:
-                    if not filename.endswith(".incomplete"):
-                        continue
-                    try:
-                        total += os.path.getsize(os.path.join(dirpath, filename))
-                    except OSError:
-                        pass
+                scanned[directory] = items
+            return scanned[directory]
+
+        def file_info(path):
+            try:
+                info = path.stat()
+                return info.st_size, info.st_mtime_ns
+            except OSError:
+                return 0, 0
+
+        total = 0
+        for name in names:
+            rel = Path(name)
+            base = rel.name
+            short = _hf_short_hash(base + ".metadata")
+            best = file_info(root / name)[0]
+            if include_incomplete:
+                candidates = []
+                direct = root / (name + ".incomplete")
+                size, mtime = file_info(direct)
+                if size > 0:
+                    candidates.append((size, mtime))
+                for filename, size, mtime in cache_incompletes(cache_root / rel.parent):
+                    if filename.startswith(short + ".") or filename.startswith(base + "."):
+                        candidates.append((size, mtime))
+                if candidates:
+                    # El incompleto activo es el de mtime mas reciente; un resto
+                    # viejo (otro etag) de mayor tamano no debe taparlo.
+                    active = max(candidates, key=lambda item: item[1])
+                    best = max(best, active[0])
+            total += best
         return total
     try:
         if not root.is_dir():
@@ -801,16 +908,17 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
             except subprocess.TimeoutExpired:
                 pass
             now = time.monotonic()
-            current = last_bytes
             if now - last_sample >= sample_interval:
                 last_sample = now
-                current = bytes_fn()
-                if current != last_bytes:
-                    last_bytes = current
+                sampled = bytes_fn()
+                # Solo el crecimiento cuenta como progreso: un retroceso o una
+                # escritura ajena no resetea el stall ni hace bajar el contador.
+                if sampled > last_bytes:
+                    last_bytes = sampled
                     last_change = now
                 if progress is not None and now - last_report >= sample_interval:
                     last_report = now
-                    progress(now, current, started)
+                    progress(now, last_bytes, started)
             if now - started >= deadline_seconds:
                 failure = (f"La descarga de {label} supero el plazo maximo de "
                            f"{int(deadline_seconds)} s sin completarse.")
@@ -1712,22 +1820,70 @@ def ensure_llama(tag):
 # GGUF (Hugging Face Hub)
 # ---------------------------------------------------------------------------
 
-def ensure_hf_hub():
+def _installed_dist_version(name):
+    try:
+        from importlib import metadata
+        return str(metadata.version(name))
+    except Exception:
+        return ""
+
+
+def _hf_hub_usable():
+    """Devuelve (modulo, motivo). Solo acepta las versiones fijadas."""
     try:
         import huggingface_hub
         import hf_xet  # noqa: F401
-        if hasattr(huggingface_hub, "hf_hub_download"):
-            return huggingface_hub
+    except Exception as exc:
+        return None, "no importable: " + exc.__class__.__name__
+    if not hasattr(huggingface_hub, "hf_hub_download"):
+        return None, "huggingface_hub sin hf_hub_download"
+    hub_version = (_installed_dist_version("huggingface_hub")
+                   or str(getattr(huggingface_hub, "__version__", "") or ""))
+    xet_version = (_installed_dist_version("hf-xet")
+                   or str(getattr(hf_xet, "__version__", "") or ""))
+    if hub_version != HF_HUB_VERSION:
+        return None, (f"huggingface_hub {hub_version or 'desconocida'} "
+                      f"!= {HF_HUB_VERSION}")
+    if xet_version != HF_XET_VERSION:
+        return None, f"hf-xet {xet_version or 'desconocida'} != {HF_XET_VERSION}"
+    return huggingface_hub, ""
+
+
+def _reimport_if_real(name, importlib):
+    """Recarga un paquete real tras pip; deja intactos modulos simulados en tests."""
+    loaded = sys.modules.get(name)
+    if loaded is not None and getattr(loaded, "__spec__", None) is None:
+        return
+    for module_name in list(sys.modules):
+        if module_name == name or module_name.startswith(name + "."):
+            sys.modules.pop(module_name, None)
+    try:
+        importlib.import_module(name)
     except Exception:
         pass
-    log("Instalando huggingface_hub[hf_xet] (para descargar el GGUF)...")
+
+
+def ensure_hf_hub():
+    hub, reason = _hf_hub_usable()
+    if hub is not None:
+        return hub
+    if reason and not reason.startswith("no importable"):
+        log(f"huggingface_hub fuera del pin fijado ({reason}); se reinstala...")
+    else:
+        log("Instalando huggingface_hub[hf_xet] (para descargar el GGUF)...")
     with Heartbeat("Instalando huggingface_hub"):
         run([sys.executable, "-m", "pip", "install", "-q",
              "--disable-pip-version-check", *HF_HUB_PINS], timeout=600)
     import importlib
     importlib.invalidate_caches()
-    import huggingface_hub
-    return huggingface_hub
+    _reimport_if_real("hf_xet", importlib)
+    _reimport_if_real("huggingface_hub", importlib)
+    hub, reason = _hf_hub_usable()
+    if hub is None:
+        raise RuntimeError(
+            "No se pudo dejar huggingface_hub en los pins fijados "
+            f"(huggingface_hub=={HF_HUB_VERSION}, hf-xet=={HF_XET_VERSION}): {reason}.")
+    return hub
 
 
 def ensure_model(repo, filename):
@@ -1747,7 +1903,7 @@ def ensure_model(repo, filename):
                 return cached
     folder.mkdir(parents=True, exist_ok=True)
 
-    baseline_bytes = _download_progress_bytes(folder, [filename])
+    baseline_bytes = _download_progress_bytes(folder, [filename], include_incomplete=False)
 
     def progress(now, current, started):
         log(f"TRANSFER_GIB={current / 1024**3:.2f}")
@@ -1905,7 +2061,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
         log(f"Descargando {repo} en la VM: {done / 1024**3:.2f} GiB{percent} · "
             f"{speed / 1024**2:.1f} MiB/s · {int(now - started)} s")
 
-    baseline_bytes = _download_progress_bytes(folder, files)
+    baseline_bytes = _download_progress_bytes(folder, files, include_incomplete=False)
     started_at = time.monotonic()
     last[1] = started_at
     log(f"Descargando {repo} directamente de Hugging Face a la VM "

@@ -717,7 +717,7 @@ class TestRemoteCaches(unittest.TestCase):
             (child / "stage.bin").write_bytes(b"w" * 300)
             total = agent._download_progress_bytes(models, ["model.gguf"])
         self.assertEqual(baseline, 0)
-        self.assertEqual(total, 300)
+        self.assertEqual(total, 200)
 
     def test_ensure_model_progress_subtracts_baseline(self):
         agent = load_agent_module()

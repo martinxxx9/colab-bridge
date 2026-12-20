@@ -279,6 +279,9 @@ def redact(text, secrets=()):
         if secret:
             out = out.replace(str(secret), "***")
     import re
+
     out = re.sub(r"hf_[A-Za-z0-9]{8,}", "***", out)
-    return re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
-                  r"\1***", out)
+    out = re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
+                 r"\1***", out)
+    return re.sub(r"https?://[a-z0-9-]+\.trycloudflare\.com(?::\d+)?(?:/[^\s\"'<>]*)?",
+                  "***", out, flags=re.I)
