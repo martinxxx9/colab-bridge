@@ -511,7 +511,8 @@ class TestLifecycle(unittest.TestCase):
 
     def test_restart_bypasses_reuse(self):
         agent = load_agent_module()
-        params = {"repo": "o/m", "alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        params = {"repo": "org/model", "alias": "test", "model_file": "test.gguf",
+                  "port": 8000, "api_key": "fixture"}
         cfg = agent.expected_config(params, 16384)
         old = {"pid": 1234, "config": cfg, "instance_id": "inst",
                "config_hash": agent.config_hash(cfg),
@@ -528,8 +529,10 @@ class TestLifecycle(unittest.TestCase):
         agent.stop_server = mock.Mock(side_effect=RuntimeError("stop requested"))
         agent.action_bootstrap(params)
         self.assertTrue(agent.bootstrap_result.call_args.kwargs["reused"])
-        with self.assertRaisesRegex(RuntimeError, "stop requested"):
-            agent.action_bootstrap(dict(params, restart=True))
+        with mock.patch.object(agent.shutil, "disk_usage",
+                               return_value=mock.Mock(free=200 * 1024**3)):
+            with self.assertRaisesRegex(RuntimeError, "stop requested"):
+                agent.action_bootstrap(dict(params, restart=True))
         agent.stop_server.assert_called_once_with(old)
 
     def test_down_cleans_local_state_for_matching_session(self):

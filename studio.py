@@ -58,6 +58,8 @@ TASK_DEADLINE_SCALE = {
     "recover": 0.2, "state": 0.2, "connection-key": 0.2, "orphan": 0.4,
     "chat": 1.2, "download": 4.0,
 }
+# Kinds con efectos externos: no se liberan mientras su hilo siga vivo.
+EFFECTFUL_TASKS = frozenset({"chat", "download"})
 
 
 def task_deadline(kind):
@@ -1160,6 +1162,7 @@ class Studio(QWidget):
         self.task_started = {}
         self.task_finished = {}
         self.task_generations = {}
+        self.task_threads = {}
         self.completed.connect(self.result)
         self.task_completed.connect(self._task_completed)
         self.catalog_path = cli.state_dir() / "catalog.json"
@@ -1175,7 +1178,8 @@ class Studio(QWidget):
         self._catalog_manual = False
         self._version_manual = False
         self.catalog_health = {}
-        self.next_catalog_check = time.monotonic() + CATALOG_HEALTH_INTERVAL
+        # El primer HEAD del catalogo se hace en el siguiente tick, no a +6 h.
+        self.next_catalog_check = time.monotonic()
         self.session_started_at = None
         self._log_secrets = []
         self.session = cli.DEFAULT_SESSION
@@ -1915,20 +1919,32 @@ class Studio(QWidget):
                 # El resultado lleva generacion: si la tarea caduco o se
                 # reemplazo, el hilo viejo no pisa el estado nuevo.
                 self.task_completed.emit(kind, generation, data)
-        threading.Thread(target=worker, daemon=True).start()
+        thread = threading.Thread(target=worker, daemon=True)
+        self.task_threads[kind] = thread
+        thread.start()
         return True
 
     def _expire_task(self, kind):
+        threads = getattr(self, "task_threads", {})
+        thread = threads.get(kind)
+        if kind in EFFECTFUL_TASKS and thread is not None and thread.is_alive():
+            # No se libera el kind mientras el hilo con efectos siga vivo:
+            # evita lanzar un chat o una descarga duplicados.
+            return False
+        threads.pop(kind, None)
         self.tasks.discard(kind)
         self.task_started.pop(kind, None)
         self.task_finished.pop(kind, None)
         self.task_generations[kind] = self.task_generations.get(kind, 0) + 1
         if kind == "chat" and hasattr(self, "chat_send"):
             self.chat_send.setEnabled(True)
+        return True
 
     def _task_completed(self, kind, generation, data):
         if self.task_generations.get(kind) != generation:
             return
+        # El hilo emisor ya termino; se retira para poder cerrar el kind.
+        getattr(self, "task_threads", {}).pop(kind, None)
         started = self.task_started.get(kind)
         if started is not None and time.monotonic() - started >= task_deadline(kind):
             self._expire_task(kind)
@@ -2131,6 +2147,7 @@ class Studio(QWidget):
         self.tasks.discard(kind)
         self.task_started.pop(kind, None)
         self.task_finished.pop(kind, None)
+        getattr(self, "task_threads", {}).pop(kind, None)
         if kind in ("orphan", "catalog-warm"):
             return
         if kind == "state":
@@ -3419,10 +3436,15 @@ class Studio(QWidget):
         if not directory:
             return
         try:
+            env = cli.colab_env()
             if os.name == "nt":
-                subprocess.Popen([exe], cwd=directory, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                subprocess.Popen([exe], cwd=directory, env=env,
+                                 creationflags=subprocess.CREATE_NEW_CONSOLE)
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", "-a", "Terminal", directory])
+                # `open -a Terminal` no permite inyectar el entorno en el shell
+                # que abre Terminal; se pasa un entorno limpio al lanzador como
+                # mejor esfuerzo (si Terminal ya esta abierto puede ignorarlo).
+                subprocess.Popen(["open", "-a", "Terminal", directory], env=env)
                 self.hint.setText(self.t("In Terminal run opencode and select the model with /models.",
                                          "En Terminal ejecuta opencode y selecciona el modelo con /models."))
             else:
@@ -3430,7 +3452,7 @@ class Studio(QWidget):
                 if not terminal:
                     return self.error(self.t("Open a terminal in your project and run opencode.",
                                              "Abre una terminal en tu proyecto y ejecuta opencode."))
-                subprocess.Popen([terminal, "-e", exe], cwd=directory)
+                subprocess.Popen([terminal, "-e", exe], cwd=directory, env=env)
         except OSError as exc:
             self.error(str(exc))
 

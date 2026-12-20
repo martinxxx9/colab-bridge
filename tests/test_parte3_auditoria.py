@@ -209,7 +209,8 @@ class DownloadProgressAuditTests(unittest.TestCase):
         folder = tmp / "models" / "org" / "model"
         download = folder / ".cache" / "huggingface" / "download"
         download.mkdir(parents=True)
-        temp_file = download / "a1b2c3d4.e5f60708.incomplete"
+        short = agent._hf_short_hash("model.gguf.metadata")
+        temp_file = download / f"{short}.e5f60708.incomplete"
         temp_file.write_bytes(b"x" * 1234)
         (folder / "unrelated.incomplete").write_bytes(b"u" * 999)
         self.assertEqual(agent._download_progress_bytes(folder, ["model.gguf"]), 1234)
@@ -222,7 +223,8 @@ class DownloadProgressAuditTests(unittest.TestCase):
         folder = tmp / "models" / "org" / "model"
         download = folder / ".cache" / "huggingface" / "download"
         download.mkdir(parents=True)
-        temp_file = download / "abcdef0123.aabbccdd.incomplete"
+        short = agent._hf_short_hash("model.gguf.metadata")
+        temp_file = download / f"{short}.aabbccdd.incomplete"
         worker = (
             "import time, pathlib\n"
             f"p = pathlib.Path({str(temp_file)!r})\n"
