@@ -439,6 +439,16 @@ def _starttime_key(value):
     return urllib.parse.quote(str(value), safe="")
 
 
+def _ps_starttime(pid):
+    """Inicio estable via ps (macOS/POSIX sin /proc); se normaliza sin ':'."""
+    try:
+        out = run_capture(["ps", "-p", str(int(pid)), "-o", "lstart="], timeout=5).stdout or ""
+    except Exception:
+        return None
+    value = " ".join(out.split())
+    return value or None
+
+
 def _process_starttime(pid):
     """Inicio del proceso como token comparable (sin ':' para el lock)."""
     try:
@@ -448,11 +458,29 @@ def _process_starttime(pid):
     if os.name == "nt":
         info = _windows_process_info(pid)
         return (info or {}).get("starttime") or None
+    if sys.platform == "darwin":
+        return _ps_starttime(pid)
     try:
         stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         return stat_text.rsplit(")", 1)[1].split()[19]
     except (OSError, IndexError, ValueError):
+        if not Path("/proc").is_dir():
+            return _ps_starttime(pid)
         return None
+
+
+_OWN_START_CACHE = (None, "")
+
+
+def _own_starttime_key():
+    """Starttime del proceso propio cacheado (evita PowerShell repetido en Windows)."""
+    global _OWN_START_CACHE
+    func = _process_starttime
+    if _OWN_START_CACHE[0] is func:
+        return _OWN_START_CACHE[1]
+    value = _starttime_key(func(os.getpid()) or "")
+    _OWN_START_CACHE = (func, value)
+    return value
 
 
 def pid_alive(pid, starttime=None):
@@ -1047,8 +1075,8 @@ def _lock_is_stale(path):
     owner_start = _lock_owner_start(raw)
     if pid == os.getpid():
         if owner_start:
-            current = _process_starttime(os.getpid())
-            if current is not None and _starttime_key(current) != owner_start:
+            current = _own_starttime_key()
+            if current and current != owner_start:
                 return True
         return False
     # Un dueño vivo nunca pierde el lock por antiguedad; solo un PID muerto
@@ -1143,7 +1171,7 @@ def file_lock(path, timeout=15.0):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    owner_start = _starttime_key(_process_starttime(os.getpid()) or "")
+    owner_start = _own_starttime_key()
     token = (f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:"
              f"{time.time():.6f}:{owner_start}")
     deadline = time.monotonic() + timeout
@@ -2307,10 +2335,12 @@ def ensure_ssh_identity(explicit=None):
 # Colab CLI: sesiones, colab-grab, ejecucion remota
 # ---------------------------------------------------------------------------
 
-def get_sessions(colab, echo=True):
+def get_sessions(colab, echo=True, timeout=None):
     """Lista sesiones activas. Si no hay sesion OAuth, `colab` pide el codigo."""
+    budget = (SESSION_TIMEOUT if timeout is None
+              else min(SESSION_TIMEOUT, max(0.05, float(timeout))))
     rc, out = run_stream(colab_command(colab, "sessions"), env=colab_env(), echo=echo,
-                         timeout=SESSION_TIMEOUT)
+                         timeout=budget)
     if rc != 0:
         raise ToolError(
             "No se pudo consultar Colab (`colab sessions`). "
@@ -2423,8 +2453,15 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
             if ambiguous:
                 # La peticion pudo completarse en servidor aunque el cliente
                 # agotase el timeout: consultar antes de pedir otra GPU.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ToolError(
+                        f"El fallo ambiguo de `colab new` agoto el tiempo de --max-wait; "
+                        f"no se pudo confirmar si la sesion '{session}' existe y no se pide "
+                        "otra GPU. Revisa `colab sessions` y reintenta."
+                    )
                 try:
-                    sessions = get_sessions(colab_exe(), echo=False)
+                    sessions = get_sessions(colab_exe(), echo=False, timeout=remaining)
                 except Exception as exc:
                     raise ToolError(
                         f"No se pudo confirmar si la sesion '{session}' se creo tras un "

@@ -357,9 +357,14 @@ def _lock_is_stale(path):
     if snapshot is None:
         return False
     raw, pid, created = snapshot
+    owner_start = _lock_owner_start(raw)
     if pid is None:
         return bool(raw) or (created is not None and time.time() - created > 5)
     if pid == os.getpid():
+        if owner_start:
+            current_start = _proc_starttime(os.getpid())
+            if current_start is not None and str(current_start) != owner_start:
+                return True
         run_id = _lock_run_id(raw)
         if run_id == LOCK_RUN_ID:
             with _ACTIVE_LOCK_GUARD:
@@ -373,7 +378,7 @@ def _lock_is_stale(path):
             return True
         # Token legado sin run_id: si nacio hace demasiado, caducado.
         return not run_id and created is not None and now - created > LOCK_HEARTBEAT_STALE
-    if pid_alive(pid, _lock_owner_start(raw)):
+    if pid_alive(pid, owner_start):
         return False
     return True
 
@@ -2595,8 +2600,7 @@ def validate_bootstrap_params(params):
     if fmt != expected_format:
         raise RuntimeError(
             f"Motor {backend} incompatible con formato {fmt}; requiere {expected_format}.")
-    if params.get("repo") is not None:
-        validate_repo(params.get("repo"))
+    validate_repo(params.get("repo"))
     alias = str(params.get("alias") or "")
     if not SAFE_ALIAS_RE.fullmatch(alias):
         raise RuntimeError(f"Alias no valido: {alias!r}.")
@@ -2797,24 +2801,35 @@ def _stop_port_bridge_listener(port):
     return None if terminate_succeeded(result) else result
 
 
+def _valid_port(value):
+    """Puerto TCP valido: entero no booleano en 1..65535; None si no lo es."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 1 <= value <= 65535 else None
+
+
 def stop_server(state=None, port_hint=None):
     state = state if state is not None else read_json(STATE_PATH)
     problems = []
     state_dict = state if isinstance(state, dict) and state else None
-    port = None
+    state_port = None
     if state_dict:
         cfg = state_dict.get("config") if isinstance(state_dict.get("config"), dict) else {}
         raw_port = cfg.get("port")
-        try:
-            port = int(raw_port) if raw_port not in (None, "") else None
-        except (TypeError, ValueError):
-            port = None
-    if port is None and port_hint not in (None, ""):
-        try:
-            port = int(port_hint)
-        except (TypeError, ValueError):
-            port = None
+        if raw_port not in (None, ""):
+            state_port = _valid_port(raw_port)
+    hint_present = port_hint not in (None, "")
+    hint_port = None
+    if hint_present:
+        hint_port = _valid_port(port_hint)
+        if hint_port is None:
+            problems.append(("puerto remoto", "unverified"))
+    ports = []
+    for candidate in (state_port, hint_port):
+        if candidate is not None and candidate not in ports:
+            ports.append(candidate)
     cf_pid = None
+    terminated_port = None
     if state_dict:
         cf_pid = state_dict.get("cloudflared_pid")
         if cf_pid:
@@ -2829,26 +2844,31 @@ def stop_server(state=None, port_hint=None):
                            or "llamacpp"))
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
             result = terminate_pid(pid, "servidor del modelo",
-                                   state_dict.get("pid_identity"), markers, port=port)
+                                   state_dict.get("pid_identity"), markers, port=state_port)
             if not terminate_succeeded(result):
                 problems.append(("servidor del modelo", result))
-        elif port is not None:
-            failure = _stop_port_bridge_listener(port)
-            if failure is not None:
-                problems.append(("servidor del modelo", failure))
-    if state_dict is None and port is not None:
+            else:
+                terminated_port = state_port
+    for port in ports:
+        if port == terminated_port:
+            continue
         failure = _stop_port_bridge_listener(port)
         if failure is not None:
             problems.append(("servidor del modelo", failure))
-    if port is not None:
-        # Buscar cloudflared huerfanos del puerto aunque cloudflared_pid sea nulo.
+    seen_cf = set()
+    for port in ports:
+        # Buscar cloudflared huerfanos en los puertos conocidos aunque cloudflared_pid sea nulo.
         for other_cf in find_cloudflared_pids_for_port(port):
             try:
-                same_cf = bool(cf_pid) and int(other_cf) == int(cf_pid)
+                other_int = int(other_cf)
+                same_cf = bool(cf_pid) and other_int == int(cf_pid)
             except (TypeError, ValueError):
+                other_int = None
                 same_cf = False
-            if same_cf:
+            if same_cf or (other_int is not None and other_int in seen_cf):
                 continue
+            if other_int is not None:
+                seen_cf.add(other_int)
             identity = process_identity(other_cf)
             if not identity:
                 problems.append(("cloudflared", TERMINATE_NOT_OURS))
@@ -2857,7 +2877,7 @@ def stop_server(state=None, port_hint=None):
                                    identity, ("cloudflared",))
             if not terminate_succeeded(result):
                 problems.append(("cloudflared", result))
-    else:
+    if not ports and not any(label == "puerto remoto" for label, _ in problems):
         problems.append(("puerto remoto", "unverified"))
     if problems:
         labels = ", ".join(label for label, _ in problems)
@@ -2969,15 +2989,15 @@ def _flag_value(tokens, flag):
 
 
 def _model_token_matches(token, repo, model_file):
-    """True si el token del cmdline apunta a <repo>/<model_file>."""
+    """True si el token del cmdline apunta a <repo>/<model_file>; sin repo no valida."""
     if not token or not model_file:
         return False
-    normalized = str(token).replace("\\", "/").rstrip("/")
     repo_clean = str(repo or "").replace("\\", "/").strip("/")
-    if repo_clean:
-        expected = f"{repo_clean}/{model_file}"
-        return normalized == expected or normalized.endswith("/" + expected)
-    return Path(normalized).name == model_file
+    if not repo_clean:
+        return False
+    normalized = str(token).replace("\\", "/").rstrip("/")
+    expected = f"{repo_clean}/{model_file}"
+    return normalized == expected or normalized.endswith("/" + expected)
 
 
 def _looks_like_expected_server(pid, cfg, any_port=False):
@@ -3007,10 +3027,11 @@ def _looks_like_expected_server(pid, cfg, any_port=False):
         if not alias_ok:
             return False
     if is_llama:
-        repo = str(cfg.get("repo") or "")
+        repo = str(cfg.get("repo") or "").replace("\\", "/").strip("/")
         model_file = str(cfg.get("model_file") or "")
-        if model_file and not any(
-                _model_token_matches(token, repo, model_file) for token in tokens):
+        if not repo or not model_file:
+            return False
+        if not any(_model_token_matches(token, repo, model_file) for token in tokens):
             return False
         mmproj_file = str(cfg.get("mmproj_file") or "")
         mmproj_arg = _flag_value(tokens, "--mmproj")
@@ -3021,10 +3042,11 @@ def _looks_like_expected_server(pid, cfg, any_port=False):
             return False
     else:
         repo = str(cfg.get("repo") or "").replace("\\", "/").strip("/")
-        if repo:
-            paths = [token.replace("\\", "/").rstrip("/") for token in tokens]
-            if not any(path == repo or path.endswith("/" + repo) for path in paths):
-                return False
+        if not repo:
+            return False
+        paths = [token.replace("\\", "/").rstrip("/") for token in tokens]
+        if not any(path == repo or path.endswith("/" + repo) for path in paths):
+            return False
     return True
 
 

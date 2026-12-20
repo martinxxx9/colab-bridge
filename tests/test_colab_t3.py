@@ -511,7 +511,8 @@ class TestLifecycle(unittest.TestCase):
 
     def test_restart_bypasses_reuse(self):
         agent = load_agent_module()
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        params = {"repo": "org/model", "alias": "test", "model_file": "test.gguf",
+                  "port": 8000, "api_key": "fixture"}
         cfg = agent.expected_config(params, 16384)
         old = {"pid": 1234, "config": cfg, "instance_id": "inst",
                "config_hash": agent.config_hash(cfg),

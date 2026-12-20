@@ -1035,7 +1035,8 @@ class TestAgentBootstrap(unittest.TestCase):
 
     def test_reuse_wait_has_short_budget_when_ready(self):
         agent = load_agent_module()
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        params = {"repo": "org/model", "alias": "test", "model_file": "test.gguf",
+                  "port": 8000, "api_key": "fixture"}
         old = {"pid": 1234, "ready": True,
                "config": agent.expected_config(params, 16384), "gpu": "GPU",
                "instance_id": "inst", "pid_identity": {"starttime": "1"}}
@@ -1056,7 +1057,8 @@ class TestAgentBootstrap(unittest.TestCase):
 
     def test_reuse_wait_keeps_long_budget_while_loading(self):
         agent = load_agent_module()
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        params = {"repo": "org/model", "alias": "test", "model_file": "test.gguf",
+                  "port": 8000, "api_key": "fixture"}
         old = {"pid": 1234, "ready": False,
                "config": agent.expected_config(params, 16384), "gpu": "GPU",
                "instance_id": "inst", "pid_identity": {"starttime": "1"}}
@@ -1075,18 +1077,22 @@ class TestAgentBootstrap(unittest.TestCase):
 
     def test_server_identity_requires_exact_token(self):
         agent = load_agent_module()
-        cfg = {"port": 8090, "alias": "m", "model_file": "f.gguf"}
-        tokens = ["/opt/llama-server", "-m", "/models/other-f.gguf", "--port", "8090",
-                  "--alias", "m2"]
+        cfg = {"port": 8090, "alias": "m", "model_file": "f.gguf", "repo": "org/model"}
+        tokens = ["/opt/llama-server", "-m", "/content/models/other/model/f.gguf",
+                  "--port", "8090", "--alias", "m2"]
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
             self.assertFalse(agent._looks_like_expected_server(123, cfg))
         # Mismo alias pero otro modelo: tampoco coincide.
         tokens[-1] = "m"
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
             self.assertFalse(agent._looks_like_expected_server(123, cfg))
-        tokens[2] = "/models/f.gguf"
+        tokens[2] = "/content/models/org/model/f.gguf"
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
             self.assertTrue(agent._looks_like_expected_server(123, cfg))
+        no_repo = dict(cfg)
+        no_repo.pop("repo")
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
+            self.assertFalse(agent._looks_like_expected_server(123, no_repo))
         vllm_cfg = {"port": 8090, "alias": "m", "repo": "o/m", "backend": "vllm"}
         vllm_tokens = ["vllm", "serve", "/content/models/o/m", "--port", "8090",
                        "--served-model-name", "m"]
@@ -1096,6 +1102,9 @@ class TestAgentBootstrap(unittest.TestCase):
         other_tokens[2] = "/content/models/o/other"
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=other_tokens):
             self.assertFalse(agent._looks_like_expected_server(123, vllm_cfg))
+        vllm_no_repo = {"port": 8090, "alias": "m", "backend": "vllm"}
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=vllm_tokens):
+            self.assertFalse(agent._looks_like_expected_server(123, vllm_no_repo))
 
     def test_status_subtimeouts_fit_caller_budget(self):
         agent = load_agent_module()

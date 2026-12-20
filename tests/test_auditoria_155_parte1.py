@@ -65,6 +65,50 @@ class AdoptionIdentityTests(unittest.TestCase):
             "--port", "8090", "--alias", "alias"]))
         self.assertFalse(self._matches(no_mmproj_cfg, good))
 
+    def test_gguf_identity_fails_closed_without_repo(self):
+        agent = load_agent_module()
+        no_repo = self._cfg()
+        no_repo.pop("repo")
+        tokens = ["/opt/llama-server", "-m", "/content/models/org/model/f.gguf",
+                  "--port", "8090", "--alias", "alias"]
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
+            self.assertFalse(agent._looks_like_expected_server(4321, no_repo))
+        for repo in (None, "", "   "):
+            with self.subTest(repo=repo):
+                self.assertFalse(agent._model_token_matches(
+                    "/content/models/org/model/f.gguf", repo, "f.gguf"))
+        vllm_cfg = {"port": 8090, "alias": "alias", "backend": "vllm"}
+        vllm_tokens = ["vllm", "serve", "/content/models/o/m", "--port", "8090",
+                       "--served-model-name", "alias"]
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=vllm_tokens):
+            self.assertFalse(agent._looks_like_expected_server(4321, vllm_cfg))
+
+    def test_validate_bootstrap_params_requires_repo(self):
+        agent = load_agent_module()
+        gguf = {"format": "gguf", "backend": "llamacpp", "model_file": "f.gguf",
+                "mmproj_file": "", "alias": "a", "context": 4096, "output": 1024,
+                "port": 8090, "llama_tag": "b13335"}
+        missing = dict(gguf)
+        for repo in (None, "", "   ", "sin-organizacion"):
+            bad = dict(gguf, repo=repo)
+            with self.subTest(fmt="gguf", repo=repo), self.assertRaises(RuntimeError):
+                agent.validate_bootstrap_params(bad)
+        with self.assertRaises(RuntimeError):
+            agent.validate_bootstrap_params(missing)
+        safetensors = {"format": "safetensors", "backend": "vllm",
+                       "model_file": "a.safetensors", "model_files": ["a.safetensors"],
+                       "alias": "a", "context": 4096, "output": 1024, "port": 8090,
+                       "llama_tag": "b13335", "repo": "org/model"}
+        agent.validate_bootstrap_params(safetensors)
+        for repo in (None, "", "sin-organizacion"):
+            bad = dict(safetensors, repo=repo)
+            with self.subTest(fmt="safetensors", repo=repo), self.assertRaises(RuntimeError):
+                agent.validate_bootstrap_params(bad)
+        no_safetensors_repo = dict(safetensors)
+        no_safetensors_repo.pop("repo")
+        with self.assertRaises(RuntimeError):
+            agent.validate_bootstrap_params(no_safetensors_repo)
+
 
 class PreStopOrderTests(unittest.TestCase):
     def _gpu(self):
@@ -213,6 +257,29 @@ class PreStopOrderTests(unittest.TestCase):
         terminate.assert_not_called()
         orphan.assert_not_called()
 
+    def test_low_disk_does_not_stop_other_port_bridge_server(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        params = self._params()
+        with mock.patch.object(agent, "detect_gpu", return_value=self._gpu()), \
+                mock.patch.object(agent, "resolve_context", return_value=16384), \
+                mock.patch.object(agent, "read_json", return_value=None), \
+                mock.patch.object(agent, "stop_orphan_cloudflared"), \
+                mock.patch.object(agent, "port_in_use", return_value=False), \
+                mock.patch.object(agent, "find_other_bridge_server_pids",
+                                  return_value=[555]), \
+                mock.patch.object(agent, "terminate_pid") as terminate, \
+                mock.patch.object(agent.shutil, "disk_usage",
+                                  return_value=mock.Mock(free=1)), \
+                mock.patch.object(agent, "ensure_llama",
+                                  side_effect=AssertionError("no descargar")):
+            with self.assertRaisesRegex(RuntimeError, "Poco espacio"):
+                agent.action_bootstrap(params)
+        terminate.assert_not_called()
+
 
 class StopServerVerificationTests(unittest.TestCase):
     def _agent(self, tmp):
@@ -324,6 +391,83 @@ class StopServerVerificationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 agent.stop_server(state)
         terminate.assert_not_called()
+        self.assertTrue(agent.API_KEY_FILE.exists())
+
+    def test_stop_invalid_state_port_uses_hint_port_for_tunnel_check(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = self._agent(tmp)
+        state = {"pid": None, "cloudflared_pid": None,
+                 "config": {"port": 0, "backend": "llamacpp"}}
+        agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+        identity = {"starttime": "5", "cmdline": "cloudflared tunnel"}
+        with mock.patch.object(agent, "port_in_use", return_value=False) as busy, \
+                mock.patch.object(agent, "find_cloudflared_pids_for_port",
+                                  return_value=[777]) as find_cf, \
+                mock.patch.object(agent, "process_identity", return_value=identity), \
+                mock.patch.object(agent, "terminate_pid",
+                                  return_value=agent.TERMINATE_STOPPED) as terminate:
+            result = agent.action_stop({"port": 8090})
+        self.assertTrue(result["stopped"])
+        busy.assert_called_once_with(8090)
+        find_cf.assert_called_once_with(8090)
+        terminate.assert_called_once()
+        self.assertEqual(terminate.call_args.args[:2], (777, "cloudflared"))
+        self.assertFalse(agent.API_KEY_FILE.exists())
+
+    def test_stop_rejects_invalid_ports_without_deleting_key(self):
+        for bad_port in (0, True, 0.5, 70000, "8090"):
+            with self.subTest(state_port=bad_port):
+                tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                agent = self._agent(tmp)
+                state = {"pid": None, "cloudflared_pid": None,
+                         "config": {"port": bad_port, "backend": "llamacpp"}}
+                agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+                with mock.patch.object(agent, "port_in_use") as busy, \
+                        mock.patch.object(agent, "find_cloudflared_pids_for_port") as find_cf:
+                    with self.assertRaisesRegex(RuntimeError, "no se pudo verificar|no se declara"):
+                        agent.stop_server(state)
+                busy.assert_not_called()
+                find_cf.assert_not_called()
+                self.assertTrue(agent.API_KEY_FILE.exists())
+        for bad_hint in (0, True, 0.5, "8090"):
+            with self.subTest(hint_port=bad_hint):
+                tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                agent = self._agent(tmp)
+                state = {"pid": None, "cloudflared_pid": None,
+                         "config": {"port": 8090, "backend": "llamacpp"}}
+                agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+                with mock.patch.object(agent, "port_in_use", return_value=False), \
+                        mock.patch.object(agent, "find_cloudflared_pids_for_port",
+                                          return_value=[]):
+                    with self.assertRaisesRegex(RuntimeError, "no se pudo verificar|no se declara"):
+                        agent.stop_server(state, port_hint=bad_hint)
+                self.assertTrue(agent.API_KEY_FILE.exists())
+
+    def test_stop_verifies_state_and_different_hint_ports(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = self._agent(tmp)
+        state = {"pid": None, "cloudflared_pid": None,
+                 "config": {"port": 8090, "backend": "llamacpp"}}
+        agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+        with mock.patch.object(agent, "_stop_port_bridge_listener",
+                               return_value=None) as stop_listener, \
+                mock.patch.object(agent, "find_cloudflared_pids_for_port",
+                                  return_value=[]) as find_cf:
+            agent.stop_server(state, port_hint=8091)
+            calls = [call.args[0] for call in stop_listener.call_args_list]
+            self.assertEqual(calls, [8090, 8091])
+            cf_calls = [call.args[0] for call in find_cf.call_args_list]
+            self.assertEqual(cf_calls, [8090, 8091])
+            self.assertFalse(agent.API_KEY_FILE.exists())
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = self._agent(tmp)
+        agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+        with mock.patch.object(agent, "_stop_port_bridge_listener",
+                               side_effect=[None, agent.TERMINATE_FAILED]), \
+                mock.patch.object(agent, "find_cloudflared_pids_for_port",
+                                  return_value=[]):
+            with self.assertRaises(RuntimeError):
+                agent.stop_server(state, port_hint=8091)
         self.assertTrue(agent.API_KEY_FILE.exists())
 
 
@@ -483,6 +627,33 @@ class LockStarttimeTests(unittest.TestCase):
             self.assertFalse(ct.pid_alive(4242, "100"))
             self.assertTrue(ct.pid_alive(4242, "200"))
 
+    def test_macos_ps_starttime_is_normalized_for_lock_token(self):
+        fake = mock.Mock(stdout="Sun Dec 20 12:00:00 2026\n")
+        with mock.patch.object(ct, "run_capture", return_value=fake):
+            value = ct._ps_starttime(4242)
+        self.assertEqual(value, "Sun Dec 20 12:00:00 2026")
+        key = ct._starttime_key(value)
+        self.assertTrue(key)
+        self.assertNotIn(":", key)
+        with mock.patch.object(ct.os, "name", "posix"), \
+                mock.patch.object(ct.sys, "platform", "darwin"), \
+                mock.patch.object(ct, "run_capture", return_value=fake):
+            self.assertEqual(ct._process_starttime(4242), value)
+
+    def test_agent_own_pid_lock_detects_different_starttime(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lock = tmp / "agent-own.lock"
+        fresh = time.time()
+        lock.write_text(f"{os.getpid()}:1:abc:{fresh:.6f}:{'0' * 32}:999",
+                        encoding="ascii")
+        with mock.patch.object(agent, "_proc_starttime", return_value="200"):
+            self.assertTrue(agent._lock_is_stale(lock))
+        lock.write_text(f"{os.getpid()}:1:abc:{fresh:.6f}:{'0' * 32}:200",
+                        encoding="ascii")
+        with mock.patch.object(agent, "_proc_starttime", return_value="200"):
+            self.assertFalse(agent._lock_is_stale(lock))
+
 
 @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
 class EffectfulTaskExpiryTests(unittest.TestCase):
@@ -579,6 +750,52 @@ class GrabOrderTests(unittest.TestCase):
             with self.assertRaisesRegex(ct.ToolError, "No se pudo confirmar|doble sesion"):
                 ct.portable_grab("s", "A100,H100", 60, "1h", False)
         self.assertEqual(run.call_count, 1)
+
+    def test_ambiguous_grab_bounds_sessions_timeout_to_remaining(self):
+        clock = [100.0]
+
+        def fake_stream(cmd, **kwargs):
+            clock[0] += 17.5
+            return 1, "ReadTimeout: timed out"
+
+        with mock.patch.object(ct, "colab_exe", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "colab_command", return_value=["colab"]), \
+                mock.patch.object(ct.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(ct, "run_stream", side_effect=fake_stream), \
+                mock.patch.object(ct, "get_sessions",
+                                  return_value={"s": {"hardware": "A100"}}) as sessions:
+            self.assertEqual(ct.portable_grab("s", "A100", 60, "30s", False), "A100")
+        sessions.assert_called_once()
+        self.assertAlmostEqual(sessions.call_args.kwargs.get("timeout"), 12.5)
+        self.assertLessEqual(sessions.call_args.kwargs.get("timeout"), 12.5)
+
+    def test_ambiguous_grab_exhausted_wait_does_not_query_sessions_or_retry(self):
+        clock = [100.0]
+
+        def fake_stream(cmd, **kwargs):
+            clock[0] += 30.0
+            return 1, "ReadTimeout: timed out"
+
+        with mock.patch.object(ct, "colab_exe", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "colab_command", return_value=["colab"]), \
+                mock.patch.object(ct.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(ct, "run_stream", side_effect=fake_stream) as run, \
+                mock.patch.object(ct, "get_sessions") as sessions:
+            with self.assertRaisesRegex(ct.ToolError, "agoto el tiempo|no se pudo confirmar"):
+                ct.portable_grab("s", "A100,H100", 60, "30s", False)
+        self.assertEqual(run.call_count, 1)
+        sessions.assert_not_called()
+
+    def test_get_sessions_timeout_is_bounded_by_caller(self):
+        with mock.patch.object(ct, "colab_command", return_value=["colab"]), \
+                mock.patch.object(ct, "colab_env", return_value={}), \
+                mock.patch.object(ct, "run_stream", return_value=(0, "")) as run:
+            ct.get_sessions(Path("colab"), echo=False, timeout=12.5)
+            self.assertEqual(run.call_args.kwargs["timeout"], 12.5)
+            ct.get_sessions(Path("colab"), echo=False, timeout=9999)
+            self.assertEqual(run.call_args.kwargs["timeout"], ct.SESSION_TIMEOUT)
+            ct.get_sessions(Path("colab"))
+            self.assertEqual(run.call_args.kwargs["timeout"], ct.SESSION_TIMEOUT)
 
 
 if __name__ == "__main__":
