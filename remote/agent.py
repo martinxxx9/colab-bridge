@@ -74,6 +74,10 @@ HF_XET_VERSION = "1.8.2"
 SETUPTOOLS_VERSION = "80.9.0"
 SETUPTOOLS_RUST_VERSION = "1.13.0"
 MISTRAL_COMMON_VERSION = "2.0.0rc1"
+# Pins directos comprobados al reutilizar/instalar. Residual declarado: las
+# dependencias transitivas de pip y la wheel precompilada del fork (fijada por
+# commit, sin SHA-256) no llevan --require-hashes porque deben validarse antes
+# en una VM real.
 HF_HUB_PINS = (f"huggingface_hub[hf_xet]=={HF_HUB_VERSION}",
                f"hf-xet=={HF_XET_VERSION}")
 VLLM_PINS = (f"vllm=={VLLM_VERSION}", f"torch=={TORCH_VERSION}",
@@ -1724,22 +1728,70 @@ def ensure_llama(tag):
 # GGUF (Hugging Face Hub)
 # ---------------------------------------------------------------------------
 
-def ensure_hf_hub():
+def _installed_dist_version(name):
+    try:
+        from importlib import metadata
+        return str(metadata.version(name))
+    except Exception:
+        return ""
+
+
+def _hf_hub_usable():
+    """Devuelve (modulo, motivo). Solo acepta las versiones fijadas."""
     try:
         import huggingface_hub
         import hf_xet  # noqa: F401
-        if hasattr(huggingface_hub, "hf_hub_download"):
-            return huggingface_hub
+    except Exception as exc:
+        return None, "no importable: " + exc.__class__.__name__
+    if not hasattr(huggingface_hub, "hf_hub_download"):
+        return None, "huggingface_hub sin hf_hub_download"
+    hub_version = (_installed_dist_version("huggingface_hub")
+                   or str(getattr(huggingface_hub, "__version__", "") or ""))
+    xet_version = (_installed_dist_version("hf-xet")
+                   or str(getattr(hf_xet, "__version__", "") or ""))
+    if hub_version != HF_HUB_VERSION:
+        return None, (f"huggingface_hub {hub_version or 'desconocida'} "
+                      f"!= {HF_HUB_VERSION}")
+    if xet_version != HF_XET_VERSION:
+        return None, f"hf-xet {xet_version or 'desconocida'} != {HF_XET_VERSION}"
+    return huggingface_hub, ""
+
+
+def _reimport_if_real(name, importlib):
+    """Recarga un paquete real tras pip; deja intactos modulos simulados en tests."""
+    loaded = sys.modules.get(name)
+    if loaded is not None and getattr(loaded, "__spec__", None) is None:
+        return
+    for module_name in list(sys.modules):
+        if module_name == name or module_name.startswith(name + "."):
+            sys.modules.pop(module_name, None)
+    try:
+        importlib.import_module(name)
     except Exception:
         pass
-    log("Instalando huggingface_hub[hf_xet] (para descargar el GGUF)...")
+
+
+def ensure_hf_hub():
+    hub, reason = _hf_hub_usable()
+    if hub is not None:
+        return hub
+    if reason and not reason.startswith("no importable"):
+        log(f"huggingface_hub fuera del pin fijado ({reason}); se reinstala...")
+    else:
+        log("Instalando huggingface_hub[hf_xet] (para descargar el GGUF)...")
     with Heartbeat("Instalando huggingface_hub"):
         run([sys.executable, "-m", "pip", "install", "-q",
              "--disable-pip-version-check", *HF_HUB_PINS], timeout=600)
     import importlib
     importlib.invalidate_caches()
-    import huggingface_hub
-    return huggingface_hub
+    _reimport_if_real("hf_xet", importlib)
+    _reimport_if_real("huggingface_hub", importlib)
+    hub, reason = _hf_hub_usable()
+    if hub is None:
+        raise RuntimeError(
+            "No se pudo dejar huggingface_hub en los pins fijados "
+            f"(huggingface_hub=={HF_HUB_VERSION}, hf-xet=={HF_XET_VERSION}): {reason}.")
+    return hub
 
 
 def ensure_model(repo, filename):

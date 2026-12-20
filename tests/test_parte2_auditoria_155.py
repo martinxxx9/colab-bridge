@@ -94,5 +94,62 @@ class DownloadSamplingTests(unittest.TestCase):
         self.assertEqual(max(seen), 200)
 
 
+class SupplyChainTests(unittest.TestCase):
+    def test_ensure_hf_hub_accepts_exact_pinned_versions(self):
+        agent = load_agent()
+        hub = types.ModuleType("huggingface_hub")
+        hub.hf_hub_download = lambda **kwargs: ""
+        xet = types.ModuleType("hf_xet")
+        agent.run = mock.Mock(side_effect=AssertionError("no debe reinstalar"))
+        versions = {"huggingface_hub": agent.HF_HUB_VERSION,
+                    "hf-xet": agent.HF_XET_VERSION}
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub, "hf_xet": xet}), \
+                mock.patch.object(agent, "_installed_dist_version",
+                                  side_effect=lambda name: versions.get(name, "")):
+            self.assertIs(agent.ensure_hf_hub(), hub)
+        agent.run.assert_not_called()
+
+    def test_ensure_hf_hub_reinstalls_and_fails_clear_if_pin_not_met(self):
+        agent = load_agent()
+        hub = types.ModuleType("huggingface_hub")
+        hub.hf_hub_download = lambda **kwargs: ""
+        hub.__version__ = "2.7.0"
+        xet = types.ModuleType("hf_xet")
+        xet.__version__ = "1.7.0"
+        calls = []
+        agent.run = lambda cmd, **kwargs: calls.append([str(c) for c in cmd])
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub, "hf_xet": xet}), \
+                mock.patch.object(agent, "_installed_dist_version",
+                                  side_effect=lambda name: "2.7.0" if name == "huggingface_hub" else "1.7.0"):
+            with self.assertRaisesRegex(RuntimeError, "pins fijados"):
+                agent.ensure_hf_hub()
+        command = next(cmd for cmd in calls if "pip" in cmd)
+        self.assertIn(f"huggingface_hub[hf_xet]=={agent.HF_HUB_VERSION}", command)
+        self.assertIn(f"hf-xet=={agent.HF_XET_VERSION}", command)
+        self.assertNotIn("-U", command)
+
+    def test_opencode_subprocesses_do_not_inherit_hf_token(self):
+        captured = []
+
+        def fake_capture(cmd, timeout=None, env=None, cwd=None):
+            captured.append(dict(env or {}))
+            return SimpleNamespace(returncode=0, stdout="colab/m\n", stderr="")
+
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_token_secreto123",
+                                          "HUGGING_FACE_HUB_TOKEN": "hf_otro123",
+                                          "OPENCODE_CONFIG_CONTENT": "{}",
+                                          "OTRA": "1"}), \
+                mock.patch.object(ct.shutil, "which", return_value="opencode"), \
+                mock.patch.object(ct, "run_capture", side_effect=fake_capture):
+            ct.verify_opencode_model("colab", "m")
+            ct.reload_opencode_service()
+        self.assertEqual(len(captured), 2)
+        for env in captured:
+            self.assertNotIn("HF_TOKEN", env)
+            self.assertNotIn("HUGGING_FACE_HUB_TOKEN", env)
+            self.assertNotIn("OPENCODE_CONFIG_CONTENT", env)
+            self.assertEqual(env.get("OTRA"), "1")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

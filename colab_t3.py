@@ -1610,7 +1610,7 @@ def verify_opencode_model(provider_id, model_key):
     exe = shutil.which("opencode")
     if not exe:
         return None
-    env = os.environ.copy()
+    env = colab_env()
     # OPENCODE_CONFIG_CONTENT (si existe) tiene prioridad sobre el archivo y
     # podria ocultar la configuracion que acabamos de escribir.
     env.pop("OPENCODE_CONFIG_CONTENT", None)
@@ -1631,7 +1631,7 @@ def reload_opencode_service():
     exe = shutil.which("opencode")
     if not exe:
         return
-    env = os.environ.copy()
+    env = colab_env()
     env.pop("OPENCODE_CONFIG_CONTENT", None)
     try:
         run_capture([exe, "reload"], timeout=20, env=env)
