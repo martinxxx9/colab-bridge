@@ -3591,8 +3591,8 @@ def _cloudflared_url():
     return match.group(0) if match else None
 
 
-def _auth_enforced(base_url, api_key, timeout=6):
-    """True solo si /v1/models rechaza sin clave y con una clave falsa (401/403)."""
+def _auth_status(base_url, api_key, timeout=6):
+    """'enforced' (401/403 sin clave y con clave falsa), 'open' (200) o 'unknown'."""
     base = base_url.rstrip("/")
     deadline = time.monotonic() + max(0.05, float(timeout))
     fake_key = "colab-t3-invalid-" + secrets.token_hex(12)
@@ -3601,12 +3601,20 @@ def _auth_enforced(base_url, api_key, timeout=6):
     for key in (None, fake_key):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
+            return "unknown"
         status, _body, _raw = http_json(base + "/models", key,
                                         timeout=max(0.05, remaining))
-        if status not in (401, 403):
-            return False
-    return True
+        if status in (401, 403):
+            continue
+        if status == 200:
+            return "open"
+        return "unknown"
+    return "enforced"
+
+
+def _auth_enforced(base_url, api_key, timeout=6):
+    """True solo si /v1/models rechaza sin clave y con una clave falsa (401/403)."""
+    return _auth_status(base_url, api_key, timeout=timeout) == "enforced"
 
 
 def _url_works(root_url, api_key, timeout=12):
@@ -3653,9 +3661,18 @@ def _local_server_ready(port, api_key, alias=""):
     if alias and alias not in ids:
         return False, f"el modelo {alias!r} no aparece en /v1/models"
     base = f"http://127.0.0.1:{int(port)}/v1"
-    if not _auth_enforced(base, api_key, timeout=STATUS_MODELS_TIMEOUT):
+    auth_state = _auth_status(base, api_key, timeout=STATUS_MODELS_TIMEOUT)
+    if auth_state == "open":
         return False, "el motor no exige la API key (responde sin clave o con clave falsa)"
+    if auth_state != "enforced":
+        return False, "no se pudo comprobar la API key (timeout o error)"
     return True, ""
+
+
+def _is_open_auth_failure(detail):
+    text = str(detail or "")
+    return ("no exige la API key" in text or text.startswith("auth abierta")
+            or "200 sin clave" in text)
 
 
 def _cloudflared_runs(path):
@@ -3752,8 +3769,24 @@ def action_cloudflared(params):
     cf_pid = state.get("cloudflared_pid")
     old_url = state.get("tunnel_url")
     cf_identity = state.get("cloudflared_identity")
-    ready, ready_detail = _local_server_ready(port, api_key, str(cfg.get("alias") or ""))
+    ready, ready_detail = False, ""
+    open_auth = False
+    for attempt in range(3):
+        ready, ready_detail = _local_server_ready(
+            port, api_key, str(cfg.get("alias") or ""))
+        if ready:
+            break
+        if _is_open_auth_failure(ready_detail):
+            open_auth = True
+            break
+        if attempt < 2:
+            time.sleep(0.5)
     if not ready:
+        if not open_auth:
+            # Un timeout o un hipo local no justifica destruir el tunel existente.
+            raise RuntimeError(
+                f"El servidor remoto no esta sano ({ready_detail}); "
+                "no se abre ni reutiliza cloudflared y se conserva el tunel existente.")
         # Si habia un cloudflared nuestro apuntando a este puerto, no dejar la
         # URL publica viva cuando el motor no valida (p. ej. sin auth).
         cleanup_error = None

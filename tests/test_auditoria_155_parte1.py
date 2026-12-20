@@ -325,5 +325,109 @@ class StopServerVerificationTests(unittest.TestCase):
         self.assertTrue(agent.API_KEY_FILE.exists())
 
 
+class CloudflaredReconnectTests(unittest.TestCase):
+    def _setup(self, agent, tmp):
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        agent.TUNNEL_LOG = tmp / "cloudflared.log"
+        agent.CLOUDFLARED_BIN = tmp / "cloudflared"
+        cfg = {"port": 8090, "api_key": "k", "alias": "m"}
+        state = {"pid": 1, "config": cfg, "instance_id": "inst",
+                 "config_hash": agent.config_hash(cfg),
+                 "cloudflared_pid": 222,
+                 "cloudflared_identity": {"starttime": "7", "cmdline": "cloudflared"},
+                 "tunnel_url": "https://old.trycloudflare.com"}
+        agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+        return cfg, state
+
+    def test_transient_local_failure_retries_and_reuses_tunnel(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._setup(agent, tmp)
+        with mock.patch.object(agent, "_local_server_ready",
+                               side_effect=[(False, "health=None"), (True, "")]) as ready, \
+                mock.patch.object(agent.time, "sleep"), \
+                mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "pid_matches", return_value=True), \
+                mock.patch.object(agent, "_url_works", return_value=True), \
+                mock.patch.object(agent, "terminate_pid") as terminate, \
+                mock.patch.object(agent, "ensure_cloudflared_bin") as ensure, \
+                mock.patch.object(agent.subprocess, "Popen") as popen:
+            result = agent.action_cloudflared({})
+        self.assertTrue(result["reused"])
+        self.assertEqual(result["tunnel_url"], "https://old.trycloudflare.com")
+        self.assertEqual(ready.call_count, 2)
+        terminate.assert_not_called()
+        ensure.assert_not_called()
+        popen.assert_not_called()
+
+    def test_timeout_does_not_destroy_existing_tunnel(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg, state = self._setup(agent, tmp)
+        with mock.patch.object(agent, "_local_server_ready",
+                               return_value=(False, "health=None")) as ready, \
+                mock.patch.object(agent.time, "sleep"), \
+                mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "pid_matches", return_value=True), \
+                mock.patch.object(agent, "terminate_pid") as terminate, \
+                mock.patch.object(agent, "stop_orphan_cloudflared") as orphan, \
+                mock.patch.object(agent, "ensure_cloudflared_bin") as ensure, \
+                mock.patch.object(agent.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(RuntimeError, "no esta sano|se conserva el tunel"):
+                agent.action_cloudflared({})
+        self.assertEqual(ready.call_count, 3)
+        terminate.assert_not_called()
+        orphan.assert_not_called()
+        ensure.assert_not_called()
+        popen.assert_not_called()
+        disk = json.loads(agent.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(disk["cloudflared_pid"], 222)
+        self.assertEqual(disk["tunnel_url"], state["tunnel_url"])
+
+    def test_open_auth_failure_stops_existing_tunnel(self):
+        agent = load_agent_module()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._setup(agent, tmp)
+        open_detail = "el motor no exige la API key (responde sin clave o con clave falsa)"
+        with mock.patch.object(agent, "_local_server_ready",
+                               return_value=(False, open_detail)) as ready, \
+                mock.patch.object(agent, "pid_alive", return_value=True), \
+                mock.patch.object(agent, "pid_matches", return_value=True), \
+                mock.patch.object(agent, "terminate_pid",
+                                  return_value=agent.TERMINATE_STOPPED) as terminate, \
+                mock.patch.object(agent, "stop_orphan_cloudflared", return_value=[]), \
+                mock.patch.object(agent, "ensure_cloudflared_bin") as ensure, \
+                mock.patch.object(agent.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(RuntimeError, "API key|no valida"):
+                agent.action_cloudflared({})
+        self.assertEqual(ready.call_count, 1)
+        terminate.assert_called_once()
+        self.assertEqual(terminate.call_args.args[:2], (222, "cloudflared"))
+        ensure.assert_not_called()
+        popen.assert_not_called()
+        disk = json.loads(agent.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertIsNone(disk["cloudflared_pid"])
+        self.assertIsNone(disk["tunnel_url"])
+
+    def test_auth_status_classifies_open_timeout_and_enforced(self):
+        agent = load_agent_module()
+        with mock.patch.object(agent, "http_json", return_value=(200, {}, "")) as http:
+            self.assertEqual(agent._auth_status("http://127.0.0.1:1/v1", "k"), "open")
+        self.assertEqual(http.call_count, 1)
+        with mock.patch.object(agent, "http_json", return_value=(None, {}, "")):
+            self.assertEqual(agent._auth_status("http://127.0.0.1:1/v1", "k"), "unknown")
+        with mock.patch.object(agent, "http_json", return_value=(401, {}, "")):
+            self.assertEqual(agent._auth_status("http://127.0.0.1:1/v1", "k"), "enforced")
+        with mock.patch.object(agent, "http_json",
+                               side_effect=[(401, {}, ""), (200, {}, "")]):
+            self.assertEqual(agent._auth_status("http://127.0.0.1:1/v1", "k"), "open")
+        self.assertFalse(agent._is_open_auth_failure("health=None"))
+        self.assertFalse(agent._is_open_auth_failure(
+            "no se pudo comprobar la API key (timeout o error)"))
+        self.assertTrue(agent._is_open_auth_failure(
+            "el motor no exige la API key (responde sin clave o con clave falsa)"))
+
+
 if __name__ == "__main__":
     unittest.main()
