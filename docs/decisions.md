@@ -15,3 +15,9 @@ documentan también en la descripción de su pull request y en el código.
   de vLLM upstream), no como tope duro: un cliente puede pedir otro `max_tokens`.
   En el fork Mistral no se pasa `--override-generation-config` hasta validarlo
   en una VM real.
+- La KV de Nemotron Labs Cascade 3 30B A3B en el catálogo (6 KiB/token) se
+  deriva de la config pública de `nvidia/Nemotron-Labs-Cascade-3-30B-A3B`:
+  `hybrid_override_pattern` tiene 6 capas de atención (`*`) de 52, con
+  `num_key_value_heads=2` y `head_dim=128` (KV F16): 6 × 2 × 128 × (K+V) ×
+  2 B / 1024 = 6 KiB/token; las capas Mamba no pagan KV por token. El consumo
+  real de la VM queda pendiente de medir.

@@ -157,6 +157,10 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(nemotron_rows), 2)
         nemotron = next(m for m in nemotron_rows if m.file == "cascade-3-Q4_K_M.gguf")
         self.assertAlmostEqual(nemotron.size, 22.83, places=2)
+        # Fuente: nvidia/Nemotron-Labs-Cascade-3-30B-A3B config.json
+        # (hybrid_override_pattern con 6 capas de atencion '*', num_key_value_heads=2,
+        # head_dim=128, KV F16): 6 x 2 x 128 x 2 (K+V) x 2 B / 1024 = 6 KiB/token.
+        # Las 23 capas Mamba no pagan KV por token.
         self.assertEqual((nemotron.kv, nemotron.kv_known, nemotron.limit),
                          (6, True, 1048576))
         self.assertEqual(nemotron.license, "openmdw-1.1")
@@ -180,6 +184,8 @@ class ModelTests(unittest.TestCase):
         mixed = next(m for m in nemotron_rows
                      if m.file == "cascade-3-Q4_0-experts-Q8_0.gguf")
         self.assertAlmostEqual(mixed.size, 17.60, places=2)
+        # Misma arquitectura que la variante Q4_K_M: 6 capas de atencion x 2 KV
+        # x 128 x (K+V) x 2 B = 6 KiB/token (config publica de nvidia/Nemotron-Labs-Cascade-3-30B-A3B).
         self.assertEqual((mixed.kv, mixed.kv_known, mixed.limit), (6, True, 1048576))
         self.assertEqual(mixed.license, "openmdw-1.1")
         self.assertEqual(mixed.category, "Reasoning")
