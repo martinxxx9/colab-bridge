@@ -62,6 +62,7 @@ CAPTURE_OUTPUT_LIMIT = 256 * 1024
 MAX_LOG_LINES = 2000
 MEMORY_UTILIZATION = 0.92
 UNKNOWN_KV_KIB = 512
+HF_TRUSTED_HOSTS = ("huggingface.co", ".huggingface.co", "hf.co", ".hf.co")
 CONTEXT_OPTIONS = (1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096)
 KNOWN_SECRETS: set[str] = set()
 
@@ -1080,6 +1081,42 @@ def _trusted_url(url):
     return parts.scheme == "http" and host in ("127.0.0.1", "localhost", "::1")
 
 
+def _host_allowed(url, allowed):
+    """Solo https, sin credenciales en la URL y en un host esperado."""
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.username or parts.password:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    for entry in allowed:
+        if entry.startswith("."):
+            if host.endswith(entry):
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+class _HFRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+    def __init__(self, allowed):
+        super().__init__()
+        self.allowed = tuple(allowed)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _host_allowed(newurl, self.allowed):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = 5
 
@@ -1954,17 +1991,23 @@ def _models_in_drive():
 
 def _hf_sibling_expected(repo, filename):
     """Tamano y sha256 esperados de un archivo segun la API publica de HF."""
+    if os.environ.get("BRIDGE_OFFLINE"):
+        return None, ""
     url = ("https://huggingface.co/api/models/"
            + urllib.parse.quote(str(repo), safe="/") + "?blobs=true")
+    if not _host_allowed(url, HF_TRUSTED_HOSTS):
+        return None, ""
     headers = {"User-Agent": "colab-bridge/agent", "Accept": "application/json"}
+    request = urllib.request.Request(url, headers=headers)
     token = _hf_download_token()
     if token:
-        headers["Authorization"] = "Bearer " + token
-    request = urllib.request.Request(url, headers=headers)
-    opener = urllib.request.build_opener(_BoundedHTTPSHandler())
+        # El token pertenece a huggingface.co, nunca al destino de un redirect.
+        request.add_unredirected_header("Authorization", "Bearer " + token)
+    opener = urllib.request.build_opener(_HFRedirectHandler(HF_TRUSTED_HOSTS),
+                                         _BoundedHTTPSHandler())
     deadline = time.monotonic() + 15
     try:
-        with _open_with_deadline(opener, request, deadline) as response:
+        with _open_with_deadline(opener, request, deadline, 15) as response:
             raw = response.read(2 * 1024 * 1024 + 1)
     except Exception:
         return None, ""
@@ -2028,14 +2071,19 @@ def ensure_model(repo, filename, expected_size=None, expected_hash=None):
         pass
     folder = MODELS / repo
     cached = folder / filename
-    if _models_in_drive() and cached.is_file():
-        verify_size, verify_hash = expected_size, expected_hash
+    verify_size, verify_hash = expected_size, expected_hash
+
+    def fill_expected():
+        nonlocal verify_size, verify_hash
         if verify_size is None or not verify_hash:
             api_size, api_hash = _hf_sibling_expected(repo, filename)
             if verify_size is None:
                 verify_size = api_size
             if not verify_hash:
                 verify_hash = api_hash
+
+    if _models_in_drive() and cached.is_file():
+        fill_expected()
         if _cached_gguf_ok(cached, verify_size, verify_hash):
             log("Reutilizando GGUF de Google Drive (tamano/hash verificados).")
             return cached
@@ -2073,6 +2121,23 @@ def ensure_model(repo, filename, expected_size=None, expected_hash=None):
                                         local_dir=str(folder), **extra))
     if not path.is_file() or path.stat().st_size < 1024 * 1024:
         raise RuntimeError(f"La descarga de {filename} no produjo un archivo valido.")
+    fill_expected()
+    if verify_size is not None:
+        if not _cached_gguf_ok(path, verify_size, verify_hash):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"El GGUF {filename} no coincide con el tamano/hash esperado; se descarta.")
+    else:
+        try:
+            with path.open("rb") as stream:
+                magic = stream.read(4)
+        except OSError:
+            magic = b""
+        if magic != b"GGUF":
+            raise RuntimeError(f"El GGUF {filename} no tiene cabecera GGUF valida.")
     log(f"Listo: {filename} ({path.stat().st_size / 1024**3:.2f} GiB)")
     return path
 

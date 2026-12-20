@@ -3314,11 +3314,25 @@ def resolve_up_options(args, previous):
         if catalog_model is not None and catalog_model.kv > 0:
             kv_kib = int(catalog_model.kv)
             kv_known = bool(getattr(catalog_model, "kv_known", True))
-        elif repo == base.get("repo") and _state_int(base.get("kv_kib"), None):
-            kv_kib = _state_int(base.get("kv_kib"), UNKNOWN_KV_KIB) or UNKNOWN_KV_KIB
-            if kv_kib <= 0:
+            if not kv_known:
+                kv_kib = max(kv_kib, UNKNOWN_KV_KIB)
+        elif repo == base.get("repo"):
+            inherited_kv = _state_int(base.get("kv_kib"), None)
+            saved_known = base.get("kv_known")
+            if inherited_kv is None or inherited_kv <= 0:
                 kv_kib = UNKNOWN_KV_KIB
-            kv_known = base.get("kv_known") if isinstance(base.get("kv_known"), bool) else True
+                kv_known = False
+            elif isinstance(saved_known, bool):
+                kv_known = saved_known
+                kv_kib = inherited_kv if kv_known else max(inherited_kv, UNKNOWN_KV_KIB)
+            elif catalog_model is not None and getattr(catalog_model, "kv_known", True):
+                kv_kib = inherited_kv
+                kv_known = True
+            else:
+                # Estado legado sin kv_known de un modelo externo: el 128
+                # antiguo era relleno, no una KV real conocida.
+                kv_kib = UNKNOWN_KV_KIB
+                kv_known = False
         else:
             kv_kib = UNKNOWN_KV_KIB
             kv_known = False

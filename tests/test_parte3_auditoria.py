@@ -482,7 +482,8 @@ class ContextAndKvAuditTests(unittest.TestCase):
         args = cli.build_parser().parse_args([
             "up", "--repo", "org/nuevo", "--model-file", "n.gguf", "--no-mmproj"])
         previous = {"session": cli.DEFAULT_SESSION, "repo": "org/viejo",
-                    "kv_kib": 999, "size_gib": 12.0, "projection_gib": 0.5}
+                    "kv_kib": 999, "kv_known": True, "size_gib": 12.0,
+                    "projection_gib": 0.5}
         opts = cli.resolve_up_options(args, previous)
         self.assertEqual(opts["kv_kib"], models.UNKNOWN_KV_KIB)
         self.assertFalse(opts["kv_known"])

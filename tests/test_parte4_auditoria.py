@@ -12,6 +12,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from unittest import mock
 
+import backends
 import bridge
 import colab_t3 as cli
 import models
@@ -76,6 +77,95 @@ class EstimatesAuditTests(unittest.TestCase):
                                              context=4096, vision=True)
         self.assertIn(state, ("limited", "incompatible"))
         self.assertNotEqual((state, reason), ("compatible", ""))
+        # Sin vision la vision se puede omitir; la UI pasa el checkbox real.
+        self.assertEqual(vision.compatibility("NVIDIA A100", 20, "8.0", 4096),
+                         ("compatible", ""))
+
+    def test_compatibility_returns_tuple_without_vram_or_size(self):
+        self.assertEqual(backends.compatibility("llamacpp", "NVIDIA A100", 0),
+                         ("compatible", ""))
+        self.assertEqual(backends.compatibility("llamacpp", "NVIDIA A100", 0, size_gib=10),
+                         ("compatible", ""))
+        self.assertEqual(backends.compatibility("llamacpp", "NVIDIA A100", 20,
+                                                size_gib=0), ("compatible", ""))
+        plain = models.Model("P", "org/p.gguf", "p.gguf", "General", 10.0, 64, 131072)
+        self.assertEqual(plain.compatibility("NVIDIA A100", 0, "8.0", 4096),
+                         ("compatible", ""))
+
+    def test_compatibility_matches_context_for_sliding_kv(self):
+        sliding = models.Model("S", "org/s.safetensors", "s.safetensors", "General",
+                               15.0, 9, 32768, format="safetensors", backend="vllm",
+                               kv_full=0, kv_sliding=288, kv_window=4096)
+        self.assertGreater(sliding.memory(4096), 20 * models.MEMORY_UTILIZATION)
+        self.assertEqual(sliding.context(20, False, 4096), 0)
+        state, reason = sliding.compatibility("NVIDIA A100", 20, "8.0", 4096)
+        self.assertEqual((state, reason), ("incompatible", "vram"))
+
+    def test_legacy_state_without_kv_known_is_migrated_to_unknown(self):
+        args = cli.build_parser().parse_args([
+            "up", "--repo", "org/ext-GGUF", "--model-file", "ext.gguf", "--no-mmproj"])
+        legacy = {"session": cli.DEFAULT_SESSION, "repo": "org/ext-GGUF", "kv_kib": 128}
+        opts = cli.resolve_up_options(args, legacy)
+        self.assertEqual(opts["kv_kib"], models.UNKNOWN_KV_KIB)
+        self.assertFalse(opts["kv_known"])
+        invalid = dict(legacy, kv_kib=-5, kv_known=True)
+        bad_opts = cli.resolve_up_options(args, invalid)
+        self.assertEqual(bad_opts["kv_kib"], models.UNKNOWN_KV_KIB)
+        self.assertFalse(bad_opts["kv_known"])
+        known = dict(legacy, kv_kib=999, kv_known=True)
+        known_opts = cli.resolve_up_options(args, known)
+        self.assertEqual((known_opts["kv_kib"], known_opts["kv_known"]), (999, True))
+
+    def test_external_unknown_kv_keeps_flag_through_args_state_and_params(self):
+        siblings = [{"rfilename": "ext-Q4_K_M.gguf", "size": 5 * 2**30}]
+        with mock.patch.object(models, "hf_json", return_value={"siblings": siblings}), \
+                mock.patch.object(models, "_gguf_metadata", return_value={}):
+            model = models.search("org/ext-GGUF")[0]
+        self.assertFalse(model.kv_known)
+        model_args = model.args(8192, False)
+        self.assertNotIn("--kv-kib", model_args)
+        parsed = cli.build_parser().parse_args(model_args)
+        opts = cli.resolve_up_options(parsed, {})
+        self.assertEqual(opts["kv_kib"], models.UNKNOWN_KV_KIB)
+        self.assertFalse(opts["kv_known"])
+        self.assertFalse(cli._provisional_state(opts, {})["kv_known"])
+        params = self._capture_up_params(model_args)
+        self.assertEqual(params["kv_kib"], models.UNKNOWN_KV_KIB)
+        self.assertIs(params["kv_known"], False)
+
+    def _capture_up_params(self, model_args):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {
+            "COLAB_T3_HOME": str(tmp / "state"), "BRIDGE_OFFLINE": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        captured = {}
+        bootstrap = {"ok": True, "reused": False, "gpu_name": "NVIDIA A100",
+                     "vram_gib": 40.0, "driver": "1", "context": 8192, "output": 4096,
+                     "alias": cli.DEFAULT_ALIAS, "served_model_id": cli.DEFAULT_ALIAS,
+                     "port": 8090, "api_key": "k", "instance_id": "i", "config_hash": "h"}
+
+        def fake_remote(_agent, _session, params, _colab, **kwargs):
+            captured.update(params)
+            return 0, "", bootstrap
+
+        args = cli.build_parser().parse_args([
+            *model_args, "--session", "s", "--no-configure", "--no-smoke", "--tunnel", "ssh"])
+        with mock.patch.object(cli, "ensure_colab_cli", return_value=Path("colab.exe")), \
+                mock.patch.object(cli, "get_sessions",
+                                  return_value={"s": {"hardware": "A100"}}), \
+                mock.patch.object(cli, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(cli, "port_in_use", return_value=False), \
+                mock.patch.object(cli, "run_remote", side_effect=fake_remote), \
+                mock.patch.object(cli, "open_ssh_tunnel",
+                                  return_value=("http://127.0.0.1:18080/v1", 123)), \
+                mock.patch.object(cli, "check_endpoint",
+                                  return_value={"ok": True, "health_status": 200,
+                                                "models_status": 200,
+                                                "models": [cli.DEFAULT_ALIAS], "detail": ""}), \
+                mock.patch.object(cli, "test_tools", return_value=True):
+            self.assertEqual(cli.cmd_up(args), 0)
+        return captured
 
 
 class BoundedOutputAuditTests(unittest.TestCase):
@@ -176,6 +266,64 @@ class UiLogBoundAuditTests(unittest.TestCase):
             self.assertLessEqual(w.log.document().blockCount(), studio.LOG_MAX_BLOCKS)
             self.assertIn("line 3999", w.log.toPlainText())
 
+    def _window(self):
+        studio = self.studio
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        env = mock.patch.dict(os.environ, COLAB_T3_HOME=home, BRIDGE_OFFLINE="1")
+        env.start()
+        self.addCleanup(env.stop)
+        patches = [
+            mock.patch.object(studio.cli, "load_state", return_value={}),
+            mock.patch.object(studio.Studio, "poll"),
+            mock.patch.object(studio.Studio, "background"),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        w = studio.Studio()
+        w.setAttribute(studio.Qt.WA_DontShowOnScreen)
+        w.show()
+        self.addCleanup(w.hide)
+        self.addCleanup(w.timer.stop)
+        w.startup()
+        return w
+
+    def test_ui_compatibility_passes_vision_and_handles_sliding_context(self):
+        w = self._window()
+        w.info = {"gpu_name": "NVIDIA A100", "compute_capability": "8.0", "free_gib": 20}
+        w.show_page(1)
+        w.vision.setChecked(True)
+        vision = models.Model("V", "org/v.gguf", "v.gguf", "General", 15.0, 64,
+                              131072, "mmproj.gguf", projection_gib=2.0)
+        self.assertEqual(vision.context(20, True, 4096), 0)
+        fields = dict(w.model_detail_fields(vision, 0))
+        self.assertIn("Incompatible", fields[w.t("Compatibility", "Compatibilidad")])
+        w.vision.setChecked(False)
+        sliding = models.Model("S", "org/s.safetensors", "s.safetensors", "General",
+                               15.0, 9, 32768, format="safetensors", backend="vllm",
+                               kv_full=0, kv_sliding=288, kv_window=4096)
+        self.assertEqual(sliding.context(20, False, 4096), 0)
+        fields = dict(w.model_detail_fields(sliding, 4096))
+        self.assertIn("Incompatible", fields[w.t("Compatibility", "Compatibilidad")])
+        w.vision.setChecked(True)
+        small = models.Model("S2", "org/s2.gguf", "s2.gguf", "General", 1.0, 16,
+                             131072, "mmproj.gguf", projection_gib=0.1)
+        with mock.patch.object(models.Model, "compatibility",
+                               return_value=("compatible", "")) as compat:
+            w.remote = [small]
+            w.refresh()
+            self.assertTrue(compat.call_args)
+            self.assertIs(compat.call_args.kwargs.get("vision"), True)
+        w.page = 1
+        w.selected = (small, 4096)
+        with mock.patch.object(models.Model, "compatibility",
+                               return_value=("compatible", "")) as compat, \
+                mock.patch.object(w, "run") as run:
+            w.next()
+            self.assertTrue(compat.call_args)
+            self.assertIs(compat.call_args.kwargs.get("vision"), True)
+            run.assert_called_once()
+
 
 class ExternalsAuditTests(unittest.TestCase):
     def test_auxiliary_ggufs_filtered_and_mmproj_only_for_matching_model(self):
@@ -188,6 +336,9 @@ class ExternalsAuditTests(unittest.TestCase):
             {"rfilename": "vocab.gguf", "size": 2 * 2**20},
             {"rfilename": "model-imatrix-Q4_K_M.gguf", "size": 2 * 2**20},
             {"rfilename": "model-draft.gguf", "size": 2 * 2**20},
+            {"rfilename": "draft/modelo.gguf", "size": 2 * 2**20},
+            {"rfilename": "vocab/modelo.gguf", "size": 2 * 2**20},
+            {"rfilename": "imatrix/modelo.gguf", "size": 2 * 2**20},
         ]
         with mock.patch.object(models, "hf_json", return_value={"siblings": siblings}), \
                 mock.patch.object(models, "_gguf_metadata", return_value={}):
@@ -233,7 +384,45 @@ class ExternalsAuditTests(unittest.TestCase):
         self.assertIn("b.safetensors.index.json", model.note)
         self.assertIn("model-00001-of-00001.safetensors", model.files)
 
+    def test_generic_mmproj_attaches_to_all_quantizations_of_same_family(self):
+        siblings = [
+            {"rfilename": "Qwen3.5-9B-Q4_K_M.gguf", "size": 6 * 2**30},
+            {"rfilename": "Qwen3.5-9B-Q5_K_M.gguf", "size": 7 * 2**30},
+            {"rfilename": "Qwen3.5-9B-Q8_0.gguf", "size": 10 * 2**30},
+            {"rfilename": "mmproj-BF16.gguf", "size": 2**30},
+            {"rfilename": "mmproj-F32.gguf", "size": 3 * 2**30},
+        ]
+        with mock.patch.object(models, "hf_json", return_value={"siblings": siblings}), \
+                mock.patch.object(models, "_gguf_metadata", return_value={}):
+            found = models.search("org/vision-GGUF")
+        self.assertEqual(len(found), 3)
+        for model in found:
+            self.assertEqual(model.projection, "mmproj-BF16.gguf")
+            self.assertTrue(model.vision)
+
+    def test_generic_mmproj_is_per_folder_and_ambiguous_families_are_skipped(self):
+        siblings = [
+            {"rfilename": "small/Qwen3.5-9B-Q4_K_M.gguf", "size": 6 * 2**30},
+            {"rfilename": "small/mmproj-BF16.gguf", "size": 2**30},
+            {"rfilename": "big/Llama-3.2-8B-Q4_K_M.gguf", "size": 5 * 2**30},
+            {"rfilename": "big/mmproj-F16.gguf", "size": 2**30},
+            {"rfilename": "mixed/Qwen3-VL-9B-Q4_K_M.gguf", "size": 6 * 2**30},
+            {"rfilename": "mixed/Llama-3.2-11B-Vision-Q4_K_M.gguf", "size": 8 * 2**30},
+            {"rfilename": "mixed/mmproj-BF16.gguf", "size": 2**30},
+        ]
+        with mock.patch.object(models, "hf_json", return_value={"siblings": siblings}), \
+                mock.patch.object(models, "_gguf_metadata", return_value={}):
+            found = models.search("org/multi-GGUF")
+        by_file = {m.file: m for m in found}
+        self.assertEqual(by_file["small/Qwen3.5-9B-Q4_K_M.gguf"].projection,
+                         "small/mmproj-BF16.gguf")
+        self.assertEqual(by_file["big/Llama-3.2-8B-Q4_K_M.gguf"].projection,
+                         "big/mmproj-F16.gguf")
+        self.assertEqual(by_file["mixed/Qwen3-VL-9B-Q4_K_M.gguf"].projection, "")
+        self.assertEqual(by_file["mixed/Llama-3.2-11B-Vision-Q4_K_M.gguf"].projection, "")
+
     def test_drive_gguf_cache_reused_only_if_size_and_hash_match(self):
+        import hashlib
         agent = load_agent()
         with tempfile.TemporaryDirectory() as tmp:
             agent.MODELS = Path(tmp) / "models"
@@ -242,7 +431,6 @@ class ExternalsAuditTests(unittest.TestCase):
             cached = folder / "model.gguf"
             payload = b"GGUF" + b"\0" * (1024 * 1024 + 100)
             cached.write_bytes(payload)
-            import hashlib
             digest = hashlib.sha256(payload).hexdigest()
             hub = mock.Mock()
             with mock.patch.object(agent, "ensure_hf_hub", return_value=hub), \
@@ -251,15 +439,24 @@ class ExternalsAuditTests(unittest.TestCase):
                                           len(payload), digest)
                 self.assertEqual(path, cached)
                 hub.hf_hub_download.assert_not_called()
-                # Mismo tamano pero hash distinto: no se reutiliza.
-                hub.hf_hub_download.side_effect = lambda **kw: str(cached)
+                # Mismo tamano pero hash distinto: se descarta y la descarga
+                # nueva vuelve a fallar la verificacion del manifiesto.
+                cached.write_bytes(b"GGUF" + b"\1" * (len(payload) - 4))
+
+                def fake_download(**_kwargs):
+                    cached.write_bytes(b"GGUF" + b"\2" * (len(payload) - 4))
+                    return str(cached)
+
+                hub.hf_hub_download.side_effect = fake_download
                 with mock.patch.object(agent, "_hf_sibling_expected",
-                                       return_value=(len(payload), "0" * 64)):
-                    with self.assertRaises(RuntimeError):
+                                       return_value=(len(payload), digest)):
+                    with self.assertRaisesRegex(RuntimeError, "no coincide"):
                         agent.ensure_model("org/model", "model.gguf")
                 hub.hf_hub_download.assert_called_once()
+                self.assertFalse(cached.exists())
 
     def test_drive_truncated_gguf_is_discarded_and_redownloaded(self):
+        import hashlib
         agent = load_agent()
         with tempfile.TemporaryDirectory() as tmp:
             agent.MODELS = Path(tmp) / "models"
@@ -270,7 +467,6 @@ class ExternalsAuditTests(unittest.TestCase):
             cached.write_bytes(truncated)
             expected_size = len(truncated) + 4096
             downloaded = b"GGUF" + b"\1" * (expected_size - 4)
-            import hashlib
             expected_hash = hashlib.sha256(downloaded).hexdigest()
             hub = mock.Mock()
 
@@ -287,6 +483,89 @@ class ExternalsAuditTests(unittest.TestCase):
             self.assertEqual(path, cached)
             self.assertEqual(cached.stat().st_size, expected_size)
             hub.hf_hub_download.assert_called_once()
+
+    def test_new_download_is_verified_against_expected_manifest(self):
+        import hashlib
+        agent = load_agent()
+        for label, downloaded in (
+                ("truncado", b"GGUF" + b"\0" * (1024 * 1024 + 10)),
+                ("hash", b"GGUF" + b"\1" * (2 * 1024 * 1024)),
+                ("magic", b"NOPE" + b"\1" * (2 * 1024 * 1024))):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                agent.MODELS = Path(tmp) / "models"
+                folder = agent.MODELS / "org/model"
+                folder.mkdir(parents=True)
+                path = folder / "model.gguf"
+                expected_size = 2 * 1024 * 1024 + 4
+                expected_hash = hashlib.sha256(
+                    b"GGUF" + b"\0" * (expected_size - 4)).hexdigest()
+                hub = mock.Mock()
+
+                def fake_download(**_kwargs):
+                    path.write_bytes(downloaded)
+                    return str(path)
+
+                hub.hf_hub_download.side_effect = fake_download
+                with mock.patch.object(agent, "ensure_hf_hub", return_value=hub), \
+                        mock.patch.object(agent, "_hf_sibling_expected",
+                                          return_value=(expected_size, expected_hash)):
+                    with self.assertRaisesRegex(RuntimeError, "no coincide"):
+                        agent.ensure_model("org/model", "model.gguf")
+                hub.hf_hub_download.assert_called_once()
+
+    def test_new_download_matching_manifest_is_accepted_without_api(self):
+        import hashlib
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.MODELS = Path(tmp) / "models"
+            folder = agent.MODELS / "org/model"
+            folder.mkdir(parents=True)
+            path = folder / "model.gguf"
+            payload = b"GGUF" + b"\0" * (2 * 1024 * 1024)
+            digest = hashlib.sha256(payload).hexdigest()
+            hub = mock.Mock()
+
+            def fake_download(**_kwargs):
+                path.write_bytes(payload)
+                return str(path)
+
+            hub.hf_hub_download.side_effect = fake_download
+            with mock.patch.object(agent, "ensure_hf_hub", return_value=hub), \
+                    mock.patch.object(agent, "_hf_sibling_expected") as api:
+                result = agent.ensure_model("org/model", "model.gguf",
+                                            len(payload), digest)
+            self.assertEqual(result, path)
+            api.assert_not_called()
+
+    def test_hf_expected_uses_unredirected_token_and_rejects_foreign_redirects(self):
+        agent = load_agent()
+        self.assertFalse(agent._host_allowed("http://huggingface.co/x", agent.HF_TRUSTED_HOSTS))
+        self.assertFalse(agent._host_allowed("https://evil.example/x", agent.HF_TRUSTED_HOSTS))
+        self.assertTrue(agent._host_allowed("https://huggingface.co/x", agent.HF_TRUSTED_HOSTS))
+        handler = agent._HFRedirectHandler(agent.HF_TRUSTED_HOSTS)
+        base = agent.urllib.request.Request("https://huggingface.co/api/models/org/model")
+        self.assertIsNone(handler.redirect_request(
+            base, None, 302, "", {}, "https://evil.example/x"))
+        self.assertIsNone(handler.redirect_request(
+            base, None, 302, "", {}, "http://huggingface.co/api/models/org/model"))
+        self.assertIsNotNone(handler.redirect_request(
+            base, None, 302, "", {}, "https://huggingface.co/api/models/other"))
+        captured = {}
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                captured["request"] = req
+                raise OSError("stop")
+
+        env = mock.patch.dict(os.environ, {"HF_TOKEN": "hf_secreto12345",
+                                           "BRIDGE_OFFLINE": ""})
+        with env, mock.patch.object(agent.urllib.request, "build_opener",
+                                    return_value=FakeOpener()):
+            self.assertEqual(agent._hf_sibling_expected("org/model", "m.gguf"), (None, ""))
+        request = captured["request"]
+        self.assertNotIn("Authorization", request.headers)
+        self.assertEqual(request.unredirected_hdrs.get("Authorization"),
+                         "Bearer hf_secreto12345")
 
 
 class HttpDeadlineAuditTests(unittest.TestCase):

@@ -2869,7 +2869,8 @@ class Studio(QWidget):
                 ctx = m.context(self.available(), self.vision.isChecked(), requested)
                 state, reason = m.compatibility(
                     self.info.get("gpu_name", ""), self.available(),
-                    self.info.get("compute_capability"), ctx or 4096)
+                    self.info.get("compute_capability"), ctx or 4096,
+                    vision=self.vision.isChecked())
                 if not m.backend:
                     state, reason = "incompatible", "unknown-architecture"
                 if state == "incompatible":
@@ -2959,7 +2960,8 @@ class Studio(QWidget):
             fields.append((self.t("GPU requirement", "GPU necesaria"), self.note_label(model.gpu_requirement)))
         state, reason = model.compatibility(
             self.info.get("gpu_name", ""), self.available(),
-            self.info.get("compute_capability"), ctx or 4096)
+            self.info.get("compute_capability"), ctx or 4096,
+            vision=self.vision.isChecked())
         compat = {"compatible": self.t("Compatible", "Compatible"),
                   "limited": self.t("Compatible with limitations", "Compatible con limitaciones"),
                   "incompatible": self.t("Incompatible with this GPU", "Incompatible con esta GPU")}[state]
@@ -3385,7 +3387,8 @@ class Studio(QWidget):
             ctx = m.context(self.available(), self.vision.isChecked(), requested)
             state, reason = m.compatibility(
                 self.info.get("gpu_name", ""), self.available(),
-                self.info.get("compute_capability"), ctx or 4096)
+                self.info.get("compute_capability"), ctx or 4096,
+                vision=self.vision.isChecked())
             if not m.backend:
                 state = "incompatible"
             if state == "incompatible" or not ctx:

@@ -245,15 +245,19 @@ class Model:
     def compatibility(self, gpu_name="", vram_gib=0, compute_capability=None, context=0, vision=False):
         if self.requires_offload:
             return "incompatible", "requires-offload"
+        # Primero valida motor/arquitectura/minimo de VRAM; la memoria se juzga
+        # con self.memory() para compartir KV sliding, mmproj y presupuesto 0.92.
         state, reason = backends.compatibility(self.backend, gpu_name, vram_gib,
-                                               compute_capability, self.size, self.kv, context)
+                                               compute_capability, 0, 0, 0)
+        if state == "incompatible":
+            return state, reason
         vram = float(vram_gib or 0)
-        budget = vram * MEMORY_UTILIZATION
-        if (self.backend and vision and (self.projection or self.vision) and vram
-                and state != "incompatible"):
-            needed = self.memory(context, True)
+        size = float(self.size or 0)
+        if vram and size:
+            budget = vram * MEMORY_UTILIZATION
+            needed = self.memory(context, vision)
             if needed > budget:
-                floor = self.memory(4096, True)
+                floor = self.memory(4096, vision)
                 return ("limited", "reduce-context") if floor <= budget else ("incompatible", "vram")
         return state, reason
 
@@ -283,9 +287,10 @@ class Model:
         reasoning = (["--reasoning"] if self.reasoning else ["--no-reasoning"])
         if self.reasoning_parser:
             reasoning += ["--reasoning-parser", self.reasoning_parser]
+        kv_arg = ["--kv-kib", str(self.kv)] if self.kv_known else []
         if self.format == "gguf":
             extra = [*(["--quant", self.quant] if self.quant else []),
-                     "--kv-kib", str(self.kv), *sliding,
+                     *kv_arg, *sliding,
                      *(["--projection-gib", f"{self._projection_memory():g}"]
                        if vision and self.projection else []),
                      "--context-limit", str(self.limit),
@@ -310,7 +315,7 @@ class Model:
         extra = ["--backend", self.backend, "--format", self.format,
                  "--architecture", self.architecture,
                  "--model-files", ",".join(self.files),
-                 "--kv-kib", str(self.kv), *sliding, "--context-limit", str(self.limit),
+                 *kv_arg, *sliding, "--context-limit", str(self.limit),
                  "--download-gib", str(self.download_gib or self.size),
                  *sampling, *reasoning,
                  *(["--vision"] if vision and self.vision else []), "--no-mmproj"]
@@ -737,19 +742,26 @@ def _safe_sibling(item):
 GGUF_SHARD_RE = re.compile(
     r"^(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
 _GGUF_GENERIC_TOKENS = frozenset({
-    "gguf", "mmproj", "f16", "bf16", "f32", "fp16", "fp32", "fp8", "xs", "xxs", "nl"})
+    "gguf", "mmproj", "f16", "bf16", "f32", "fp16", "fp32", "fp8", "xs", "xxs", "nl",
+    "ud", "xl"})
 _GGUF_AUX_TOKENS = frozenset({"imatrix", "draft", "vocab"})
 
 
 def _gguf_auxiliary_name(filename):
     """True para proyectores, borradores, imatrix o vocabulario, no modelos."""
-    name = str(filename).rsplit("/", 1)[-1].lower()
-    if "mmproj" in name or re.search(r"(?:^|/)dflash-", filename, re.I):
+    path = str(filename).replace("\\", "/").lower()
+    if "mmproj" in path or re.search(r"(?:^|/)dflash-", path):
         return True
-    stem = name[:-5] if name.endswith(".gguf") else name
-    tokens = [token for token in re.split(r"[-_.]+", stem) if token]
-    return any(token in _GGUF_AUX_TOKENS or token.startswith("imatrix")
-               for token in tokens)
+    segments = [segment for segment in path.split("/") if segment]
+    for index, segment in enumerate(segments):
+        stem = segment
+        if index == len(segments) - 1 and segment.endswith(".gguf"):
+            stem = segment[:-5]
+        tokens = [token for token in re.split(r"[-_.]+", stem) if token]
+        if any(token in _GGUF_AUX_TOKENS or token.startswith("imatrix")
+               for token in tokens):
+            return True
+    return False
 
 
 def _gguf_sibling(item):
@@ -1036,10 +1048,23 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
             groups.setdefault(key, []).append((int(match.group("index")), item))
         else:
             standalone.append(item)
-    model_slots = len(groups) + len([item for item in standalone
-                                     if not (groups and item["rfilename"].startswith("ngram/"))])
+    model_representatives = []
+    for (_prefix, total), shards in groups.items():
+        ordered = sorted(shards, key=lambda pair: pair[0])
+        complete = (total >= 1 and len(shards) == total
+                    and [index for index, _ in ordered] == list(range(1, total + 1)))
+        if ordered and (complete or repo == ABIRAY_GSQ_REPO):
+            model_representatives.append(ordered[0][1]["rfilename"])
+    for item in standalone:
+        f = item["rfilename"]
+        if groups and f.startswith("ngram/"):
+            continue
+        model_representatives.append(f)
 
     gated_note = _gated_note(gated)
+
+    def dirname(filename):
+        return filename.rsplit("/", 1)[0] if "/" in filename else ""
 
     def name_tokens(filename):
         name = str(filename).rsplit("/", 1)[-1].lower()
@@ -1055,28 +1080,38 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
         candidates = [i for i in items if re.search("mmproj", i["rfilename"], re.I)]
         if not candidates:
             return "", 0.0
-        model_dir = filename.rsplit("/", 1)[0] if "/" in filename else ""
-        pool = [i for i in candidates
-                if (i["rfilename"].rsplit("/", 1)[0] if "/" in i["rfilename"] else "") == model_dir]
+        model_dir = dirname(filename)
+        pool = [i for i in candidates if dirname(i["rfilename"]) == model_dir]
         if not pool:
             return "", 0.0
         tokens = name_tokens(filename)
         model_params = {token for token in re.findall(r"\d+(?:\.\d+)?b", filename.lower())}
-        ranked = []
+        specific = []
+        generic = []
         for item in pool:
             projector_params = {token for token in
                                 re.findall(r"\d+(?:\.\d+)?b", item["rfilename"].lower())}
             if model_params and projector_params and not (model_params & projector_params):
                 continue
-            score = len(tokens & name_tokens(item["rfilename"]))
+            candidate_tokens = name_tokens(item["rfilename"])
+            if not candidate_tokens:
+                generic.append(item)
+                continue
+            if tokens and not (tokens & candidate_tokens):
+                continue
+            score = len(tokens & candidate_tokens)
             if score > 0:
-                ranked.append((-score, item["size"], item["rfilename"], item))
-        if not ranked:
-            if len(pool) == 1 and model_slots == 1:
-                item = pool[0]
-                ranked.append((0, item["size"], item["rfilename"], item))
-            else:
+                specific.append((-score, item["size"], item["rfilename"], item))
+        if specific:
+            ranked = specific
+        elif generic:
+            families = {frozenset(name_tokens(name)) for name in model_representatives
+                        if dirname(name) == model_dir}
+            if len(families) != 1:
                 return "", 0.0
+            ranked = [(0, item["size"], item["rfilename"], item) for item in generic]
+        else:
+            return "", 0.0
         ranked.sort(key=lambda row: (row[0], row[1], row[2]))
         chosen = ranked[0][3]
         return chosen["rfilename"], chosen["size"] / 2**30

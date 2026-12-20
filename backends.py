@@ -203,7 +203,7 @@ def compatibility(backend_id, gpu_name="", vram_gib=0, compute_capability=None,
             # Cabe bajando contexto si los pesos + runtime ya caben.
             floor = estimate_memory_gib(size_gib, kv_kib, 4096, backend_id)
             return ("limited", "reduce-context") if floor <= vram * MEMORY_UTILIZATION else ("incompatible", "vram")
-        return "compatible", ""
+    return "compatible", ""
 
 
 def choose_backend(format, architecture="", model_type="", files=(), repo=""):
