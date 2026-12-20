@@ -988,15 +988,15 @@ class TestRemoteAgentHardening(unittest.TestCase):
         state_path.write_text(json.dumps({"pid": 123, "config": {"backend": "llamacpp"}}), encoding="utf-8")
         self.agent.terminate_pid = lambda *a, **k: self.agent.TERMINATE_NOT_OURS
         with self.assertRaises(RuntimeError):
-            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
+            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp", "port": 8090}})
         self.assertTrue(state_path.exists())
         self.assertTrue(self.agent.API_KEY_FILE.exists())
         self.agent.terminate_pid = lambda *a, **k: self.agent.TERMINATE_FAILED
         with self.assertRaises(RuntimeError):
-            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
+            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp", "port": 8090}})
         self.assertTrue(state_path.exists())
         self.agent.terminate_pid = lambda *a, **k: self.agent.TERMINATE_STOPPED
-        self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
+        self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp", "port": 8090}})
         self.assertFalse(state_path.exists())
         self.assertFalse(self.agent.API_KEY_FILE.exists())
 

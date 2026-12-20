@@ -2773,40 +2773,97 @@ def wait_ready(pid, port, api_key, alias, timeout, describe=False):
     raise RuntimeError(f"El servidor no estuvo listo tras {timeout} s.\n" + redact(tail_file(SERVER_LOG, 40), [api_key]))
 
 
-def stop_server(state=None):
+def _stop_port_bridge_listener(port):
+    """Para un servidor bridge no registrado en el puerto; None si queda libre."""
+    if not port_in_use(port):
+        return None
+    listener = find_listener_pid(port)
+    identity = process_identity(listener) if listener else None
+    bridge_kind = _bridge_server_kind(listener, port) if listener and identity else None
+    if not bridge_kind:
+        return TERMINATE_FAILED
+    markers = ("llama-server",) if bridge_kind == "llamacpp" else ("vllm",)
+    result = terminate_pid(listener, "servidor del modelo", identity, markers, port=port)
+    return None if terminate_succeeded(result) else result
+
+
+def stop_server(state=None, port_hint=None):
     state = state if state is not None else read_json(STATE_PATH)
     problems = []
-    if isinstance(state, dict):
-        cfg = state.get("config") if isinstance(state.get("config"), dict) else {}
-        port = cfg.get("port")
+    state_dict = state if isinstance(state, dict) and state else None
+    port = None
+    if state_dict:
+        cfg = state_dict.get("config") if isinstance(state_dict.get("config"), dict) else {}
+        raw_port = cfg.get("port")
         try:
-            port = int(port) if port not in (None, "") else None
+            port = int(raw_port) if raw_port not in (None, "") else None
         except (TypeError, ValueError):
             port = None
-        cf_pid = state.get("cloudflared_pid")
+    if port is None and port_hint not in (None, ""):
+        try:
+            port = int(port_hint)
+        except (TypeError, ValueError):
+            port = None
+    cf_pid = None
+    if state_dict:
+        cf_pid = state_dict.get("cloudflared_pid")
         if cf_pid:
             result = terminate_pid(cf_pid, "cloudflared",
-                                   state.get("cloudflared_identity"),
+                                   state_dict.get("cloudflared_identity"),
                                    ("cloudflared",))
             if not terminate_succeeded(result):
                 problems.append(("cloudflared", result))
-        pid = state.get("pid")
+        pid = state_dict.get("pid")
         if pid:
-            backend = str(((state.get("config") or {}).get("backend")
+            backend = str(((state_dict.get("config") or {}).get("backend")
                            or "llamacpp"))
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
             result = terminate_pid(pid, "servidor del modelo",
-                                   state.get("pid_identity"), markers, port=port)
+                                   state_dict.get("pid_identity"), markers, port=port)
             if not terminate_succeeded(result):
                 problems.append(("servidor del modelo", result))
-        elif port is not None and port_in_use(port):
-            problems.append(("servidor del modelo", TERMINATE_FAILED))
+        elif port is not None:
+            failure = _stop_port_bridge_listener(port)
+            if failure is not None:
+                problems.append(("servidor del modelo", failure))
+    if state_dict is None and port is not None:
+        failure = _stop_port_bridge_listener(port)
+        if failure is not None:
+            problems.append(("servidor del modelo", failure))
+    if port is not None:
+        # Buscar cloudflared huerfanos del puerto aunque cloudflared_pid sea nulo.
+        for other_cf in find_cloudflared_pids_for_port(port):
+            try:
+                same_cf = bool(cf_pid) and int(other_cf) == int(cf_pid)
+            except (TypeError, ValueError):
+                same_cf = False
+            if same_cf:
+                continue
+            identity = process_identity(other_cf)
+            if not identity:
+                problems.append(("cloudflared", TERMINATE_NOT_OURS))
+                continue
+            result = terminate_pid(other_cf, "cloudflared",
+                                   identity, ("cloudflared",))
+            if not terminate_succeeded(result):
+                problems.append(("cloudflared", result))
+    else:
+        problems.append(("puerto remoto", "unverified"))
     if problems:
         labels = ", ".join(label for label, _ in problems)
-        if any(result == TERMINATE_NOT_OURS for _, result in problems):
+        if any(label == "cloudflared" for label, _ in problems) and len(problems) == 1 \
+                and problems[0][1] == TERMINATE_NOT_OURS:
+            message = (
+                "El proceso de cloudflared no coincide con la identidad guardada; "
+                "no se ha detenido y se conserva el estado.")
+        elif any(result == TERMINATE_NOT_OURS for _, result in problems):
             message = (
                 f"El proceso de {labels} no coincide con la identidad guardada; "
                 "no se ha detenido y se conserva el estado.")
+        elif any(label == "puerto remoto" for label, _ in problems):
+            message = (
+                "No se pudo verificar el estado del servidor remoto (falta el puerto "
+                "o el estado es ilegible); no se declara parado y se conserva la clave.")
         else:
             message = (
                 f"No se pudo detener por completo {labels} (proceso o puerto siguen ocupados); "
@@ -3943,7 +4000,10 @@ def action_logs(params):
 
 
 def action_stop(params):
-    stop_server()
+    port_hint = params.get("port")
+    if port_hint in (None, "") and isinstance(params.get("config"), dict):
+        port_hint = params["config"].get("port")
+    stop_server(port_hint=port_hint)
     try:
         TUNNEL_STATE.unlink(missing_ok=True)
     except OSError:

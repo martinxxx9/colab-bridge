@@ -212,5 +212,118 @@ class PreStopOrderTests(unittest.TestCase):
         orphan.assert_not_called()
 
 
+class StopServerVerificationTests(unittest.TestCase):
+    def _agent(self, tmp):
+        agent = load_agent_module()
+        agent.WORK = tmp
+        agent.STATE_PATH = tmp / "server.json"
+        agent.TUNNEL_STATE = tmp / "tunnel.json"
+        agent.API_KEY_FILE = tmp / ".api-key"
+        agent.API_KEY_FILE.write_text("k\n", encoding="utf-8")
+        return agent
+
+    def test_stop_without_state_fails_and_preserves_api_key(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = self._agent(tmp)
+        agent.STATE_PATH.write_text("{corrupto", encoding="utf-8")
+        with mock.patch.object(agent, "port_in_use") as busy:
+            with self.assertRaisesRegex(RuntimeError, "no se declara parado|no se pudo verificar"):
+                agent.action_stop({})
+        busy.assert_not_called()
+        self.assertTrue(agent.API_KEY_FILE.exists())
+        self.assertEqual(agent.STATE_PATH.read_text(encoding="utf-8"), "{corrupto")
+
+    def test_action_stop_with_port_hint_and_clean_port_succeeds(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = self._agent(tmp)
+        with mock.patch.object(agent, "port_in_use", return_value=False), \
+                mock.patch.object(agent, "find_cloudflared_pids_for_port", return_value=[]):
+            result = agent.action_stop({"port": 8090})
+        self.assertTrue(result["stopped"])
+        self.assertFalse(agent.API_KEY_FILE.exists())
+
+    def test_stop_stops_orphan_cloudflared_when_pid_is_null(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = self._agent(tmp)
+        state = {"pid": 123, "cloudflared_pid": None,
+                 "config": {"port": 8090, "backend": "llamacpp"}}
+        identity = {"starttime": "5", "cmdline": "cloudflared tunnel"}
+        calls = []
+
+        def fake_terminate(pid, label, ident=None, markers=(), grace=15, port=None):
+            calls.append((pid, label, markers))
+            return agent.TERMINATE_STOPPED
+
+        with mock.patch.object(agent, "terminate_pid", side_effect=fake_terminate), \
+                mock.patch.object(agent, "find_cloudflared_pids_for_port", return_value=[777]), \
+                mock.patch.object(agent, "process_identity", return_value=identity):
+            agent.stop_server(state)
+        self.assertIn((123, "servidor del modelo", ("llama-server",)), calls)
+        self.assertIn((777, "cloudflared", ("cloudflared",)), calls)
+        self.assertFalse(agent.STATE_PATH.exists())
+        self.assertFalse(agent.API_KEY_FILE.exists())
+
+    def test_stop_keeps_state_if_orphan_cloudflared_cannot_stop(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = self._agent(tmp)
+        state = {"pid": 123, "cloudflared_pid": None,
+                 "config": {"port": 8090, "backend": "llamacpp"}}
+        agent.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+
+        def fake_terminate(pid, label, ident=None, markers=(), grace=15, port=None):
+            if label == "cloudflared":
+                return agent.TERMINATE_FAILED
+            return agent.TERMINATE_STOPPED
+
+        with mock.patch.object(agent, "terminate_pid", side_effect=fake_terminate), \
+                mock.patch.object(agent, "find_cloudflared_pids_for_port", return_value=[777]), \
+                mock.patch.object(agent, "process_identity", return_value={"cmdline": "cloudflared"}):
+            with self.assertRaisesRegex(RuntimeError, "cloudflared"):
+                agent.stop_server(state)
+        self.assertTrue(agent.API_KEY_FILE.exists())
+        self.assertTrue(agent.STATE_PATH.exists())
+
+    def test_stop_finds_bridge_listener_when_pid_missing(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = self._agent(tmp)
+        state = {"pid": None, "cloudflared_pid": None,
+                 "config": {"port": 8090, "backend": "llamacpp"}}
+        tokens = ["/opt/llama-server", "-m", "/content/models/o/m/f.gguf",
+                  "--port", "8090", "--alias", "alias"]
+        calls = []
+
+        def fake_terminate(pid, label, ident=None, markers=(), grace=15, port=None):
+            calls.append((pid, label, markers))
+            return agent.TERMINATE_STOPPED
+
+        with mock.patch.object(agent, "port_in_use", return_value=True), \
+                mock.patch.object(agent, "find_listener_pid", return_value=555), \
+                mock.patch.object(agent, "process_identity",
+                                  return_value={"pid": 555, "starttime": "9"}), \
+                mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens), \
+                mock.patch.object(agent, "terminate_pid", side_effect=fake_terminate), \
+                mock.patch.object(agent, "find_cloudflared_pids_for_port", return_value=[]):
+            agent.stop_server(state)
+        self.assertIn((555, "servidor del modelo", ("llama-server",)), calls)
+        self.assertFalse(agent.API_KEY_FILE.exists())
+
+    def test_stop_fails_if_busy_port_is_not_a_bridge_server(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = self._agent(tmp)
+        state = {"pid": None, "cloudflared_pid": None,
+                 "config": {"port": 8090, "backend": "llamacpp"}}
+        with mock.patch.object(agent, "port_in_use", return_value=True), \
+                mock.patch.object(agent, "find_listener_pid", return_value=555), \
+                mock.patch.object(agent, "process_identity", return_value={"pid": 555}), \
+                mock.patch.object(agent, "_server_cmdline_tokens",
+                                  return_value=["python", "-m", "http.server"]), \
+                mock.patch.object(agent, "terminate_pid") as terminate, \
+                mock.patch.object(agent, "find_cloudflared_pids_for_port", return_value=[]):
+            with self.assertRaises(RuntimeError):
+                agent.stop_server(state)
+        terminate.assert_not_called()
+        self.assertTrue(agent.API_KEY_FILE.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
