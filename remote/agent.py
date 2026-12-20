@@ -21,6 +21,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -560,24 +561,64 @@ def tail_file(path, lines=40):
     return "\n".join(text.splitlines()[-lines:])
 
 
+def _ensure_private_file(path, mode=0o600):
+    """POSIX: ajusta permisos de un archivo regular sin seguir symlinks."""
+    if os.name == "nt":
+        return True
+    path = Path(path)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if stat.S_IMODE(info.st_mode) != mode:
+            os.fchmod(fd, mode)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _open_private_log(path):
+    """Crea/trunca un log 0600 sin seguir symlinks."""
+    path = Path(path)
+    if path.is_symlink():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    if os.name != "nt":
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+    return os.fdopen(fd, "wb")
+
+
 def prepare_log(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = Path(str(path) + ".1")
     try:
-        if path.is_file() and path.stat().st_size > 0:
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode) and info.st_size > 0:
             os.replace(str(path), str(backup))
-            try:
-                os.chmod(backup, 0o600)
-            except OSError:
-                pass
+            _ensure_private_file(backup, 0o600)
     except OSError:
         pass
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.close(fd)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
+    with _open_private_log(path):
         pass
     return path
 
@@ -593,12 +634,7 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
     path.parent.mkdir(parents=True, exist_ok=True)
 
     def open_current():
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        return os.fdopen(fd, "wb")
+        return _open_private_log(path)
 
     def pump():
         stream = getattr(proc, "stdout", None)
@@ -625,10 +661,7 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
                         backup = Path(str(path) + ".1")
                         try:
                             os.replace(str(path), str(backup))
-                            try:
-                                os.chmod(backup, 0o600)
-                            except OSError:
-                                pass
+                            _ensure_private_file(backup, 0o600)
                         except OSError:
                             pass
                         current = open_current()
@@ -698,7 +731,7 @@ def _hf_short_hash(metadata_name):
         hashlib.sha1(metadata_name.encode("utf-8")).digest()).decode("ascii")
 
 
-def _download_progress_bytes(folder, files=None):
+def _download_progress_bytes(folder, files=None, include_incomplete=True):
     """Bytes de progreso de la descarga en curso.
 
     Con `files` solo cuentan esos destinos finales y los `.incomplete` que
@@ -706,9 +739,11 @@ def _download_progress_bytes(folder, files=None):
     o `<archivo>.*.incomplete`) o por el prefijo hash que huggingface_hub
     deriva del `<archivo>.metadata` (`<hash>.<etag>[.<uuid>].incomplete`).
     Los incompletos ajenos (otros archivos o descargas anteriores) se ignoran.
-    Por archivo se cuenta el mayor de destino e incompleto, nunca su suma,
-    para no inflar el progreso con restos de descargas previas. Nunca se
-    recorre la cache global HF/Xet.
+    Si hay varios `.incomplete` del mismo archivo (restos de otro etag), solo
+    cuenta el modificado mas recientemente, que es la descarga activa. Por
+    archivo se cuenta el mayor de destino e incompleto, nunca su suma, para no
+    inflar el progreso. Con `include_incomplete=False` solo se miden destinos
+    finales (se usa para lineas base). Nunca se recorre la cache global HF/Xet.
     """
     root = Path(folder)
     names = [str(name) for name in (files or ()) if name]
@@ -726,7 +761,9 @@ def _download_progress_bytes(folder, files=None):
                                 continue
                             try:
                                 if entry.is_file():
-                                    items.append((entry.name, entry.stat().st_size))
+                                    info = entry.stat()
+                                    items.append((entry.name, info.st_size,
+                                                  info.st_mtime_ns))
                             except OSError:
                                 pass
                 except OSError:
@@ -734,22 +771,33 @@ def _download_progress_bytes(folder, files=None):
                 scanned[directory] = items
             return scanned[directory]
 
-        def file_size(path):
+        def file_info(path):
             try:
-                return path.stat().st_size if path.is_file() else 0
+                info = path.stat()
+                return info.st_size, info.st_mtime_ns
             except OSError:
-                return 0
+                return 0, 0
 
         total = 0
         for name in names:
             rel = Path(name)
             base = rel.name
             short = _hf_short_hash(base + ".metadata")
-            best = file_size(root / name)
-            best = max(best, file_size(root / (name + ".incomplete")))
-            for filename, size in cache_incompletes(cache_root / rel.parent):
-                if filename.startswith(short + ".") or filename.startswith(base + "."):
-                    best = max(best, size)
+            best = file_info(root / name)[0]
+            if include_incomplete:
+                candidates = []
+                direct = root / (name + ".incomplete")
+                size, mtime = file_info(direct)
+                if size > 0:
+                    candidates.append((size, mtime))
+                for filename, size, mtime in cache_incompletes(cache_root / rel.parent):
+                    if filename.startswith(short + ".") or filename.startswith(base + "."):
+                        candidates.append((size, mtime))
+                if candidates:
+                    # El incompleto activo es el de mtime mas reciente; un resto
+                    # viejo (otro etag) de mayor tamano no debe taparlo.
+                    active = max(candidates, key=lambda item: item[1])
+                    best = max(best, active[0])
             total += best
         return total
     try:
@@ -1840,7 +1888,7 @@ def ensure_model(repo, filename):
                 return cached
     folder.mkdir(parents=True, exist_ok=True)
 
-    baseline_bytes = _download_progress_bytes(folder, [filename])
+    baseline_bytes = _download_progress_bytes(folder, [filename], include_incomplete=False)
 
     def progress(now, current, started):
         log(f"TRANSFER_GIB={current / 1024**3:.2f}")
@@ -1998,7 +2046,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
         log(f"Descargando {repo} en la VM: {done / 1024**3:.2f} GiB{percent} · "
             f"{speed / 1024**2:.1f} MiB/s · {int(now - started)} s")
 
-    baseline_bytes = _download_progress_bytes(folder, files)
+    baseline_bytes = _download_progress_bytes(folder, files, include_incomplete=False)
     started_at = time.monotonic()
     last[1] = started_at
     log(f"Descargando {repo} directamente de Hugging Face a la VM "

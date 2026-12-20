@@ -619,6 +619,17 @@ def _descendant_pids(pid):
     return found
 
 
+def _proc_starttime(pid):
+    """Starttime POSIX (/proc/<pid>/stat) para distinguir reutilizacion de PID."""
+    try:
+        stat_text = Path(f"/proc/{int(pid)}/stat").read_text(
+            encoding="utf-8", errors="replace")
+        after = stat_text.rsplit(")", 1)[1].split()
+        return after[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def kill_process_tree(pid, grace=4.0):
     try:
         pid = int(pid)
@@ -644,32 +655,70 @@ def kill_process_tree(pid, grace=4.0):
         pgid = None
     own_group = pgid == pid
     targets = _descendant_pids(pid) | {pid}
+    identities = {}
+
+    def record_identities(items):
+        for item in items:
+            if item not in identities:
+                identities[item] = _proc_starttime(item)
+
+    def identity_ok(target):
+        expected = identities.get(target)
+        if expected is None:
+            return True
+        current = _proc_starttime(target)
+        return current is not None and current == expected
+
+    record_identities(targets)
+
+    def same_group(target):
+        if not own_group:
+            return False
+        getpgid_fn = getattr(os, "getpgid", None)
+        if not getpgid_fn:
+            return False
+        try:
+            return getpgid_fn(target) == pid
+        except OSError:
+            return False
 
     def signal_targets(sig):
         if own_group:
             try:
                 os.killpg(pid, sig)
-                return
             except OSError:
                 pass
-        for target in targets:
+        for target in list(targets):
+            if not identity_ok(target):
+                continue
+            if own_group and same_group(target):
+                continue
             try:
                 os.kill(target, sig)
             except OSError:
                 pass
 
     def any_alive():
-        return {target for target in targets if pid_alive(target)}
+        return {target for target in targets
+                if identity_ok(target) and pid_alive(target)}
 
     def refresh_targets():
-        # Un hijo puede crear nuevos descendientes durante el grace: se vuelve
-        # a fotografiar /proc en cada ronda en vez de quedarse con la inicial.
-        if own_group:
-            return
-        try:
-            targets.update(_descendant_pids(pid))
-        except Exception:
-            pass
+        # Recalcula descendientes desde todos los objetivos vivos: si el PID
+        # raiz muere y sus hijos quedan reparentados, siguen en targets y sus
+        # nuevos descendientes se descubren a partir de ellos. Si un PID fue
+        # reutilizado por otro proceso, su identidad no coincide y se ignora.
+        for root in list(targets):
+            if not identity_ok(root):
+                continue
+            try:
+                if not pid_alive(root):
+                    continue
+                found = _descendant_pids(root)
+            except Exception:
+                continue
+            if found:
+                record_identities(found)
+                targets.update(found)
 
     signal_targets(signal.SIGTERM)
     deadline = time.monotonic() + grace
@@ -688,12 +737,15 @@ def kill_process_tree(pid, grace=4.0):
         alive = any_alive()
         if not alive:
             return True
-        if not own_group:
-            for target in alive:
-                try:
-                    os.kill(target, signal.SIGKILL)
-                except OSError:
-                    pass
+        for target in alive:
+            if not identity_ok(target):
+                continue
+            if own_group and same_group(target):
+                continue
+            try:
+                os.kill(target, signal.SIGKILL)
+            except OSError:
+                pass
         time.sleep(0.2)
     return not any_alive()
 
@@ -807,6 +859,24 @@ def _ensure_private_file(path, mode=0o600):
         return False
     finally:
         os.close(fd)
+
+
+def _open_private_log(path):
+    """Crea/trunca un log 0600 sin seguir symlinks."""
+    path = Path(path)
+    if path.is_symlink():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    if os.name != "nt":
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+    return os.fdopen(fd, "wb")
 
 
 def _migrate_legacy_state(target=None):
@@ -991,6 +1061,11 @@ def _state_hash_list(value):
     return result
 
 
+def _state_has_control(value):
+    """True si hay caracteres de control C0, DEL o C1 (incluye ESC/ANSI)."""
+    return any(ord(ch) < 32 or 0x7f <= ord(ch) < 0xa0 for ch in str(value or ""))
+
+
 def _normalize_state(data):
     """Valida, normaliza y acota el estado para no romper con ediciones manuales."""
     if not isinstance(data, dict):
@@ -1033,11 +1108,11 @@ def _normalize_state(data):
             continue
         value = value.strip()
         limit = _STATE_STR_LIMITS.get(key, 1024)
-        if (len(value) > limit or any(ch in value for ch in "\x00\r\n")):
+        if len(value) > limit or _state_has_control(value):
             result.pop(key, None)
             continue
         if key == "api_key" and value and (
-                len(value) > 512 or any(ch.isspace() or ord(ch) < 32 for ch in value)):
+                len(value) > 512 or any(ch.isspace() or _state_has_control(ch) for ch in value)):
             result.pop(key, None)
             continue
         if key == "tunnel_url" and value and not _trusted_endpoint_url(value):
@@ -1061,8 +1136,7 @@ def _normalize_state(data):
         files = []
         for item in _state_string_list(result["model_files"]):
             item = item.strip()
-            if (item and len(item) <= 512
-                    and not any(ch in item for ch in "\x00\r\n")):
+            if (item and len(item) <= 512 and not _state_has_control(item)):
                 files.append(item)
         result["model_files"] = files
     if "model_sizes" in result:
@@ -1077,7 +1151,8 @@ def _normalize_state(data):
             if not isinstance(item, str):
                 continue
             item = item.strip()
-            if item and len(item) <= 128 and item not in orphans:
+            if (item and len(item) <= 128 and not _state_has_control(item)
+                    and item not in orphans):
                 orphans.append(item)
         if orphans:
             result["orphaned_credentials"] = orphans
@@ -1089,8 +1164,9 @@ def _normalize_state(data):
         if isinstance(raw, dict):
             for key, value in raw.items():
                 if (isinstance(key, str) and isinstance(value, str)
-                        and len(value) <= 1024
-                        and not any(ch in value for ch in "\x00\r\n")):
+                        and len(key) <= 128 and len(value) <= 1024
+                        and not _state_has_control(key)
+                        and not _state_has_control(value)):
                     identity[key] = value
         if identity:
             result["tunnel_identity"] = identity
@@ -1713,6 +1789,52 @@ def _redact_api_keys(value):
     return value
 
 
+def _sanitize_existing_backup(backup_path):
+    """Redacta/elimina un .bak antiguo que pueda conservar una apiKey en claro."""
+    backup_path = Path(backup_path)
+    try:
+        info = os.lstat(backup_path)
+    except OSError:
+        return
+    if stat.S_ISLNK(info.st_mode):
+        # Nunca seguir enlaces: se retira el enlace del backup, no su destino.
+        try:
+            backup_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    if not stat.S_ISREG(info.st_mode):
+        return
+    try:
+        raw = backup_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return
+    doc = None
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        try:
+            doc = json.loads(strip_jsonc(raw))
+        except ValueError:
+            doc = None
+    if isinstance(doc, dict):
+        if _has_api_key_secret(doc):
+            clean = json.dumps(_redact_api_keys(doc), indent=2,
+                               ensure_ascii=False) + "\n"
+            try:
+                _atomic_write_bytes(backup_path, clean.encode("utf-8"), mode=0o600)
+            except OSError:
+                pass
+        else:
+            _ensure_private_file(backup_path, 0o600)
+    else:
+        # No se puede verificar que no tenga una clave antigua: se elimina.
+        try:
+            backup_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def update_opencode_provider(path, provider_id, entry=None, backup_enabled=True):
     """Anade/actualiza (entry != None) o elimina (entry is None) un proveedor.
 
@@ -1741,10 +1863,14 @@ def update_opencode_provider(path, provider_id, entry=None, backup_enabled=True)
                         backup_path.unlink(missing_ok=True)
                     except OSError:
                         pass
+                else:
+                    _sanitize_existing_backup(backup_path)
                 return False, None
             del providers[provider_id]
         else:
             if providers.get(provider_id) == entry:
+                if backup_enabled:
+                    _sanitize_existing_backup(backup_path)
                 return False, None
             providers[provider_id] = entry
 
@@ -2948,17 +3074,19 @@ def open_ssh_tunnel(state, colab, session, identity, local_port, remote_port, ap
     if os.name == "nt":
         creationflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
                          | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    backup_log = Path(str(log_path) + ".1")
     try:
-        if log_path.is_file() and log_path.stat().st_size > 0:
-            os.replace(str(log_path), str(log_path) + ".1")
+        info = os.lstat(log_path)
+        if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+            os.replace(str(log_path), str(backup_log))
+            _ensure_private_file(backup_log, 0o600)
     except OSError:
         pass
-    log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.chmod(log_path, 0o600)
-    except OSError:
-        pass
-    with os.fdopen(log_fd, "wb") as log_file:
+        log_file = _open_private_log(log_path)
+    except OSError as exc:
+        raise ToolError(f"No se pudo abrir el log del tunel SSH: {exc}") from exc
+    with log_file:
         proc = subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,
