@@ -44,7 +44,7 @@ class TestCatalog(unittest.TestCase):
             self.assertIn(",", shards)
             for shard in shards.split(","):
                 self.assertTrue(shard.strip().endswith(".gguf"))
-        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(rows), 9)
 
     @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
     def test_head_check_reports_missing_rows(self):

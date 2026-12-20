@@ -145,6 +145,9 @@ def _sampling_profile(repo, name, category, architecture="", model_type="", back
     if backend != "llamacpp":
         return {}  # vLLM usa el generation_config del repositorio
     text = f"{repo} {name} {architecture} {model_type}".lower()
+    if "nemotron" in text:
+        # Defaults publicados por NVIDIA/Jpluethe: top_k desactivado (0).
+        return {"temperature": 1.0, "top_p": 0.95, "top_k": 0}
     if "coder" in text or "qwen3-4b-instruct" in text:
         return {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
     if category == "Reasoning" or "qwen3" in text:

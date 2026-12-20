@@ -127,6 +127,12 @@ class ModelContractTests(unittest.TestCase):
         self.assertAlmostEqual(nemochonk.temperature, 1.0)
         self.assertAlmostEqual(nemochonk.top_p, 1.0)
         self.assertAlmostEqual(nemochonk.min_p, 0.005)
+        nemotron = next(m for m in catalog
+                        if m.repo == "Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF")
+        self.assertTrue(nemotron.reasoning)
+        self.assertAlmostEqual(nemotron.temperature, 1.0)
+        self.assertAlmostEqual(nemotron.top_p, 0.95)
+        self.assertEqual(nemotron.top_k, 0)
 
     def test_categories_normalized_and_unknown_preserved(self):
         catalogs = list(models.catalog("Q4_K_M"))
