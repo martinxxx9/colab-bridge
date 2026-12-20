@@ -351,5 +351,48 @@ class StateMigrationTests(unittest.TestCase):
         self.assertNotIn("orphaned_credentials", state)
 
 
+class BaselineRestTests(unittest.TestCase):
+    def test_kill_process_tree_rescans_descendants_after_snapshot(self):
+        calls = []
+        with mock.patch.object(ct.os, "name", "posix"), \
+                mock.patch.object(ct.signal, "SIGKILL", 9, create=True), \
+                mock.patch.object(ct.os, "getpgid", return_value=99999, create=True), \
+                mock.patch.object(ct, "_descendant_pids",
+                                  side_effect=[{456}, {456}, {456, 789}, {456, 789}]), \
+                mock.patch.object(ct, "pid_alive", side_effect=lambda p: p == 456), \
+                mock.patch.object(ct.os, "kill",
+                                  side_effect=lambda p, s: calls.append((p, s)), create=True), \
+                mock.patch.object(ct.os, "killpg", side_effect=AssertionError("grupo ajeno"),
+                                  create=True), \
+                mock.patch.object(ct.time, "monotonic",
+                                  side_effect=[0.0, 0.1, 10.0, 10.0, 20.0]), \
+                mock.patch.object(ct.time, "sleep"):
+            ct.kill_process_tree(123, grace=1)
+        self.assertIn((789, 9), calls)
+
+    def test_catalog_health_is_checked_on_first_tick_not_after_six_hours(self):
+        import importlib.util
+        if importlib.util.find_spec("PySide6") is None:
+            self.skipTest("PySide6 no disponible")
+        import studio
+        app = studio.QApplication.instance() or studio.QApplication([])
+        self.assertIsNotNone(app)
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp),
+                                          "BRIDGE_OFFLINE": "1"}), \
+                mock.patch.object(studio.cli, "load_state", return_value={}), \
+                mock.patch.object(studio.Studio, "poll"), \
+                mock.patch.object(studio.Studio, "background"):
+            w = studio.Studio()
+            self.addCleanup(w.hide)
+            self.addCleanup(w.timer.stop)
+            self.assertLessEqual(w.next_catalog_check,
+                                 time.monotonic() + 1.0)
+            with mock.patch.object(w, "check_catalog_health") as check:
+                w.page = 0
+                w.tick()
+            check.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

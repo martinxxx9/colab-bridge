@@ -1175,7 +1175,8 @@ class Studio(QWidget):
         self._catalog_manual = False
         self._version_manual = False
         self.catalog_health = {}
-        self.next_catalog_check = time.monotonic() + CATALOG_HEALTH_INTERVAL
+        # El primer HEAD del catalogo se hace en el siguiente tick, no a +6 h.
+        self.next_catalog_check = time.monotonic()
         self.session_started_at = None
         self._log_secrets = []
         self.session = cli.DEFAULT_SESSION

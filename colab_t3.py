@@ -660,19 +660,39 @@ def kill_process_tree(pid, grace=4.0):
     def any_alive():
         return {target for target in targets if pid_alive(target)}
 
+    def refresh_targets():
+        # Un hijo puede crear nuevos descendientes durante el grace: se vuelve
+        # a fotografiar /proc en cada ronda en vez de quedarse con la inicial.
+        if own_group:
+            return
+        try:
+            targets.update(_descendant_pids(pid))
+        except Exception:
+            pass
+
     signal_targets(signal.SIGTERM)
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
+        refresh_targets()
         alive = any_alive()
         if not alive:
             return True
         targets |= alive
         time.sleep(0.2)
+    refresh_targets()
     signal_targets(signal.SIGKILL)
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
-        if not any_alive():
+        refresh_targets()
+        alive = any_alive()
+        if not alive:
             return True
+        if not own_group:
+            for target in alive:
+                try:
+                    os.kill(target, signal.SIGKILL)
+                except OSError:
+                    pass
         time.sleep(0.2)
     return not any_alive()
 
