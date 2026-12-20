@@ -150,8 +150,9 @@ class ToolParserAuditTests(unittest.TestCase):
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4-9B-Instruct"), "")
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4.5-Air"), "glm45")
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-5"), "")
-        self.assertEqual(parser("GraniteForCausalLM", "granite", "org/granite"), "granite")
-        self.assertEqual(parser("GptOssForCausalLM", "gpt_oss", "org/gpt-oss-20b"), "openai")
+        # Granite/OpenAI no tienen parser verificado para la vLLM fijada.
+        self.assertEqual(parser("GraniteForCausalLM", "granite", "org/granite"), "")
+        self.assertEqual(parser("GptOssForCausalLM", "gpt_oss", "org/gpt-oss-20b"), "")
 
     def test_serve_command_omits_auto_tool_choice_without_known_parser(self):
         cmd = self.agent.serve_command(

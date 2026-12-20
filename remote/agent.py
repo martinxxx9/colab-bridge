@@ -2233,6 +2233,48 @@ def ensure_vllm(backend):
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
+_DEEPSEEK_ARCHITECTURES = frozenset({
+    "deepseekv2forcausallm", "deepseekv3forcausallm", "deepseekv32forcausallm",
+})
+_DEEPSEEK_MODEL_TYPES = frozenset({
+    "deepseek_v2", "deepseek_v3", "deepseek_v32",
+})
+_QWEN_ARCHITECTURES = frozenset({
+    "qwen2forcausallm", "qwen2moeforcausallm",
+    "qwen2vlforconditionalgeneration", "qwen2_5_vlforconditionalgeneration",
+    "qwen3forcausallm", "qwen3moeforcausallm",
+    "qwen3vlforconditionalgeneration", "qwen3vlmoeforconditionalgeneration",
+})
+_QWEN_MODEL_TYPES = frozenset({
+    "qwen2", "qwen2_moe", "qwen2_vl", "qwen2_5_vl",
+    "qwen3", "qwen3_moe", "qwen3_vl", "qwen3_vl_moe",
+})
+_QWEN3_ARCHITECTURES = frozenset({
+    "qwen3forcausallm", "qwen3moeforcausallm",
+    "qwen3vlforconditionalgeneration", "qwen3vlmoeforconditionalgeneration",
+})
+_QWEN3_MODEL_TYPES = frozenset({
+    "qwen3", "qwen3_moe", "qwen3_vl", "qwen3_vl_moe",
+})
+_LLAMA_ARCHITECTURES = frozenset({"llamaforcausallm"})
+_LLAMA_MODEL_TYPES = frozenset({"llama"})
+_MIXTRAL_ARCHITECTURES = frozenset({"mixtralforcausallm"})
+_MIXTRAL_MODEL_TYPES = frozenset({"mixtral"})
+_MISTRAL_ARCHITECTURES = frozenset({
+    "mistralforcausallm", "mistral3forcausallm",
+    "pixtralforconditionalgeneration",
+})
+_MISTRAL_MODEL_TYPES = frozenset({"mistral", "mistral3", "pixtral"})
+_GLM_ARCHITECTURES = frozenset({"glm4forcausallm"})
+_GLM_MODEL_TYPES = frozenset({"glm4"})
+_GPTOSS_ARCHITECTURES = frozenset({"gptossforcausallm"})
+_GPTOSS_MODEL_TYPES = frozenset({"gpt_oss"})
+
+
+def _family(arch, kind, architectures, model_types):
+    return arch in architectures or kind in model_types
+
+
 def reasoning_parser_for(backend, architecture="", model_type="", requested="", repo=""):
     if backend == "vllm-mistral-fork":
         return "mistral"
@@ -2241,90 +2283,100 @@ def reasoning_parser_for(backend, architecture="", model_type="", requested="", 
         if parser not in REASONING_PARSERS:
             raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
         return parser
-    # La arquitectura sola no decide: DeepSeek-V3, GLM-4 o Qwen3-Instruct no
-    # razonan. Solo se infiere de marcadores explicitos de variante.
-    text = f"{architecture} {model_type} {repo}".lower()
-    if "qwq" in text:
+    # La arquitectura/model_type exactos deciden la familia; el repo solo
+    # desempata la variante de razonamiento (R1, Thinking, Magistral...).
+    arch = str(architecture or "").strip().lower()
+    kind = str(model_type or "").strip().lower()
+    repo_text = str(repo or "").lower()
+    deepseek = _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES)
+    qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES)
+    qwen = _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES)
+    glm = _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES)
+    mistral = _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES)
+    gptoss = _family(arch, kind, _GPTOSS_ARCHITECTURES, _GPTOSS_MODEL_TYPES)
+    if qwen and "qwq" in repo_text:
         return "deepseek_r1"
-    if "magistral" in text:
+    if mistral and "magistral" in repo_text:
         return "mistral"
-    if "deepseek" in text and any(tag in text for tag in ("-r1", "_r1", " r1", "reasoner")):
+    if deepseek and any(tag in repo_text for tag in (
+            "deepseek-r1", "deepseek_r1", "-r1", "_r1", " r1", "reasoner")):
         return "deepseek_r1"
-    if "thinking" in text:
-        if "qwen" in text:
+    if "thinking" in repo_text:
+        if qwen3:
             return "qwen3"
-        if "glm" in text:
+        if glm:
             return "glm45"
-        if "deepseek" in text:
+        if deepseek:
             return "deepseek_r1"
-    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
+    if gptoss:
         return "openai_gptoss"
-    if "glm" in text and any(tag in text for tag in (
-            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
+    if glm and any(tag in repo_text for tag in (
+            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7",
+            "glm-5", "glm5")):
         return "glm45"
     return ""
 
 
 def tool_call_parser_for(architecture="", model_type="", repo=""):
-    """Parser de tool calls verificado por arquitectura/familia; '' si no consta.
+    """Parser de tool calls por arquitectura/model_type exactos; '' si no consta.
 
-    No se asume hermes para todo lo desconocido: Gemma, Phi3/4, CommandR,
-    InternLM2, StarCoder2, Falcon, Mixtral o Llama-2 no usan ese formato.
+    La familia se decide solo por arquitectura/model_type exactos (el repo no
+    puede convertir un Gemma en Llama ni un Qwen base en hermes). El repo solo
+    desempata version/variante dentro de una familia ya identificada.
+    Granite/OpenAI GPT-OSS no tienen parser verificado para la vLLM fijada.
     """
     arch = str(architecture or "").strip().lower()
     kind = str(model_type or "").strip().lower()
-    text = f"{arch} {kind} {repo or ''}".strip().lower()
+    repo_text = str(repo or "").lower()
     # DeepSeek-R1 (tambien distills) no usa el parser de tools de V3.
-    if "deepseek" in text and any(tag in text for tag in (
-            "deepseek-r1", "deepseek_r1", "deepseekr1", "-r1", "_r1", " r1", "reasoner")):
-        return ""
-    # Qwen: qwen3_coder es solo para Qwen3-Coder; Qwen2.5-Coder y Qwen normales usan hermes.
-    if "qwen" in text:
-        if "qwen3" in text and "coder" in text:
+    if _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES):
+        if any(tag in repo_text for tag in (
+                "deepseek-r1", "deepseek_r1", "deepseekr1", "-r1", "_r1",
+                " r1", "reasoner")):
+            return ""
+        if (arch == "deepseekv32forcausallm" or kind == "deepseek_v32"
+                or any(tag in repo_text for tag in (
+                    "deepseek-v3.1", "deepseek_v3.1", "deepseek_v31",
+                    "deepseek-v3_1", "deepseekv31", "deepseek-v3.2",
+                    "deepseek_v3.2", "deepseek_v32", "deepseekv32",
+                    "deepseek-v3_2"))):
+            return "deepseek_v31"
+        return "deepseek_v3"
+    # Qwen2/Qwen2.5/Qwen3 usan hermes; solo Qwen3-Coder usa qwen3_coder.
+    # Qwen original y Qwen3.5 (qwen3_5 / qwen3.5) no estan en los conjuntos.
+    if _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES):
+        is_qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES)
+        if is_qwen3 and ("qwen3-coder" in repo_text or "qwen3_coder" in repo_text
+                         or "qwen3 coder" in repo_text):
             return "qwen3_coder"
         return "hermes"
-    # Llama: version explicita; Llama-4 tiene parser propio y Llama 2/Vicuna/
-    # CodeLlama o un LlamaForCausalLM sin version no asumen llama3_json.
-    if "llama" in text or arch == "llamaforcausallm":
-        if any(tag in text for tag in ("llama-2", "llama2", "llama_2",
-                                       "llama-1", "llama1", "llama_1")):
-            return ""
-        if any(tag in text for tag in ("llama-4", "llama4", "llama_4")):
-            return "llama4_json"
-        if any(tag in text for tag in ("llama-3", "llama3", "llama_3")):
-            return "llama3_json"
-        return ""
     # Mixtral antiguo no usa el formato mistral de tools.
-    if "mixtral" in text:
+    if _family(arch, kind, _MIXTRAL_ARCHITECTURES, _MIXTRAL_MODEL_TYPES):
         return ""
-    if "mistral" in text or "pixtral" in text:
-        # Mistral-7B v0.1/v0.2 no declaran tools; v0.3+ y modelos nuevos si.
-        if "pixtral" not in text and any(tag in text for tag in (
+    # Mistral-7B v0.1/v0.2 no declaran tools; v0.3+ y modelos nuevos si.
+    if _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES):
+        is_pixtral = arch == "pixtralforconditionalgeneration" or kind == "pixtral"
+        if not is_pixtral and any(tag in repo_text for tag in (
                 "v0.1", "v0.2", "v0_1", "v0_2")):
             return ""
         return "mistral"
-    # DeepSeek V3.1/V3.2 usan su parser propio; V2/V3 base usan deepseek_v3.
-    if "deepseek" in text:
-        if any(tag in text for tag in ("deepseek-v3.1", "deepseek_v3.1", "deepseek_v31",
-                                       "deepseek-v3_1", "deepseekv31", "deepseek-v3.2",
-                                       "deepseek_v3.2", "deepseek_v32", "deepseekv32",
-                                       "deepseek-v3_2")):
-            return "deepseek_v31"
-        if arch in ("deepseekv2forcausallm", "deepseekv3forcausallm") or any(tag in text for tag in (
-                "deepseek-v2", "deepseek_v2", "deepseekv2",
-                "deepseek-v3", "deepseek_v3", "deepseekv3")):
-            return "deepseek_v3"
+    # Llama: version explicita; Llama-4 tiene parser propio y Llama 2/Vicuna/
+    # CodeLlama o un LlamaForCausalLM sin version no asumen llama3_json.
+    if _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES):
+        if any(tag in repo_text for tag in ("llama-2", "llama2", "llama_2",
+                                            "llama-1", "llama1", "llama_1")):
+            return ""
+        if any(tag in repo_text for tag in ("llama-4", "llama4", "llama_4")):
+            return "llama4_json"
+        if any(tag in repo_text for tag in ("llama-3", "llama3", "llama_3")):
+            return "llama3_json"
         return ""
     # GLM-4.5/4.6/4.7 usan glm45; GLM-4 antiguo y GLM-5 (sin verificar) no.
-    if "glm" in text:
-        if any(tag in text for tag in ("glm-4.5", "glm-4.6", "glm-4.7",
-                                       "glm4.5", "glm4.6", "glm4.7")):
+    if _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES):
+        if any(tag in repo_text for tag in ("glm-4.5", "glm-4.6", "glm-4.7",
+                                            "glm4.5", "glm4.6", "glm4.7")):
             return "glm45"
         return ""
-    if "granite" in text:
-        return "granite"
-    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
-        return "openai"
     return ""
 
 

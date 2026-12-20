@@ -74,6 +74,67 @@ class LlamaTagGuardTests(unittest.TestCase):
         self.agent.validate_bootstrap_params(dict(base, mmproj_file="", llama_tag="b13335"))
 
 
+class ParserExactnessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent = load_agent()
+
+    def test_family_is_not_taken_from_repo_substring(self):
+        parser = self.agent.tool_call_parser_for
+        self.assertEqual(parser("Gemma3ForCausalLM", "gemma3", "org/llama-3-distill"), "")
+        self.assertEqual(parser("GemmaForCausalLM", "gemma", "org/DeepSeek-R1"), "")
+        self.assertEqual(parser("QwenForCausalLM", "qwen", "org/Qwen-7B"), "")
+        self.assertEqual(parser("LlamaForCausalLM", "llama", "org/gemma-3"), "")
+        self.assertEqual(parser("DeepseekV3ForCausalLM", "deepseek_v3", "org/llama-3-distill"),
+                         "deepseek_v3")
+
+    def test_cascade3_and_qwen35_have_no_invented_parser(self):
+        parser = self.agent.tool_call_parser_for
+        reasoning = self.agent.reasoning_parser_for
+        for arch, kind, repo in (
+                ("Qwen3_5ForCausalLM", "qwen3_5", "unsloth/Qwen3.5-9B-GGUF"),
+                ("Qwen3_5MoeForCausalLM", "qwen3_5_moe", "org/Qwen3.5-Coder-30B"),
+                ("NemotronHForCausalLM", "nemotron_h",
+                 "Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"),
+                ("CascadeForCausalLM", "cascade3", "org/cascade-3-qwen3-thinking")):
+            with self.subTest(arch=arch):
+                self.assertEqual(parser(arch, kind, repo), "")
+                self.assertEqual(reasoning("vllm", arch, kind, "", repo), "")
+        cmd = self.agent.serve_command(
+            "vllm", "/m", "m", 8090, "k", 8192,
+            architecture="Qwen3_5ForCausalLM", model_type="qwen3_5",
+            repo="org/Qwen3.5-9B")
+        self.assertNotIn("--enable-auto-tool-choice", cmd)
+        self.assertNotIn("--tool-call-parser", cmd)
+
+    def test_reasoning_family_exact_with_repo_tiebreak(self):
+        reasoning = self.agent.reasoning_parser_for
+        self.assertEqual(reasoning("vllm", "Qwen3ForCausalLM", "qwen3", "",
+                                   "org/Qwen3-8B-Thinking"), "qwen3")
+        self.assertEqual(reasoning("vllm", "DeepseekV3ForCausalLM", "deepseek_v3", "",
+                                   "org/DeepSeek-R1"), "deepseek_r1")
+        self.assertEqual(reasoning("vllm", "Qwen2ForCausalLM", "qwen2", "",
+                                   "org/QwQ-32B"), "deepseek_r1")
+        self.assertEqual(reasoning("vllm", "MistralForCausalLM", "mistral", "",
+                                   "org/Magistral-Small"), "mistral")
+        self.assertEqual(reasoning("vllm", "Gemma3ForCausalLM", "gemma3", "",
+                                   "org/DeepSeek-R1"), "")
+        self.assertEqual(reasoning("vllm", "Gemma3ForCausalLM", "gemma3", "",
+                                   "org/Qwen3-Thinking"), "")
+
+    def test_dead_backends_serve_command_does_not_announce_tools_without_parser(self):
+        import backends
+        cmd = backends.serve_command(
+            "vllm", model="/m", alias="m", port=8090, api_key="k", context=8192)
+        self.assertNotIn("--enable-auto-tool-choice", cmd)
+        self.assertNotIn("--tool-call-parser", cmd)
+        fork = backends.serve_command(
+            "vllm-mistral-fork", model="/m", alias="m", port=8090, api_key="k",
+            context=8192)
+        self.assertIn("--enable-auto-tool-choice", fork)
+        self.assertEqual(fork[fork.index("--tool-call-parser") + 1], "mistral")
+
+
 class GatedCliTests(unittest.TestCase):
     def test_gated_inferred_from_catalog_blocks_without_token(self):
         gated = models.Model("G", "org/gated-GGUF", "g.gguf", "General", 1, 48,
