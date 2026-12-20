@@ -551,5 +551,35 @@ class EffectfulTaskExpiryTests(unittest.TestCase):
         self.assertEqual(w.task_generations["catalog"], 2)
 
 
+class GrabOrderTests(unittest.TestCase):
+    def test_max_wait_bounds_current_attempt_timeout(self):
+        clock = [1000.0]
+        calls = []
+
+        def fake_stream(cmd, **kwargs):
+            calls.append(kwargs.get("timeout"))
+            clock[0] += 20.0
+            return 1, "HTTP 412 Too Many Requests"
+
+        with mock.patch.object(ct, "colab_exe", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "colab_command", return_value=["colab"]), \
+                mock.patch.object(ct.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(ct, "run_stream", side_effect=fake_stream):
+            with self.assertRaisesRegex(ct.ToolError, "agotado"):
+                ct.portable_grab("s", "A100,H100", 60, "30s", False)
+        self.assertEqual(calls, [30, 10])
+
+    def test_ambiguous_grab_does_not_request_another_gpu_if_sessions_fails(self):
+        with mock.patch.object(ct, "colab_exe", return_value=Path("colab.exe")), \
+                mock.patch.object(ct, "colab_command", return_value=["colab"]), \
+                mock.patch.object(ct, "run_stream",
+                                  return_value=(1, "ReadTimeout: timed out")) as run, \
+                mock.patch.object(ct, "get_sessions",
+                                  side_effect=ct.ToolError("sin conexion")):
+            with self.assertRaisesRegex(ct.ToolError, "No se pudo confirmar|doble sesion"):
+                ct.portable_grab("s", "A100,H100", 60, "1h", False)
+        self.assertEqual(run.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

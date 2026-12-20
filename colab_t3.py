@@ -2395,13 +2395,15 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
     fail_streak = 0
     while candidates:
         for gpu in candidates.copy():
-            if now >= deadline:
+            remaining = deadline - now
+            if remaining <= 0:
                 break
             step(f"Solicitando {gpu}...")
             cmd = colab_command(colab_exe(), "new", "-s", session, "--gpu", gpu)
             if high_mem:
                 cmd.append("--high-mem")
-            rc, out = run_stream(cmd, env=env, echo=False, timeout=GRAB_COMMAND_TIMEOUT)
+            rc, out = run_stream(cmd, env=env, echo=False,
+                                 timeout=min(GRAB_COMMAND_TIMEOUT, remaining))
             if rc == 0:
                 return gpu
             local_timeout = rc == 124 or "Tiempo de espera agotado" in str(out or "")
@@ -2423,8 +2425,12 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
                 # agotase el timeout: consultar antes de pedir otra GPU.
                 try:
                     sessions = get_sessions(colab_exe(), echo=False)
-                except Exception:
-                    sessions = {}
+                except Exception as exc:
+                    raise ToolError(
+                        f"No se pudo confirmar si la sesion '{session}' se creo tras un "
+                        f"fallo ambiguo de `colab new` ({exc}); no se pide otra GPU para "
+                        "evitar una doble sesion facturando. Revisa `colab sessions` y reintenta."
+                    ) from exc
                 if session in sessions:
                     step(f"{gpu} asignada tras un timeout; se adopta la sesion existente.")
                     return gpu
