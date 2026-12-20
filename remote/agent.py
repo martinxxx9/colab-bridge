@@ -1237,12 +1237,12 @@ def _open_with_deadline(opener, req, deadline, max_timeout=None):
                 resp.close()
             raise TimeoutError("tiempo total agotado")
         return resp
-    except Exception as exc:
+    except Exception:
         with state["lock"]:
             state["done"] = True
             expired = state["expired"]
         timer.cancel()
-        if expired or isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+        if expired or time.monotonic() >= deadline:
             raise TimeoutError("tiempo total agotado") from None
         raise
     finally:
@@ -2032,15 +2032,21 @@ def _hf_sibling_expected(repo, filename):
 
 
 def _cached_gguf_ok(path, expected_size=None, expected_hash=""):
-    if type(expected_size) is not int or expected_size <= 1024 * 1024:
+    has_size = type(expected_size) is int and expected_size > 1024 * 1024
+    expected_hash = str(expected_hash or "").lower()
+    has_hash = bool(expected_hash and re.fullmatch(r"[0-9a-f]{64}", expected_hash))
+    if not has_size and not has_hash:
         return False
     try:
-        if path.stat().st_size != expected_size:
+        actual = path.stat().st_size
+        if actual <= 1024 * 1024:
+            return False
+        if has_size and actual != expected_size:
             return False
         with path.open("rb") as stream:
             if stream.read(4) != b"GGUF":
                 return False
-        if expected_hash and _sha256_file(path) != expected_hash:
+        if has_hash and _sha256_file(path) != expected_hash:
             return False
         return True
     except OSError:
@@ -2122,7 +2128,7 @@ def ensure_model(repo, filename, expected_size=None, expected_hash=None):
     if not path.is_file() or path.stat().st_size < 1024 * 1024:
         raise RuntimeError(f"La descarga de {filename} no produjo un archivo valido.")
     fill_expected()
-    if verify_size is not None:
+    if verify_size is not None or verify_hash:
         if not _cached_gguf_ok(path, verify_size, verify_hash):
             try:
                 path.unlink()

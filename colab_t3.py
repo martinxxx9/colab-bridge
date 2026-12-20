@@ -1896,12 +1896,12 @@ def _open_with_deadline(opener, req, deadline, max_timeout=None):
                 resp.close()
             raise TimeoutError("tiempo total agotado")
         return resp
-    except Exception as exc:
+    except Exception:
         with state["lock"]:
             state["done"] = True
             expired = state["expired"]
         timer.cancel()
-        if expired or isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+        if expired or time.monotonic() >= deadline:
             raise TimeoutError("tiempo total agotado") from None
         raise
     finally:
@@ -3310,7 +3310,10 @@ def resolve_up_options(args, previous):
     if context_limit <= 0 and fmt == "gguf":
         context_limit = _catalog_context_limit(repo, model_file, quant)
     raw_kv = getattr(args, "kv_kib", None)
-    if raw_kv is None:
+    if getattr(args, "kv_unknown", False):
+        kv_kib = UNKNOWN_KV_KIB
+        kv_known = False
+    elif raw_kv is None:
         if catalog_model is not None and catalog_model.kv > 0:
             kv_kib = int(catalog_model.kv)
             kv_known = bool(getattr(catalog_model, "kv_known", True))
@@ -4528,6 +4531,8 @@ def add_up_arguments(parser):
                         help="SHA-256 esperado (LFS OID) de cada archivo, separado por comas.")
     parser.add_argument("--kv-kib", type=int, default=None,
                         help="Coste estimado de KV cache en KiB por token (GGUF y Safetensors).")
+    parser.add_argument("--kv-unknown", action="store_true",
+                        help="Marcar la KV como desconocida (512 KiB/token conservadores; prioridad sobre la herencia).")
     parser.add_argument("--kv-full-kib", type=int, default=None,
                         help="KV por token de las capas full-attention (modelos sliding/hibridos).")
     parser.add_argument("--kv-sliding-kib", type=int, default=None,

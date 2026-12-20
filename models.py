@@ -287,7 +287,7 @@ class Model:
         reasoning = (["--reasoning"] if self.reasoning else ["--no-reasoning"])
         if self.reasoning_parser:
             reasoning += ["--reasoning-parser", self.reasoning_parser]
-        kv_arg = ["--kv-kib", str(self.kv)] if self.kv_known else []
+        kv_arg = ["--kv-kib", str(self.kv)] if self.kv_known else ["--kv-unknown"]
         if self.format == "gguf":
             extra = [*(["--quant", self.quant] if self.quant else []),
                      *kv_arg, *sliding,
@@ -743,7 +743,7 @@ GGUF_SHARD_RE = re.compile(
     r"^(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
 _GGUF_GENERIC_TOKENS = frozenset({
     "gguf", "mmproj", "f16", "bf16", "f32", "fp16", "fp32", "fp8", "xs", "xxs", "nl",
-    "ud", "xl"})
+    "ud", "xl", "mxfp4", "nvfp4", "fp4", "int4", "int8"})
 _GGUF_AUX_TOKENS = frozenset({"imatrix", "draft", "vocab"})
 
 
@@ -1068,12 +1068,13 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
 
     def name_tokens(filename):
         name = str(filename).rsplit("/", 1)[-1].lower()
+        name = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", name)
         if name.endswith(".gguf"):
             name = name[:-5]
         return {token for token in re.findall(r"[a-z0-9]+", name)
                 if len(token) >= 2 and not token.isdigit()
                 and token not in _GGUF_GENERIC_TOKENS
-                and not re.fullmatch(r"i?q\d+", token)}
+                and not re.fullmatch(r"(?:i?q|i)\d+", token)}
 
     def projection_for(filename):
         """Adjunta solo un mmproj de la misma carpeta que corresponda al modelo."""

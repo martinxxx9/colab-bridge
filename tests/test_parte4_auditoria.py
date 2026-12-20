@@ -124,6 +124,7 @@ class EstimatesAuditTests(unittest.TestCase):
         self.assertFalse(model.kv_known)
         model_args = model.args(8192, False)
         self.assertNotIn("--kv-kib", model_args)
+        self.assertIn("--kv-unknown", model_args)
         parsed = cli.build_parser().parse_args(model_args)
         opts = cli.resolve_up_options(parsed, {})
         self.assertEqual(opts["kv_kib"], models.UNKNOWN_KV_KIB)
@@ -132,6 +133,14 @@ class EstimatesAuditTests(unittest.TestCase):
         params = self._capture_up_params(model_args)
         self.assertEqual(params["kv_kib"], models.UNKNOWN_KV_KIB)
         self.assertIs(params["kv_known"], False)
+        # La senal explicita de KV desconocida manda sobre una KV conocida
+        # heredada del mismo repo.
+        previous = {"session": cli.DEFAULT_SESSION, "repo": "org/ext-GGUF",
+                    "kv_kib": 999, "kv_known": True}
+        same_repo = cli.resolve_up_options(parsed, previous)
+        self.assertEqual(same_repo["kv_kib"], models.UNKNOWN_KV_KIB)
+        self.assertFalse(same_repo["kv_known"])
+        self.assertFalse(cli._provisional_state(same_repo, previous)["kv_known"])
 
     def _capture_up_params(self, model_args):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -400,6 +409,31 @@ class ExternalsAuditTests(unittest.TestCase):
             self.assertEqual(model.projection, "mmproj-BF16.gguf")
             self.assertTrue(model.vision)
 
+    def test_generic_mmproj_handles_shards_and_variants_in_same_family(self):
+        cases = (
+            ("variante-i1", [
+                {"rfilename": "Qwen3-VL-8B-Q4_K_M.gguf", "size": 5 * 2**30},
+                {"rfilename": "Qwen3-VL-8B-i1-Q4_K_M.gguf", "size": 5 * 2**30},
+                {"rfilename": "mmproj-BF16.gguf", "size": 2**30},
+            ], ["Qwen3-VL-8B-Q4_K_M.gguf", "Qwen3-VL-8B-i1-Q4_K_M.gguf"]),
+            ("shards-y-suelto", [
+                {"rfilename": "Qwen3-VL-8B-Q4_K_M-00001-of-00002.gguf", "size": 3 * 2**30},
+                {"rfilename": "Qwen3-VL-8B-Q4_K_M-00002-of-00002.gguf", "size": 3 * 2**30},
+                {"rfilename": "Qwen3-VL-8B-Q8_0.gguf", "size": 9 * 2**30},
+                {"rfilename": "mmproj-BF16.gguf", "size": 2**30},
+            ], ["Qwen3-VL-8B-Q4_K_M-00001-of-00002.gguf", "Qwen3-VL-8B-Q8_0.gguf"]),
+        )
+        for label, siblings, expected_files in cases:
+            with self.subTest(label=label):
+                with mock.patch.object(models, "hf_json",
+                                       return_value={"siblings": siblings}), \
+                        mock.patch.object(models, "_gguf_metadata", return_value={}):
+                    found = models.search("org/family-GGUF")
+                self.assertEqual([m.file for m in found], expected_files)
+                for model in found:
+                    self.assertEqual(model.projection, "mmproj-BF16.gguf")
+                    self.assertTrue(model.vision)
+
     def test_generic_mmproj_is_per_folder_and_ambiguous_families_are_skipped(self):
         siblings = [
             {"rfilename": "small/Qwen3.5-9B-Q4_K_M.gguf", "size": 6 * 2**30},
@@ -537,6 +571,43 @@ class ExternalsAuditTests(unittest.TestCase):
             self.assertEqual(result, path)
             api.assert_not_called()
 
+    def test_hash_only_manifest_is_verified_when_api_unavailable(self):
+        import hashlib
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.MODELS = Path(tmp) / "models"
+            folder = agent.MODELS / "org/model"
+            folder.mkdir(parents=True)
+            path = folder / "model.gguf"
+            good = b"GGUF" + b"\0" * (2 * 1024 * 1024)
+            wrong = b"GGUF" + b"\1" * (2 * 1024 * 1024)
+            digest = hashlib.sha256(good).hexdigest()
+            hub = mock.Mock()
+
+            def fake_download(**_kwargs):
+                path.write_bytes(wrong)
+                return str(path)
+
+            hub.hf_hub_download.side_effect = fake_download
+            with mock.patch.object(agent, "ensure_hf_hub", return_value=hub), \
+                    mock.patch.object(agent, "_hf_sibling_expected",
+                                      return_value=(None, "")):
+                with self.assertRaisesRegex(RuntimeError, "no coincide"):
+                    agent.ensure_model("org/model", "model.gguf", None, digest)
+            self.assertFalse(path.exists())
+            hub2 = mock.Mock()
+
+            def fake_download_good(**_kwargs):
+                path.write_bytes(good)
+                return str(path)
+
+            hub2.hf_hub_download.side_effect = fake_download_good
+            with mock.patch.object(agent, "ensure_hf_hub", return_value=hub2), \
+                    mock.patch.object(agent, "_hf_sibling_expected",
+                                      return_value=(None, "")):
+                self.assertEqual(agent.ensure_model("org/model", "model.gguf",
+                                                    None, digest), path)
+
     def test_hf_expected_uses_unredirected_token_and_rejects_foreign_redirects(self):
         agent = load_agent()
         self.assertFalse(agent._host_allowed("http://huggingface.co/x", agent.HF_TRUSTED_HOSTS))
@@ -654,6 +725,14 @@ class HttpDeadlineAuditTests(unittest.TestCase):
                                                time.monotonic() + 5)
                 with self.assertRaisesRegex(OSError, "fallo real de red"):
                     client._open_with_deadline(EarlyErrorOpener(), object(),
+                                               time.monotonic() + 5)
+
+                class EarlyTimeoutOpener:
+                    def open(self, req, timeout=None):
+                        raise TimeoutError("tope de operacion")
+
+                with self.assertRaisesRegex(TimeoutError, "tope de operacion"):
+                    client._open_with_deadline(EarlyTimeoutOpener(), object(),
                                                time.monotonic() + 5)
                 # El tope inicial no se amplifica por redondeo de monotonic.
                 seen_timeout = []
