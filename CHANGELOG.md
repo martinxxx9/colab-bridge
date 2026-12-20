@@ -1,22 +1,28 @@
 # Changelog
 
-## Sin publicar
+## 1.5.6 — 2026-12-20
 
-Cambios posteriores a la publicación de 1.5.5 (auditoría 1.5.5). Comportamiento previsto para la próxima versión; pendiente de verificación en VM.
+Correcciones de la auditoría 1.5.5 (PRs #37, #38, #39, #40 y #41). Pendiente de verificación en VM real para los casos señalados.
 
-### Visión y rendimiento
+### Sesión, túnel y seguridad
 
-- Los modelos con proyector `mmproj` (Glimmer) quedan ligados a llama.cpp b13489 en el cliente y el agente, de modo que un tag anterior heredado no se usa con ellos (parte 3).
-- La detección de visión exige `vision_config`/`vision_tower` no vacíos y reconoce Mistral3 y Llama4 por arquitectura/model_type; un GGUF con `--vision` sin `mmproj` no lanza smoke de imagen (parte 5).
-- El parser de tools se decide por arquitectura/model_type exactos verificados (el repositorio solo desempata versiones), sin heredar parser por substring (parte 3).
-- El presupuesto de VRAM del 0.92 se aplica de forma coherente en estimaciones, compatibilidad y arranque de vLLM (parte 4).
-- El muestreo de descargas HF se limita al progreso de destino e incompletos del archivo esperado, con crecimiento monótono; el posible falso stall si `hf_xet` escribe fuera de esas rutas queda pendiente de verificar en VM (parte 2).
+- Adopción huérfana GGUF/vLLM estricta por `repo` y `--mmproj`, `stop` con validación de puertos (`1..65535`) y comprobación de `port_hint` antes de borrar estado o `.api-key`, reintentos en `reconnect` sin destruir el túnel por timeouts transitorios, comprobación de `starttime` en locks (CLI y agente), liberación segura de tareas con efectos en UI y chequeo de disco y `--max-wait`/ambigüedad antes de parar o pedir otra GPU (#41).
+- `Studio.open_opencode` usa `colab_env()` (sin `HF_TOKEN`, límite documentado en macOS); `state.json` en migración parcial, log `.1` del túnel SSH y logs remotos quedan en `0600` sin seguir symlinks; el estado rechaza caracteres de control C0/DEL/C1 y se carga bajo `state.lock`; saneado de `.bak` antiguos con clave (#39).
+- El CLI infiere modelos `gated` antes de reservar GPU, valida el token remoto con `0600` bajo `action_lock` y avisa si falla su limpieza tras un aborto; validación estricta de `repo`, tipos y `load_timeout` antes de descargar o arrancar (#38).
+
+### Visión, estimaciones y rendimiento
+
+- Los modelos con proyector `mmproj` (Glimmer) quedan ligados a llama.cpp `b13489` en cliente y agente, de modo que un tag anterior heredado no se usa con ellos (#38).
+- El parser de tools y de razonamiento se decide por arquitectura/`model_type` exactos verificados (respetando `vllm-mistral-fork` y evitando `qwen3` en `Qwen3.5` y `Cascade 3`), con `model_type` propagado de punta a punta y validación previa del parser en vLLM; smoke de visión más robusto (#38).
+- La detección de visión exige `vision_config`/`vision_tower` no vacíos y reconoce Mistral3 y Llama4 por arquitectura/`model_type`; un GGUF con `--vision` sin `mmproj` no lanza smoke de imagen (#40).
+- El presupuesto de VRAM del 0.92 se aplica de forma coherente en estimaciones, compatibilidad y arranque de vLLM; `--kv-unknown` fuerza los 512 KiB/token conservadores frente a herencia de KV conocida; emparejamiento de `mmproj` genérico por familia normalizada (shards y variantes como `i1`); caché Drive verifica tamaño/SHA-256 (o hash solo si falta tamaño); limpieza de destino solo con marcador reconocible; cotas en HTTP (`_open_with_deadline`), `latest()` y salidas/logs sin bloquear el pipe (#37).
+- El muestreo de descargas HF se limita al destino y al `.incomplete` activo más reciente del archivo esperado; `ensure_hf_hub` verifica versiones exactas instaladas; el posible falso stall si `hf_xet` escribe fuera de esas rutas queda pendiente de verificar en VM (#39).
 
 ### Catálogo e interfaz
 
-- El catálogo valida coherencia (duplicados, shards completos, tamaños, `kv_kib`) y una fila mala se omite con aviso en vez de tumbar el sync o caer en silencio al catálogo empaquetado; la KV de Nemotron Cascade 3 queda documentada desde la config pública (6 KiB/token), pendiente de medir en VM (parte 5).
-- `down` solo da una sesión por desaparecida con el marcador explícito de `colab sessions`; `reconnect` re-guarda OpenCode aunque la URL no cambie; la alerta de servidor detenido no salta con el endpoint online (parte 5).
-- La pantalla de conexión muestra salida máxima y si la visión está activa usando `connection_details` (parte 5).
+- El catálogo valida coherencia (duplicados, shards completos, tamaños, `kv_kib`) y una fila mala se omite con aviso en vez de tumbar el sync o caer en silencio al catálogo empaquetado; la KV de Nemotron Cascade 3 queda documentada desde la config pública (6 KiB/token), pendiente de medir en VM (#40).
+- `down` solo da una sesión por desaparecida con el marcador explícito de `colab sessions`; `reconnect` re-guarda OpenCode aunque la URL no cambie; la alerta de servidor detenido no salta con el endpoint online (#40).
+- La pantalla de conexión muestra salida máxima y si la visión está activa usando `connection_details` (#40).
 
 ## 1.5.5 — 2026-12-20
 
