@@ -114,6 +114,8 @@ BOOTSTRAP_IDLE_TIMEOUT = 300
 DRIVE_TIMEOUT = 600
 STOP_TIMEOUT = 60
 STREAM_OUTPUT_LIMIT = 256 * 1024
+STREAM_PENDING_LIMIT = 16 * 1024
+CAPTURE_OUTPUT_LIMIT = 256 * 1024
 LOCAL_TIMEOUT_GRACE = 30
 TUNNEL_RETRY_ATTEMPTS = 3
 GRAB_COMMAND_TIMEOUT = 180
@@ -258,11 +260,65 @@ def _upload_hf_token(colab, session, token):
             pass
 
 
+def _start_bounded_reader(stream, limit):
+    """Drena el pipe en segundo plano reteniendo solo los ultimos `limit` chars."""
+    chunks = deque()
+    total = [0]
+
+    def remember(text):
+        if not text:
+            return
+        chunks.append(text)
+        total[0] += len(text)
+        excess = total[0] - limit
+        while excess > 0 and chunks:
+            head = chunks[0]
+            if len(head) <= excess:
+                excess -= len(head)
+                total[0] -= len(head)
+                chunks.popleft()
+            else:
+                chunks[0] = head[excess:]
+                total[0] -= excess
+                excess = 0
+
+    result = [""]
+
+    def worker():
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        try:
+            try:
+                fd = stream.fileno()
+            except Exception:
+                fd = None
+            while True:
+                if fd is not None:
+                    data = os.read(fd, 4096)
+                else:
+                    data = stream.read(4096)
+                if not data:
+                    break
+                if isinstance(data, bytes):
+                    remember(decoder.decode(data))
+                else:
+                    remember(decoder.decode(str(data).encode("utf-8", "replace")))
+            remember(decoder.decode(b"", final=True))
+        except Exception:
+            pass
+        finally:
+            result[0] = "".join(chunks)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return result, thread
+
+
 def run_capture(cmd, timeout=None, env=None, cwd=None):
     """Ejecuta un comando sin mostrar salida; devuelve CompletedProcess (texto).
 
     El proceso tiene su propio grupo/sesion para poder matar tambien a sus
-    descendientes (pip, git, etc.) cuando vence el timeout.
+    descendientes (pip, git, etc.) cuando vence el timeout. La salida se
+    drena siempre pero se retiene acotada para no agotar la memoria.
     """
     if env is None:
         env = colab_env()
@@ -279,16 +335,28 @@ def run_capture(cmd, timeout=None, env=None, cwd=None):
         creationflags=_child_process_flags(new_group=True),
         start_new_session=(os.name != "nt"),
     )
+    holder, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
     try:
-        stdout, _ = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         kill_process_tree(proc.pid)
         try:
-            proc.communicate(timeout=10)
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        reader.join(timeout=5)
+        try:
+            proc.stdout.close()
         except Exception:
             pass
         raise
-    return subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode, stdout or "", None)
+    reader.join(timeout=5)
+    try:
+        proc.stdout.close()
+    except Exception:
+        pass
+    return subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode,
+                                       holder[0] or "", None)
 
 
 def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=None,
@@ -345,6 +413,7 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
 
     hidden = tuple(hide_prefixes or ())
     pending = ""
+    pending_over = False
 
     def show_line(line):
         clean = ANSI_RE.sub("", line)
@@ -352,6 +421,36 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
             return
         sys.stdout.write(_clean(line))
         sys.stdout.flush()
+
+    def feed_pending(text):
+        nonlocal pending, pending_over
+        index = 0
+        while index < len(text):
+            if text[index] == "\n":
+                if pending_over:
+                    pending += "... [linea larga omitida]"
+                    pending_over = False
+                show_line(pending + "\n")
+                pending = ""
+                index += 1
+                continue
+            if pending_over:
+                next_newline = text.find("\n", index)
+                if next_newline < 0:
+                    return
+                index = next_newline
+                continue
+            next_newline = text.find("\n", index)
+            end = len(text) if next_newline < 0 else next_newline
+            part = text[index:end]
+            room = STREAM_PENDING_LIMIT - len(pending)
+            if len(part) > room:
+                pending += part[:max(0, room)]
+                pending_over = True
+                index = end
+            else:
+                pending += part
+                index = end
 
     def reader():
         nonlocal pending
@@ -370,10 +469,7 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
                     remember(text)
                     if echo:
                         if hidden:
-                            pending += text
-                            while "\n" in pending:
-                                line, pending = pending.split("\n", 1)
-                                show_line(line + "\n")
+                            feed_pending(text)
                         else:
                             sys.stdout.write(_clean(text))
                             sys.stdout.flush()
@@ -383,11 +479,14 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
                 remember(tail)
                 if echo:
                     if hidden:
-                        pending += tail
+                        feed_pending(tail)
                     else:
                         sys.stdout.write(_clean(tail))
                         sys.stdout.flush()
-            if echo and hidden and pending:
+            if echo and hidden and (pending or pending_over):
+                if pending_over:
+                    pending += "... [linea larga omitida]"
+                    pending_over = False
                 show_line(pending)
                 pending = ""
         except Exception:

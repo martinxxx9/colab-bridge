@@ -1077,6 +1077,8 @@ class Tile(QPushButton):
         p.end()
 
 
+LOG_MAX_BLOCKS = 1500
+LOG_MAX_CHARS = 256 * 1024
 LOG_RULES = [
     (re.compile(r"ERROR|Traceback|\[!\]|Fallo|fallido|failed", re.I), "log_error"),
     (re.compile(r"^\[OK\]|^==|Listo\.|OK$|verificad|verified", re.I), "log_ok"),
@@ -1306,7 +1308,7 @@ class Studio(QWidget):
         self.log.setObjectName("log")
         self.log.setReadOnly(True)
         self.log.setFixedHeight(150)
-        self.log.document().setMaximumBlockCount(1500)
+        self.log.document().setMaximumBlockCount(LOG_MAX_BLOCKS)
         self.log.setAccessibleName(self.t("CLI activity", "Actividad de la CLI"))
         self.log.setToolTip(self.t("CLI output is in Spanish.", "La salida del CLI está en español."))
         self.log.setPlaceholderText(self.t("CLI output appears here.",
@@ -2070,6 +2072,14 @@ class Studio(QWidget):
             fmt.setForeground(QColor(c[role]))
             cursor.insertText(clean + "\n", fmt)
         self.log.setTextCursor(cursor)
+        doc = self.log.document()
+        doc.setMaximumBlockCount(LOG_MAX_BLOCKS)
+        while doc.characterCount() > LOG_MAX_CHARS and doc.blockCount() > 1:
+            trim = QTextCursor(doc)
+            trim.movePosition(QTextCursor.Start)
+            trim.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+            trim.movePosition(QTextCursor.NextCharacter, QTextCursor.KeepAnchor)
+            trim.removeSelectedText()
         self._schedule_log_scroll()
 
     def _schedule_log_scroll(self):

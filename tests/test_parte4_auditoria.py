@@ -1,10 +1,14 @@
 """Pruebas offline de la parte 4 de la auditoria 1.5.5 (estimaciones, cotas y limpieza)."""
+import contextlib
 import io
 import importlib.util
+import os
+import sys
 import tempfile
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import find_spec
 from pathlib import Path
 from unittest import mock
 
@@ -72,6 +76,105 @@ class EstimatesAuditTests(unittest.TestCase):
                                              context=4096, vision=True)
         self.assertIn(state, ("limited", "incompatible"))
         self.assertNotEqual((state, reason), ("compatible", ""))
+
+
+class BoundedOutputAuditTests(unittest.TestCase):
+    def test_run_capture_and_agent_run_bound_retained_output(self):
+        code = "print('a' * 5000 + 'END')"
+        with mock.patch.object(cli, "CAPTURE_OUTPUT_LIMIT", 200):
+            result = cli.run_capture([sys.executable, "-c", code], timeout=20)
+        self.assertEqual(result.returncode, 0)
+        self.assertLessEqual(len(result.stdout), 200)
+        self.assertTrue(result.stdout.rstrip().endswith("END"))
+        agent = load_agent()
+        with mock.patch.object(agent, "CAPTURE_OUTPUT_LIMIT", 200):
+            result = agent.run([sys.executable, "-c", code], quiet=True, timeout=20)
+        self.assertEqual(result.returncode, 0)
+        self.assertLessEqual(len(result.stdout), 200)
+        self.assertTrue(result.stdout.rstrip().endswith("END"))
+
+    def test_run_stream_pending_without_newline_is_bounded_and_keeps_hiding(self):
+        out = io.StringIO()
+        code = ("import sys; sys.stdout.write('SECRET=' + 'x' * 50000); "
+                "sys.stdout.write('\\nVISIBLE\\n')")
+        with mock.patch.object(cli, "STREAM_PENDING_LIMIT", 200), \
+                contextlib.redirect_stdout(out):
+            rc, _captured = cli.run_stream(
+                [sys.executable, "-c", code], echo=True, hide_prefixes=("SECRET=",))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("SECRET", out.getvalue())
+        self.assertNotIn("xxxx", out.getvalue())
+        self.assertIn("VISIBLE", out.getvalue())
+        out2 = io.StringIO()
+        code2 = "import sys; sys.stdout.write('A' * 50000); sys.stdout.write('\\nVISIBLE\\n')"
+        with mock.patch.object(cli, "STREAM_PENDING_LIMIT", 200), \
+                contextlib.redirect_stdout(out2):
+            rc, _captured = cli.run_stream(
+                [sys.executable, "-c", code2], echo=True, hide_prefixes=("SECRET=",))
+        self.assertEqual(rc, 0)
+        self.assertIn("VISIBLE", out2.getvalue())
+        self.assertIn("omitida", out2.getvalue())
+        self.assertLess(len(out2.getvalue()), 500)
+
+    def test_log_pump_keeps_draining_when_write_fails(self):
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            class Stream:
+                def __init__(self):
+                    self.chunks = [b"uno", b"dos"]
+                    self.reads = 0
+                    self.closed = False
+
+                def read(self, size):
+                    self.reads += 1
+                    return self.chunks.pop(0) if self.chunks else b""
+
+                def close(self):
+                    self.closed = True
+
+            stream = Stream()
+            proc = mock.Mock(stdout=stream)
+            # Un directorio como ruta de log hace fallar open/write.
+            blocked = Path(tmp) / "log-como-directorio"
+            blocked.mkdir()
+            agent.start_log_pump(proc, blocked)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not stream.closed:
+                time.sleep(0.02)
+            self.assertTrue(stream.closed)
+            self.assertFalse(stream.chunks)
+            self.assertGreaterEqual(stream.reads, 3)
+
+
+@unittest.skipUnless(find_spec("PySide6"), "PySide6 no instalado")
+class UiLogBoundAuditTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import studio
+        cls.studio = studio
+        cls.app = studio.QApplication.instance() or studio.QApplication([])
+
+    def test_log_document_is_bounded_by_lines_and_chars(self):
+        studio = self.studio
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, COLAB_T3_HOME=home, BRIDGE_OFFLINE="1"), \
+                mock.patch.object(studio.cli, "load_state", return_value={}), \
+                mock.patch.object(studio.Studio, "poll"), \
+                mock.patch.object(studio.Studio, "background"):
+            w = studio.Studio()
+            w.setAttribute(studio.Qt.WA_DontShowOnScreen)
+            w.show()
+            self.addCleanup(w.hide)
+            self.addCleanup(w.timer.stop)
+            w.startup()
+            with mock.patch.object(studio, "LOG_MAX_CHARS", 1200):
+                w.append_log("\n".join(f"linea {i} " + "x" * 40 for i in range(200)) + "\n")
+            text = w.log.toPlainText()
+            self.assertLessEqual(len(text), 1300)
+            self.assertIn("linea 199", text)
+            w.append_log("\n".join(f"line {i}" for i in range(4000)) + "\n")
+            self.assertLessEqual(w.log.document().blockCount(), studio.LOG_MAX_BLOCKS)
+            self.assertIn("line 3999", w.log.toPlainText())
 
 
 class HttpDeadlineAuditTests(unittest.TestCase):

@@ -11,9 +11,11 @@ solo cuando el modelo elegido los necesita. Nunca trust_remote_code.
 """
 
 import contextlib
+import codecs
 import hashlib
 import http.client
 import json
+from collections import deque
 import math
 import os
 import re
@@ -56,6 +58,7 @@ STATUS_MODELS_TIMEOUT = 5
 STATUS_PROPS_TIMEOUT = 4
 CLOUDFLARED_READY_TIMEOUT = 45
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
+CAPTURE_OUTPUT_LIMIT = 256 * 1024
 MAX_LOG_LINES = 2000
 MEMORY_UTILIZATION = 0.92
 UNKNOWN_KV_KIB = 512
@@ -577,7 +580,10 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
         current = None
         size = 0
         try:
-            current = open(path, "wb")
+            try:
+                current = open(path, "wb")
+            except OSError:
+                current = None
             while stream is not None:
                 try:
                     try:
@@ -591,9 +597,13 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
                     break
                 if isinstance(chunk, str):
                     chunk = chunk.encode("utf-8", "replace")
-                if size + len(chunk) > max_bytes:
+                if current is not None and size + len(chunk) > max_bytes:
                     try:
                         current.close()
+                    except OSError:
+                        pass
+                    current = None
+                    try:
                         backup = Path(str(path) + ".1")
                         try:
                             os.replace(str(path), str(backup))
@@ -602,15 +612,22 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
                         current = open(path, "wb")
                         size = 0
                     except OSError:
-                        pass
+                        current = None
                 if len(chunk) > max_bytes:
                     chunk = chunk[-max_bytes:]
-                try:
-                    current.write(chunk)
-                    current.flush()
-                    size += len(chunk)
-                except OSError:
-                    break
+                if current is not None:
+                    try:
+                        current.write(chunk)
+                        current.flush()
+                        size += len(chunk)
+                    except OSError:
+                        # No se deja de drenar el pipe aunque falle la escritura:
+                        # el hijo no debe bloquearse por un log inaccesible.
+                        try:
+                            current.close()
+                        except OSError:
+                            pass
+                        current = None
         except Exception:
             pass
         finally:
@@ -876,6 +893,59 @@ def _terminate_process_tree(proc, grace=4.0):
         pass
 
 
+def _start_bounded_reader(stream, limit):
+    """Drena el pipe en segundo plano reteniendo solo los ultimos `limit` chars."""
+    chunks = deque()
+    total = [0]
+
+    def remember(text):
+        if not text:
+            return
+        chunks.append(text)
+        total[0] += len(text)
+        excess = total[0] - limit
+        while excess > 0 and chunks:
+            head = chunks[0]
+            if len(head) <= excess:
+                excess -= len(head)
+                total[0] -= len(head)
+                chunks.popleft()
+            else:
+                chunks[0] = head[excess:]
+                total[0] -= excess
+                excess = 0
+
+    result = [""]
+
+    def worker():
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        try:
+            try:
+                fd = stream.fileno()
+            except Exception:
+                fd = None
+            while True:
+                if fd is not None:
+                    data = os.read(fd, 4096)
+                else:
+                    data = stream.read(4096)
+                if not data:
+                    break
+                if isinstance(data, bytes):
+                    remember(decoder.decode(data))
+                else:
+                    remember(decoder.decode(str(data).encode("utf-8", "replace")))
+            remember(decoder.decode(b"", final=True))
+        except Exception:
+            pass
+        finally:
+            result[0] = "".join(chunks)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return result, thread
+
+
 def run(cmd, env=None, cwd=None, check=True, quiet=False, timeout=None, secrets=()):
     popen_kwargs = {}
     if os.name == "nt":
@@ -915,11 +985,31 @@ def run(cmd, env=None, cwd=None, check=True, quiet=False, timeout=None, secrets=
             **popen_kwargs,
         )
     if result is None:
-        try:
-            stdout, _ = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _terminate_process_tree(proc)
-            raise
+        stream = getattr(proc, "stdout", None)
+        if stream is not None and hasattr(stream, "read"):
+            holder, reader = _start_bounded_reader(stream, CAPTURE_OUTPUT_LIMIT)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(proc)
+                reader.join(timeout=5)
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                raise
+            reader.join(timeout=5)
+            try:
+                stream.close()
+            except Exception:
+                pass
+            stdout = holder[0]
+        else:
+            try:
+                stdout, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(proc)
+                raise
         result = subprocess.CompletedProcess(command, proc.returncode, stdout or "", None)
     if not quiet and (result.stdout or "").strip():
         print(redact(result.stdout.rstrip(), known), flush=True)
