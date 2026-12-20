@@ -103,38 +103,121 @@ def config_vision(config, architecture="", model_type=""):
     return kind in _VISION_MODEL_TYPES
 
 
+_REASONING_QWEN35_ARCHS = frozenset({
+    "qwen3_5forcausallm", "qwen3_5moeforcausallm",
+})
+_REASONING_QWEN35_TYPES = frozenset({"qwen3_5", "qwen3_5_moe",
+                                     "qwen3.5", "qwen3.5_moe"})
+_REASONING_NEMOTRON_ARCHS = frozenset({
+    "nemotronhforcausallm", "nemotronforcausallm", "cascadeforcausallm",
+})
+_REASONING_NEMOTRON_TYPES = frozenset({
+    "nemotron_h", "nemotron", "nemotronh", "cascade3", "cascade_3",
+})
+_REASONING_QWEN35_TOKEN_RE = re.compile(
+    r"(?:^|[/\s_-])qwen3[._]5(?:[/\s_.:-]|$)")
+_DEEPSEEK_R1_RE = re.compile(
+    r"(?:^|[/\s_.-])(?:deepseek[-_]?r1|deepseekr1)(?:$|[/\s_.-])")
+_GLM45_TOKEN_RE = re.compile(
+    r"(?:^|[/\s_.-])(?:glm[-_]?4[._]?(?:5|6|7)|glm[-_]?5)(?:$|[/\s_.-])")
+
+
+def _catalog_reasoning_family(blob):
+    """Familia por tokens exactos cuando no hay arquitectura/config.
+
+    Limitacion del catalogo GGUF sin metadatos: el nombre/repo puede declarar
+    una familia legitima aunque el modelo real sea otro; solo se evita que un
+    substring suelto (p. ej. notqwen3) herede parser.
+    """
+    if _CASCADE3_RE.search(blob):
+        return "nemotron"
+    if _REASONING_QWEN35_TOKEN_RE.search(blob):
+        return "qwen3_5"
+    if _QWEN3_FAMILY_RE.search(blob):
+        return "qwen3"
+    if _QWEN2_FAMILY_RE.search(blob):
+        return "qwen2"
+    if re.search(r"(?:^|[/\s_-])deepseek(?:$|[/\s_.-])", blob):
+        return "deepseek"
+    if re.search(r"(?:^|[/\s_-])glm4?(?:$|[/\s_.-])", blob):
+        return "glm4"
+    if re.search(r"(?:^|[/\s_-])gpt[-_]?oss(?:$|[/\s_.-])", blob):
+        return "gptoss"
+    if re.search(r"(?:^|[/\s_-])llama(?:$|[/\s_.-])", blob):
+        return "llama"
+    if re.search(r"(?:^|[/\s_-])(?:mistral|magistral|pixtral)(?:$|[/\s_.-])", blob):
+        return "mistral"
+    return "other"
+
+
+def _reasoning_family(arch, kind, blob):
+    if arch or kind:
+        if arch in _REASONING_QWEN35_ARCHS or kind in _REASONING_QWEN35_TYPES:
+            return "qwen3_5"
+        if arch in _REASONING_NEMOTRON_ARCHS or kind in _REASONING_NEMOTRON_TYPES:
+            return "nemotron"
+        if arch in _DEEPSEEK_ARCHS or kind in _DEEPSEEK_TYPES:
+            return "deepseek"
+        if arch in _QWEN3_ARCHS or kind in _QWEN3_TYPES:
+            return "qwen3"
+        if arch in _QWEN2_ARCHS or kind in _QWEN2_TYPES:
+            return "qwen2"
+        if arch in _SAMPLING_LLAMA_ARCHS or kind == "llama":
+            return "llama"
+        if arch in _GLM_ARCHS or kind in _GLM_TYPES:
+            return "glm4"
+        if arch in _MISTRAL_ARCHS or kind in _MISTRAL_TYPES:
+            return "mistral"
+        if arch in _GPTOSS_ARCHS or kind in _GPTOSS_TYPES:
+            return "gptoss"
+        return "other"
+    return _catalog_reasoning_family(blob)
+
+
 def _reasoning_profile(repo, name, category, architecture="", model_type="", backend="llamacpp"):
     if backend == "vllm-mistral-fork" or repo == backends.NEMOCHONK_REPO:
         return True, "mistral"
-    text = f"{repo} {name} {architecture} {model_type}".lower()
-    base = f"{repo} {name}".lower()
+    arch = str(architecture or "").strip().lower()
+    kind = str(model_type or "").strip().lower()
+    blob = f"{repo} {name}".lower()
+    family = _reasoning_family(arch, kind, blob)
     # GPT-OSS razona por diseno.
-    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
+    if family == "gptoss":
         return True, "openai_gptoss"
-    # Variantes de razonamiento explicitas; la arquitectura sola no basta
-    # (DeepSeek-V3, GLM-4, Qwen3-Instruct/VL/Coder no razonan).
-    if "deepseek" in base and any(tag in base for tag in ("deepseek-r1", "deepseek_r1", "-r1", "_r1", " r1", "reasoner")):
-        return True, "deepseek_r1"
-    if "qwq" in base:
-        return True, "deepseek_r1"
-    if "magistral" in base:
-        return True, "mistral"
-    if "thinking" in base:
-        if "qwen" in base:
-            return True, "qwen3"
-        if "glm" in base:
-            return True, "glm45"
-        if "deepseek" in base:
+    # DeepSeek-R1 y sus destilados Qwen/Llama usan deepseek_r1; DeepSeek-V3,
+    # GLM-4, Qwen3-Instruct o Qwen3.5-Thinking no heredan parser por substring.
+    if family in ("deepseek", "qwen2", "qwen3", "llama"):
+        if _DEEPSEEK_R1_RE.search(blob) or (
+                family == "deepseek" and any(tag in blob for tag in (
+                    "deepseek-r1", "deepseek_r1", "-r1", "_r1", " r1", "reasoner"))):
             return True, "deepseek_r1"
-        return True, ""
-    if "glm" in base and any(tag in base for tag in (
-            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
-        return True, "glm45"
+    if family in ("qwen2", "qwen3") and "qwq" in blob:
+        return True, "deepseek_r1"
+    if family == "mistral" and "magistral" in blob:
+        return True, "mistral"
+    if "thinking" in blob:
+        if family == "qwen3":
+            return True, "qwen3"
+        if family == "qwen3_5":
+            return True, ""
+        if family == "glm4":
+            return True, "glm45"
+        if family == "deepseek":
+            return True, "deepseek_r1"
+        if family == "nemotron":
+            return True, ""
+        return False, ""
+    if family == "glm4":
+        if _GLM45_TOKEN_RE.search(blob) or any(tag in blob for tag in (
+                "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7",
+                "glm-5", "glm5")):
+            return True, "glm45"
+        return False, ""
     if category == "Reasoning":
         # En GGUF el catalogo ya marca el perfil; llama-server solo necesita el
         # booleano. En Safetensors exigimos una variante explicita arriba.
         if backend == "llamacpp":
-            return True, "qwen3" if "qwen" in base else ""
+            return True, ("qwen3" if family == "qwen3" else "")
         return False, ""
     return False, ""
 
@@ -168,7 +251,24 @@ _CODER_RE = re.compile(r"(?:^|[/\s_.-])coder(?:[/\s_.-]|$)")
 _QWEN3_4B_INSTRUCT_RE = re.compile(
     r"(?:^|[/\s_-])qwen3[-_ ]4b[-_ ]instruct(?:[/\s_.-]|$)")
 _CASCADE3_RE = re.compile(
-    r"(?:^|[/\s_-])(?:nemotron[-_ ]labs[-_ ])?cascade[-_ ]3(?:[/\s_.-]|$)")
+    r"(?:^|[/\s_-])(?:nemotron[-_ ]labs[-_ ])?cascade[-_ ]?3(?:[/\s_.-]|$)")
+_DEEPSEEK_ARCHS = frozenset({
+    "deepseekv2forcausallm", "deepseekv3forcausallm", "deepseekv32forcausallm",
+})
+_DEEPSEEK_TYPES = frozenset({"deepseek_v2", "deepseek_v3", "deepseek_v32"})
+_QWEN3_ARCHS = _SAMPLING_QWEN3_ARCHS
+_QWEN3_TYPES = frozenset({"qwen3", "qwen3_moe", "qwen3_vl", "qwen3_vl_moe"})
+_QWEN2_ARCHS = _SAMPLING_QWEN2_ARCHS
+_QWEN2_TYPES = _SAMPLING_QWEN2_TYPES
+_GLM_ARCHS = frozenset({"glm4forcausallm"})
+_GLM_TYPES = frozenset({"glm4"})
+_MISTRAL_ARCHS = frozenset({
+    "mistralforcausallm", "mistral3forcausallm",
+    "pixtralforconditionalgeneration",
+})
+_MISTRAL_TYPES = frozenset({"mistral", "mistral3", "pixtral"})
+_GPTOSS_ARCHS = frozenset({"gptossforcausallm"})
+_GPTOSS_TYPES = frozenset({"gpt_oss"})
 
 
 def _sampling_profile(repo, name, category, architecture="", model_type="", backend="llamacpp"):
@@ -194,8 +294,11 @@ def _sampling_profile(repo, name, category, architecture="", model_type="", back
         else:
             family = "other"
     else:
-        # Catalogo GGUF curado: no trae arquitectura; se exige el nombre de
-        # familia como token exacto, no una coincidencia por substring.
+        # Catalogo GGUF curado: no trae arquitectura/model_type, asi que se
+        # exige el nombre de familia como token exacto (nunca substring). Es
+        # una limitacion conocida: un nombre/repo de familia legitima con otro
+        # modelo real no se puede desmentir sin metadatos; los modelos externos
+        # con config/metadatos usan la rama exacta de arriba.
         if _CASCADE3_RE.search(blob):
             family = "nemotron"
         elif _QWEN3_FAMILY_RE.search(blob):
@@ -260,6 +363,8 @@ class Model:
     kv_full: int = 0
     kv_sliding: int = 0
     kv_window: int = 0
+    # model_type de config.json / metadatos GGUF (viaja hasta el agente).
+    model_type: str = ""
 
     @property
     def backend_label(self):
@@ -352,6 +457,8 @@ class Model:
                        if vision and self.projection else []),
                      "--context-limit", str(self.limit),
                      *sampling, *reasoning]
+            if self.model_type:
+                extra += ["--model-type", self.model_type]
             if self.files:
                 extra += ["--format", "gguf", "--model-files", ",".join(self.files)]
             download = self.download_gib or self.size
@@ -366,6 +473,7 @@ class Model:
         # resuelto y archivos exactos a descargar en la VM.
         extra = ["--backend", self.backend, "--format", self.format,
                  "--architecture", self.architecture,
+                 *(["--model-type", self.model_type] if self.model_type else []),
                  "--model-files", ",".join(self.files),
                  "--kv-kib", str(self.kv), *sliding, "--context-limit", str(self.limit),
                  "--download-gib", str(self.download_gib or self.size),
@@ -403,10 +511,13 @@ def _safetensors_models(source, mtime_ns, size, inode):
             category = normalize_category(row.get("category", "General"))
             backend = row.get("backend", "vllm")
             architecture = row.get("architecture", "")
+            model_type = row.get("model_type", "")
             repo = row["repo"]
             name = row["name"]
-            reasoning, parser = _reasoning_profile(repo, name, category, architecture, "", backend)
-            sampling = _sampling_profile(repo, name, category, architecture, "", backend)
+            reasoning, parser = _reasoning_profile(repo, name, category, architecture,
+                                                   model_type, backend)
+            sampling = _sampling_profile(repo, name, category, architecture,
+                                         model_type, backend)
             file_sizes = tuple(int(n) for n in (row.get("file_sizes") or ()))
             file_hashes = tuple(str(h or "").lower() for h in (row.get("file_hashes") or ()))
             models_list.append(Model(
@@ -414,7 +525,7 @@ def _safetensors_models(source, mtime_ns, size, inode):
                 float(row["size_gib"]), int(row.get("kv_kib", 128)),
                 int(row.get("context", 32768)),
                 format="safetensors", backend=backend,
-                architecture=architecture,
+                architecture=architecture, model_type=str(model_type or ""),
                 params_total_b=float(row.get("params_total_b", 0)),
                 params_active_b=float(row.get("params_active_b", 0)),
                 quant_label=row.get("quant", ""),
@@ -669,7 +780,8 @@ def valid_safetensors_row(row):
     backend = row.get("backend", "vllm")
     if not (isinstance(backend, str) and backend in _SAFE_ST_BACKENDS):
         return False
-    for key in ("architecture", "category", "quant", "gpu_requirement", "note", "license"):
+    for key in ("architecture", "model_type", "category", "quant",
+                "gpu_requirement", "note", "license"):
         value = row.get(key, "")
         if value is not None and not (isinstance(value, str) and len(value) <= 400):
             return False
@@ -1083,6 +1195,11 @@ def _sibling_hash(item):
     return oid.lower() if isinstance(oid, str) and re.fullmatch(r"[0-9a-fA-F]{64}", oid) else ""
 
 
+def _gguf_model_type(meta):
+    value = meta.get("general.architecture") if isinstance(meta, dict) else ""
+    return value.strip() if isinstance(value, str) and len(value) <= 128 else ""
+
+
 def _gguf_results(repo, siblings, *, license_id="", gated=False):
     items = [i for i in siblings if _gguf_sibling(i)]
     groups = {}
@@ -1134,7 +1251,8 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
             continue
         names = tuple(item["rfilename"] for _, item in ordered)
         size = sum(item["size"] for _, item in ordered)
-        kv, limit, kv_known = _gguf_profile(_gguf_metadata(repo, names[0]))
+        meta = _gguf_metadata(repo, names[0])
+        kv, limit, kv_known = _gguf_profile(meta)
         projection, projection_gib = projection_for(names[0])
         results.append(Model(prefix.rsplit("/", 1)[-1], repo, names[0], "Externo",
                              size / 2**30, kv, limit, files=names,
@@ -1142,6 +1260,7 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                              projection_gib=projection_gib,
                              download_gib=size / 2**30,
                              license=license_id, gated=gated, kv_known=kv_known,
+                             model_type=_gguf_model_type(meta),
                              note=base_note()))
     if repo == ABIRAY_GSQ_REPO:
         # Esta publicacion entrega el backbone como 00001 y la tabla PLE
@@ -1157,7 +1276,8 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
             match = re.search(r"-((?:IQ|Q)[A-Za-z0-9_]+)-00001-of-00002\.gguf$",
                               main["rfilename"], re.I)
             quant = match.group(1) if match else "GGUF"
-            kv, meta_limit, kv_known = _gguf_profile(_gguf_metadata(repo, main["rfilename"]))
+            meta = _gguf_metadata(repo, main["rfilename"])
+            kv, meta_limit, kv_known = _gguf_profile(meta)
             limit = min(meta_limit, 131072)
             projection, projection_gib = projection_for(main["rfilename"])
             for ngram in ngrams:
@@ -1173,6 +1293,7 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                     quant_label=f"{quant} · GSQ-RCO uncensored/abliterated",
                     download_gib=download, files=names, vision=bool(projection),
                     license=license_id, gated=gated, kv_known=kv_known,
+                    model_type=_gguf_model_type(meta),
                     note=base_note("El shard ngram se carga en RAM; se pasa como shard adicional.")))
 
     for item in standalone:
@@ -1181,7 +1302,8 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
         # independiente; ofrecerlo como tal descargaria solo una tabla PLE.
         if groups and f.startswith("ngram/"):
             continue
-        kv, meta_limit, kv_known = _gguf_profile(_gguf_metadata(repo, f))
+        meta = _gguf_metadata(repo, f)
+        kv, meta_limit, kv_known = _gguf_profile(meta)
         projection, projection_gib = projection_for(f)
         if repo == ABIRAY_I1_REPO:
             quant = f.rsplit("-", 1)[-1].removesuffix(".gguf")
@@ -1192,6 +1314,7 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                                  vision=bool(projection),
                                  download_gib=item["size"] / 2**30,
                                  license=license_id, gated=gated, kv_known=kv_known,
+                                 model_type=_gguf_model_type(meta),
                                  note=base_note()))
         else:
             results.append(Model(
@@ -1200,6 +1323,7 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                 vision=bool(projection),
                 download_gib=item["size"] / 2**30,
                 license=license_id, gated=gated, kv_known=kv_known,
+                model_type=_gguf_model_type(meta),
                 note=base_note()))
     return results
 
@@ -1311,7 +1435,7 @@ def inspect_repo(repo, data):
         family = f"{architecture} {model_type}".lower()
         wants_vision_config = any(tag in family for tag in (
             "mistral3", "vl", "vision", "gemma3", "pixtral", "llava", "internvl"))
-        if (not architecture or not config
+        if (not config or (not architecture and not model_type)
                 or (wants_vision_config and not config_vision(config, architecture, model_type))
                 or (not offline and kv_kib_from_config(config) is None)):
             try:
@@ -1367,7 +1491,8 @@ def inspect_repo(repo, data):
     results.append(Model(
         repo.split("/")[1], repo, files[0] if files else "", "Externo",
         round(weights, 2), kv, limit, format="safetensors", backend=backend,
-        architecture=architecture or model_type, download_gib=round(download, 2),
+        architecture=architecture or model_type, model_type=model_type,
+        download_gib=round(download, 2),
         files=files, note=note, license=license_id, gated=gated,
         vision=vision, kv_known=kv_known, file_sizes=sizes, file_hashes=hashes,
         kv_full=kv_layout["full_kib"] if kv_layout else 0,

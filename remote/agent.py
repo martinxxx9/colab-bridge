@@ -3,7 +3,7 @@
     colab exec -s SESION --timeout 0 -f <archivo>
 
 El orquestador local antepone una linea `PARAMS = json.loads(...)`. Acciones:
-bootstrap, cloudflared, status, logs, stop y cleanup_hf_token.
+bootstrap, cloudflared, status, logs, stop, secure_hf_token y cleanup_hf_token.
 
 Solo usa la biblioteca estandar; instala `huggingface_hub[hf_xet]` si falta.
 Los motores Safetensors (vLLM / fork Mistral) se instalan solo en esta VM y
@@ -44,6 +44,8 @@ API_KEY_FILE = WORK / ".api-key"
 _DEFAULT_API_KEY_FILE = API_KEY_FILE
 AGENT_LOCK = WORK / ".agent.lock"
 HF_TOKEN_FILE = Path("/content/.colab-t3-hf-token")
+HF_TOKEN_NAME_RE = re.compile(
+    r"/content/\.colab-t3-hf-token\.[0-9a-f]{32}")
 RESULT_PREFIX = "COLAT3_RESULT="
 HF_STALL_TIMEOUT = 300.0
 HF_DOWNLOAD_DEADLINE = 6 * 3600.0
@@ -96,6 +98,7 @@ SAFE_REPO_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 SAFE_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SAFE_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+SAFE_MODEL_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 MAX_CONTEXT_TOKENS = 1048576
 MAX_OUTPUT_TOKENS = 1048576
 MAX_LOAD_TIMEOUT = 86400
@@ -183,6 +186,12 @@ def set_hf_download_token(value):
     return token
 
 
+def _valid_hf_token_path(value):
+    if not isinstance(value, str):
+        return False
+    return value == str(HF_TOKEN_FILE) or bool(HF_TOKEN_NAME_RE.fullmatch(value))
+
+
 def _consume_hf_token_file(path=None):
     """Lee y borra el archivo temporal subido por `colab upload`."""
     path = Path(path or HF_TOKEN_FILE)
@@ -210,6 +219,47 @@ def _consume_hf_token_file(path=None):
             path.unlink()
         except OSError:
             pass
+
+
+def action_secure_hf_token(params):
+    """Fija permisos 0600 al archivo unico subido, sin leer ni exponer el secreto."""
+    token_path = params.get("hf_token_file")
+    if not isinstance(token_path, str) or not HF_TOKEN_NAME_RE.fullmatch(token_path):
+        raise RuntimeError("Ruta de token HF no permitida.")
+    path = Path(token_path)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("No se encontro el archivo temporal del token HF en la VM.")
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        raise RuntimeError("No se pudieron fijar permisos 0600 al token HF en la VM.") from exc
+    if os.name != "nt":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError as exc:
+            raise RuntimeError("No se pudo comprobar el archivo temporal del token HF en la VM.") from exc
+        if mode != 0o600:
+            raise RuntimeError("El archivo temporal del token HF debe tener permisos 0600.")
+    return {"action": "secure_hf_token", "secured": True}
+
+
+def action_cleanup_hf_token(params):
+    """Borra solo el archivo unico de esta subida si el `up` aborto."""
+    token_path = params.get("hf_token_file")
+    if token_path in (None, ""):
+        return {"action": "cleanup_hf_token", "removed": False}
+    if not isinstance(token_path, str) or not HF_TOKEN_NAME_RE.fullmatch(token_path):
+        raise RuntimeError("Ruta de token HF no permitida.")
+    removed = False
+    try:
+        path = Path(token_path)
+        if path.exists() and not path.is_symlink():
+            path.unlink()
+            removed = True
+    except OSError as exc:
+        return {"action": "cleanup_hf_token", "removed": False,
+                "error": redact(str(exc))}
+    return {"action": "cleanup_hf_token", "removed": removed}
 
 
 def _hf_download_token():
@@ -2257,6 +2307,16 @@ _QWEN3_ARCHITECTURES = frozenset({
 _QWEN3_MODEL_TYPES = frozenset({
     "qwen3", "qwen3_moe", "qwen3_vl", "qwen3_vl_moe",
 })
+_QWEN35_ARCHITECTURES = frozenset({
+    "qwen3_5forcausallm", "qwen3_5moeforcausallm",
+})
+_QWEN35_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe", "qwen3.5", "qwen3.5_moe"})
+_NEMOTRON_ARCHITECTURES = frozenset({
+    "nemotronhforcausallm", "nemotronforcausallm", "cascadeforcausallm",
+})
+_NEMOTRON_MODEL_TYPES = frozenset({
+    "nemotron_h", "nemotron", "nemotronh", "cascade3", "cascade_3",
+})
 _LLAMA_ARCHITECTURES = frozenset({"llamaforcausallm"})
 _LLAMA_MODEL_TYPES = frozenset({"llama"})
 _MIXTRAL_ARCHITECTURES = frozenset({"mixtralforcausallm"})
@@ -2276,34 +2336,72 @@ def _family(arch, kind, architectures, model_types):
     return arch in architectures or kind in model_types
 
 
+def _reasoning_parsers_allowed(arch, kind, repo_text):
+    """Parsers de razonamiento verificados para la familia exacta del modelo."""
+    allowed = set()
+    if _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES):
+        return allowed  # Qwen3.5 aun no tiene parser verificado
+    if _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES):
+        return allowed  # Cascade 3 aun no tiene parser verificado
+    if _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES):
+        allowed.update({"deepseek_r1", "deepseek_v3"})
+    if _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES):
+        if not any(tag in repo_text for tag in ("qwen3.5", "qwen3_5")):
+            if _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES):
+                allowed.add("qwen3")
+            allowed.add("deepseek_r1")
+    if _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES):
+        allowed.add("deepseek_r1")
+    if _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES):
+        allowed.add("mistral")
+    if _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES):
+        allowed.add("glm45")
+    if _family(arch, kind, _GPTOSS_ARCHITECTURES, _GPTOSS_MODEL_TYPES):
+        allowed.add("openai_gptoss")
+    return allowed
+
+
 def reasoning_parser_for(backend, architecture="", model_type="", requested="", repo=""):
     if backend == "vllm-mistral-fork":
         return "mistral"
-    if requested:
-        parser = str(requested)
-        if parser not in REASONING_PARSERS:
-            raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
-        return parser
     # La arquitectura/model_type exactos deciden la familia; el repo solo
     # desempata la variante de razonamiento (R1, Thinking, Magistral...).
     arch = str(architecture or "").strip().lower()
     kind = str(model_type or "").strip().lower()
     repo_text = str(repo or "").lower()
+    qwen35 = _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES)
+    nemotron = _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES)
     deepseek = _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES)
     qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES)
     qwen = _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES)
+    llama = _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES)
     glm = _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES)
     mistral = _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES)
     gptoss = _family(arch, kind, _GPTOSS_ARCHITECTURES, _GPTOSS_MODEL_TYPES)
+    if requested:
+        parser = str(requested)
+        if parser not in REASONING_PARSERS:
+            raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
+        if parser not in _reasoning_parsers_allowed(arch, kind, repo_text):
+            raise RuntimeError(
+                f"Parser de razonamiento no permitido para este modelo: {parser!r}.")
+        return parser
+    if qwen35 or nemotron:
+        return ""
+    r1_markers = ("deepseek-r1", "deepseek_r1", "deepseekr1")
+    if (qwen or llama) and any(tag in repo_text for tag in r1_markers):
+        return "deepseek_r1"
+    if qwen3 and any(tag in repo_text for tag in ("qwen3.5", "qwen3_5")):
+        qwen3 = False
     if qwen and "qwq" in repo_text:
         return "deepseek_r1"
     if mistral and "magistral" in repo_text:
         return "mistral"
-    if deepseek and any(tag in repo_text for tag in (
-            "deepseek-r1", "deepseek_r1", "-r1", "_r1", " r1", "reasoner")):
+    if deepseek and (any(tag in repo_text for tag in r1_markers) or any(
+            tag in repo_text for tag in ("-r1", "_r1", " r1", "reasoner"))):
         return "deepseek_r1"
     if "thinking" in repo_text:
-        if qwen3 and not any(tag in repo_text for tag in ("qwen3.5", "qwen3_5")):
+        if qwen3:
             return "qwen3"
         if glm:
             return "glm45"
@@ -2329,6 +2427,13 @@ def tool_call_parser_for(architecture="", model_type="", repo=""):
     arch = str(architecture or "").strip().lower()
     kind = str(model_type or "").strip().lower()
     repo_text = str(repo or "").lower()
+    if _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES):
+        return ""
+    if _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES):
+        return ""
+    # DeepSeek-R1 y sus destilados Qwen/Llama no usan parser de tools.
+    if any(tag in repo_text for tag in ("deepseek-r1", "deepseek_r1", "deepseekr1")):
+        return ""
     # DeepSeek-R1 (tambien distills) no usa el parser de tools de V3.
     if _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES):
         if any(tag in repo_text for tag in (
@@ -2525,6 +2630,8 @@ def expected_config(params, context):
         "api_key": str(params.get("api_key") or ""),
         "llama_tag": str(params.get("llama_tag") or "b13489"),
     }
+    if params.get("model_type"):
+        cfg["model_type"] = str(params["model_type"])
     if str(params.get("format") or "gguf") == "safetensors":
         cfg.update({
             "backend": str(params.get("backend") or "vllm"),
@@ -2687,7 +2794,8 @@ def validate_bootstrap_params(params):
     alias = params.get("alias")
     if not isinstance(alias, str) or not SAFE_ALIAS_RE.fullmatch(alias):
         raise RuntimeError(f"Alias no valido: {alias!r}.")
-    _strict_int_param(params, "port", default=8090, low=1, high=65535, label="Puerto")
+    params["port"] = _strict_int_param(
+        params, "port", default=8090, low=1, high=65535, label="Puerto")
     _strict_int_param(params, "context", default=0, low=0,
                       high=MAX_CONTEXT_TOKENS, label="context")
     _strict_int_param(params, "context_limit", low=0,
@@ -2700,6 +2808,24 @@ def validate_bootstrap_params(params):
     if raw_parser not in (None, ""):
         if not isinstance(raw_parser, str) or raw_parser not in REASONING_PARSERS:
             raise RuntimeError(f"Parser de razonamiento no permitido: {raw_parser!r}.")
+    raw_model_type = params.get("model_type")
+    if raw_model_type in (None, ""):
+        raw_model_type = ""
+    elif (not isinstance(raw_model_type, str)
+          or not SAFE_MODEL_TYPE_RE.fullmatch(raw_model_type)):
+        raise RuntimeError(f"model_type no valido: {raw_model_type!r}.")
+    architecture = params.get("architecture")
+    if architecture in (None, ""):
+        architecture = ""
+    elif not isinstance(architecture, str):
+        raise RuntimeError(f"architecture no valida: {architecture!r}.")
+    if raw_parser not in (None, "") and (architecture or raw_model_type):
+        allowed = _reasoning_parsers_allowed(
+            architecture.strip().lower(), raw_model_type.strip().lower(),
+            str(params.get("repo") or "").lower())
+        if raw_parser not in allowed:
+            raise RuntimeError(
+                f"Parser de razonamiento no permitido para este modelo: {raw_parser!r}.")
     for key in ("size_gib", "projection_gib", "download_gib"):
         raw_value = params.get(key)
         if raw_value in (None, ""):
@@ -2737,7 +2863,7 @@ def validate_bootstrap_params(params):
         raise RuntimeError("El token HF no se envia en PARAMS; usa el archivo temporal de la VM.")
     token_file = params.get("hf_token_file")
     if token_file not in (None, ""):
-        if not isinstance(token_file, str) or token_file != str(HF_TOKEN_FILE):
+        if not _valid_hf_token_path(token_file):
             raise RuntimeError("Ruta de token HF no permitida.")
     return params
 
@@ -3362,7 +3488,7 @@ def action_bootstrap(params):
         env["VLLM_API_KEY"] = api_key
         cmd = serve_command(backend, model_path, alias, port, api_key, context,
                             output=output, architecture=cfg.get("architecture", ""),
-                            model_type=str(params.get("model_type") or ""),
+                            model_type=str(cfg.get("model_type", "")),
                             repo=str(params.get("repo") or ""),
                             reasoning_parser=str(params.get("reasoning_parser") or ""),
                             sampling=sampling)
@@ -3411,7 +3537,7 @@ def action_bootstrap(params):
     tools_supported = True
     if backend == "vllm":
         tools_supported = bool(tool_call_parser_for(
-            cfg.get("architecture", ""), str(params.get("model_type") or ""),
+            cfg.get("architecture", ""), str(cfg.get("model_type", "")),
             str(params.get("repo") or "")))
     try:
         pid_identity = process_identity(proc.pid)
@@ -3905,19 +4031,6 @@ def action_stop(params):
     return {"action": "stop", "stopped": True}
 
 
-def action_cleanup_hf_token(params):
-    """Borra el archivo temporal del token si el `up` aborto antes del bootstrap."""
-    removed = False
-    try:
-        if HF_TOKEN_FILE.exists() and not HF_TOKEN_FILE.is_symlink():
-            HF_TOKEN_FILE.unlink()
-            removed = True
-    except OSError as exc:
-        return {"action": "cleanup_hf_token", "removed": False,
-                "error": redact(str(exc))}
-    return {"action": "cleanup_hf_token", "removed": removed}
-
-
 # ---------------------------------------------------------------------------
 # Entrada
 # ---------------------------------------------------------------------------
@@ -3942,8 +4055,12 @@ def main():
         elif action == "stop":
             with action_lock():
                 result = action_stop(params)
+        elif action == "secure_hf_token":
+            with action_lock():
+                result = action_secure_hf_token(params)
         elif action == "cleanup_hf_token":
-            result = action_cleanup_hf_token(params)
+            with action_lock():
+                result = action_cleanup_hf_token(params)
         else:
             raise RuntimeError(f"Accion remota desconocida: {action!r}")
         if nonce:
@@ -3957,9 +4074,10 @@ def main():
         # No relanzamos como SystemExit: en Jupyter/IPython eso ensucia la
         # salida con un traceback de ultratb. El orquestador detecta ok=false.
         log("ERROR: " + message.replace("\n", "\n[colab-t3] "))
-        if action == "bootstrap" and params.get("hf_token_file") == str(HF_TOKEN_FILE):
+        token_path = params.get("hf_token_file")
+        if action == "bootstrap" and _valid_hf_token_path(token_path):
             try:
-                HF_TOKEN_FILE.unlink(missing_ok=True)
+                Path(token_path).unlink(missing_ok=True)
             except OSError:
                 pass
         payload = {"action": action, "error": redact(message)}

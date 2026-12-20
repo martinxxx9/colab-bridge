@@ -4,6 +4,8 @@ import importlib.util
 import io
 import json
 import os
+import re
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -121,6 +123,23 @@ class ContextSamplingSmokeTests(unittest.TestCase):
         self.assertEqual(profile("org/decoder", "decoder", "General",
                                  "Qwen3ForCausalLM", "qwen3"),
                          {"temperature": 0.6, "top_p": 0.95, "top_k": 20})
+        # M5: limite documentado del catalogo GGUF sin arquitectura: solo
+        # coinciden tokens exactos de familia, nunca substrings.
+        default = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
+        for repo, name in (
+                ("org/notqwen3-coder", "notqwen3-coder"),
+                ("org/qwen30-coder", "qwen30-coder"),
+                ("org/qwen3x-coder", "qwen3x-coder"),
+                ("org/not-cascade-30", "not-cascade-30"),
+                ("org/nemotronish", "nemotronish"),
+                ("org/llama-3.30", "llama-3.30")):
+            with self.subTest(repo=repo):
+                self.assertEqual(profile(repo, name, "General"), default)
+        self.assertEqual(profile("org/Qwen3.5-9B", "Qwen3.5 9B", "General"),
+                         {"temperature": 0.6, "top_p": 0.95, "top_k": 20})
+        self.assertEqual(profile("org/Nemotron-Labs-Cascade-3-30B",
+                                 "Nemotron Labs Cascade 3 30B", "General"),
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 0})
 
     def test_vision_smoke_accepts_phrases_but_rejects_wrong_or_negated(self):
         def check(answer):
@@ -130,11 +149,14 @@ class ContextSamplingSmokeTests(unittest.TestCase):
 
         for answer in ("Red", "The main color of the square is red.",
                        "It is red.", "Rojo oscuro", "This image shows a red square.",
-                       "The square is reddish."):
+                       "The square is reddish.", "It is not blue, it is red.",
+                       "No es azul, es rojo."):
             with self.subTest(answer=answer):
                 self.assertTrue(check(answer)[0], answer)
         for answer in ("Blue", "The main color is blue, not red.",
                        "The square is not red.", "No es rojo.",
+                       "It is not ruby.", "I cannot see the image, but it might be red.",
+                       "It might be red.", "Maybe red.",
                        "I cannot see the image.", "There is no red in the image.",
                        "Green and red.", ""):
             with self.subTest(answer=answer):
@@ -205,6 +227,16 @@ class ValidationExactnessTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.agent.action_bootstrap(params)
 
+    def test_missing_or_empty_port_is_normalized_before_expected_config(self):
+        for raw in (None, ""):
+            params = {k: v for k, v in self._valid().items() if k != "port"}
+            if raw is not None:
+                params["port"] = raw
+            self.agent.validate_bootstrap_params(params)
+            self.assertEqual(params["port"], 8090)
+            cfg = self.agent.expected_config(params, 4096)
+            self.assertEqual(cfg["port"], 8090)
+
 
 class ParserExactnessTests(unittest.TestCase):
     @classmethod
@@ -258,6 +290,83 @@ class ParserExactnessTests(unittest.TestCase):
                                    "org/DeepSeek-R1"), "")
         self.assertEqual(reasoning("vllm", "Gemma3ForCausalLM", "gemma3", "",
                                    "org/Qwen3-Thinking"), "")
+
+    def test_deepseek_r1_distills_qwen_llama_keep_reasoning_and_drop_tools(self):
+        parser = self.agent.tool_call_parser_for
+        reasoning = self.agent.reasoning_parser_for
+        for arch, kind, repo in (
+                ("Qwen2ForCausalLM", "qwen2", "org/DeepSeek-R1-Distill-Qwen-32B"),
+                ("LlamaForCausalLM", "llama", "org/DeepSeek-R1-Distill-Llama-70B"),
+                ("LlamaForCausalLM", "llama", "org/DeepSeek-R1-Distill-Llama-8B")):
+            with self.subTest(repo=repo):
+                self.assertEqual(reasoning("vllm", arch, kind, "", repo), "deepseek_r1")
+                self.assertEqual(parser(arch, kind, repo), "")
+        self.assertEqual(models._reasoning_profile(
+            "org/DeepSeek-R1-Distill-Qwen-32B", "DeepSeek-R1-Distill-Qwen-32B",
+            "General", "Qwen2ForCausalLM", "qwen2", "vllm"),
+            (True, "deepseek_r1"))
+        self.assertEqual(models._reasoning_profile(
+            "org/DeepSeek-R1-Distill-Llama-8B", "DeepSeek-R1-Distill-Llama-8B",
+            "General", "LlamaForCausalLM", "llama", "vllm"),
+            (True, "deepseek_r1"))
+
+    def test_model_reasoning_profile_rejects_repo_substring_parsers(self):
+        profile = models._reasoning_profile
+        for repo, name, arch, kind in (
+                ("org/Qwen3-Thinking", "Qwen3-Thinking",
+                 "Gemma3ForCausalLM", "gemma3"),
+                ("org/Qwen3.5-Thinking", "Qwen3.5-Thinking",
+                 "Qwen3_5ForCausalLM", "qwen3_5"),
+                ("org/qwen3-thinking", "qwen3-thinking",
+                 "NemotronHForCausalLM", "nemotron_h")):
+            with self.subTest(arch=arch):
+                reasoning, parser = profile(repo, name, "General", arch, kind, "vllm")
+                self.assertNotEqual(parser, "qwen3")
+        self.assertEqual(profile("org/Qwen3-Thinking", "Qwen3-Thinking",
+                                 "General", "Gemma3ForCausalLM", "gemma3", "vllm"),
+                         (False, ""))
+        self.assertEqual(profile("org/Qwen3.5-Thinking", "Qwen3.5-Thinking",
+                                 "General", "Qwen3_5ForCausalLM", "qwen3_5", "vllm"),
+                         (True, ""))
+        self.assertEqual(profile("org/qwen3-thinking", "qwen3-thinking",
+                                 "General", "NemotronHForCausalLM", "nemotron_h",
+                                 "vllm"), (True, ""))
+        # M5: sin arquitectura/model_type solo cuentan tokens exactos de familia.
+        for repo in ("org/notqwen3-thinking", "org/qwen30-thinking",
+                     "org/notcascade3-thinking", "org/notdeepseek-r1"):
+            with self.subTest(repo=repo):
+                self.assertEqual(profile(repo, repo.split("/")[1], "General",
+                                         "", "", "llamacpp"), (False, ""))
+
+    def test_requested_reasoning_parser_must_match_model_family(self):
+        validate = self.agent.validate_bootstrap_params
+        base = {"format": "safetensors", "backend": "vllm", "repo": "org/Qwen3-Thinking",
+                "model_file": "a.safetensors", "model_files": ["a.safetensors"],
+                "mmproj_file": "", "alias": "m", "context": 4096, "output": 1024,
+                "port": 8090, "reasoning": True, "reasoning_parser": "qwen3",
+                "architecture": "Gemma3ForCausalLM", "model_type": "gemma3"}
+        with mock.patch.object(self.agent, "detect_gpu",
+                               side_effect=AssertionError("no gpu")), \
+                mock.patch.object(self.agent, "ensure_vllm",
+                                  side_effect=AssertionError("no instalar")):
+            with self.assertRaises(RuntimeError):
+                self.agent.action_bootstrap(base)
+        for arch, kind in (("", "qwen3_5"), ("NemotronHForCausalLM", "nemotron_h")):
+            with self.subTest(kind=kind), self.assertRaises(RuntimeError):
+                validate(dict(base, architecture=arch, model_type=kind))
+        with self.assertRaises(RuntimeError):
+            self.agent.reasoning_parser_for(
+                "vllm", "Gemma3ForCausalLM", "gemma3", "qwen3", "org/Qwen3-Thinking")
+        with self.assertRaises(RuntimeError):
+            self.agent.serve_command(
+                "vllm", "/m", "m", 8090, "k", 8192,
+                architecture="Qwen3_5ForCausalLM", model_type="qwen3_5",
+                repo="org/Qwen3.5-Thinking", reasoning_parser="qwen3")
+        cmd = self.agent.serve_command(
+            "vllm", "/m", "m", 8090, "k", 8192,
+            architecture="Qwen3ForCausalLM", model_type="qwen3",
+            repo="org/Qwen3-8B-Thinking", reasoning_parser="qwen3")
+        self.assertEqual(cmd[cmd.index("--reasoning-parser") + 1], "qwen3")
 
     def test_dead_backends_serve_command_does_not_announce_tools_without_parser(self):
         import backends
@@ -320,13 +429,15 @@ class GatedCliTests(unittest.TestCase):
         args = cli.build_parser().parse_args([
             "up", "--session", "s", "--no-configure", "--tunnel", "ssh",
             "--drive", "--needs-hf-token"])
+        remote_token = cli.REMOTE_HF_TOKEN_UPLOAD + "." + "a" * 32
         with mock.patch.object(cli, "load_state", return_value={}), \
                 mock.patch.object(cli, "ensure_colab_cli", return_value=Path("colab.exe")), \
                 mock.patch.object(cli, "get_sessions",
                                   return_value={"s": {"hardware": "A100"}}), \
                 mock.patch.object(cli, "ensure_ssh_identity", return_value=Path("key")), \
                 mock.patch.object(cli, "port_in_use", return_value=False), \
-                mock.patch.object(cli, "_upload_hf_token") as upload, \
+                mock.patch.object(cli, "_upload_hf_token",
+                                  return_value=remote_token) as upload, \
                 mock.patch.object(cli, "run_stream", return_value=(1, "")) as drive, \
                 mock.patch.object(cli, "run_remote",
                                   return_value=(0, "", {"ok": True, "removed": True})) as remote:
@@ -336,19 +447,28 @@ class GatedCliTests(unittest.TestCase):
         upload.assert_called_once()
         drive.assert_called_once()
         remote.assert_called_once()
-        self.assertEqual(remote.call_args.args[2], {"action": "cleanup_hf_token"})
+        self.assertEqual(remote.call_args.args[2],
+                         {"action": "cleanup_hf_token", "hf_token_file": remote_token})
 
-    def test_agent_cleanup_action_removes_only_token_file(self):
+    def test_agent_cleanup_action_removes_only_owned_token_file(self):
         agent = load_agent()
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        token = tmp / "token"
+        token = tmp / (".colab-t3-hf-token." + "b" * 32)
         token.write_text("hf_x\n", encoding="utf-8")
+        foreign = tmp / (".colab-t3-hf-token." + "c" * 32)
+        foreign.write_text("hf_foreign\n", encoding="utf-8")
         other = tmp / "keep"
         other.write_text("keep", encoding="utf-8")
-        with mock.patch.object(agent, "HF_TOKEN_FILE", token):
-            result = agent.action_cleanup_hf_token({})
-        self.assertTrue(result["removed"])
+        with mock.patch.object(agent, "HF_TOKEN_NAME_RE",
+                               re.compile(re.escape(str(token)))):
+            self.assertFalse(agent.action_cleanup_hf_token({})["removed"])
+            self.assertTrue(token.exists())
+            with self.assertRaises(RuntimeError):
+                agent.action_cleanup_hf_token({"hf_token_file": str(foreign)})
+            self.assertEqual(agent.action_cleanup_hf_token(
+                {"hf_token_file": str(token)})["removed"], True)
         self.assertFalse(token.exists())
+        self.assertTrue(foreign.exists())
         self.assertTrue(other.exists())
 
     def test_agent_token_file_requires_0600_on_posix(self):
@@ -371,9 +491,235 @@ class GatedCliTests(unittest.TestCase):
             self.assertFalse(good.exists())
 
 
+class ModelTypeFlowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent = load_agent()
+
+    def _search_model(self, repo, config):
+        data = {
+            "siblings": [
+                {"rfilename": "model.safetensors", "size": 8 * 2**30},
+                {"rfilename": "config.json", "size": 1000},
+                {"rfilename": "tokenizer.json", "size": 2000},
+            ],
+            "config": config,
+        }
+        with mock.patch.object(models, "hf_json", return_value=data), \
+                mock.patch.object(models, "hf_file_json", return_value={}):
+            return models.search(repo)[0]
+
+    def test_model_type_only_qwen3_and_llama_travel_through_cli_and_agent(self):
+        for model_type, repo, expected_parser in (
+                ("qwen3", "org/plain", "hermes"),
+                ("llama", "org/plain-Llama-3.1", "llama3_json")):
+            with self.subTest(model_type=model_type):
+                model = self._search_model(repo, {"model_type": model_type})
+                self.assertEqual(model.model_type, model_type)
+                self.assertEqual(model.backend, "vllm")
+                args = cli.build_parser().parse_args(model.args(8192, False))
+                self.assertEqual(args.model_type, model_type)
+                opts = cli.resolve_up_options(args, {})
+                self.assertEqual(opts["model_type"], model_type)
+                self.assertEqual(opts["backend"], "vllm")
+                state = cli._provisional_state(opts, {})
+                self.assertEqual(state["model_type"], model_type)
+                self.assertEqual(self.agent.tool_call_parser_for(
+                    model.architecture if model.architecture != model_type else "",
+                    model.model_type, model.repo), expected_parser)
+        self.assertEqual(models._reasoning_profile(
+            "org/plain", "plain", "General", "", "qwen3", "vllm"), (False, ""))
+        self.assertEqual(models._reasoning_profile(
+            "org/plain", "plain", "General", "", "llama", "vllm"), (False, ""))
+
+    def test_qwen35_and_cascade3_excluded_by_metadata_with_opaque_repo(self):
+        qwen35 = self._search_model("org/opaque", {"model_type": "qwen3_5"})
+        self.assertEqual(qwen35.model_type, "qwen3_5")
+        self.assertEqual(qwen35.reasoning_parser, "")
+        cascade = self._search_model(
+            "org/opaque", {"architectures": ["NemotronHForCausalLM"],
+                           "model_type": "nemotron_h"})
+        self.assertEqual(cascade.model_type, "nemotron_h")
+        self.assertEqual(cascade.reasoning_parser, "")
+        for arch, kind in ((qwen35.architecture, "qwen3_5"),
+                           ("NemotronHForCausalLM", "nemotron_h")):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.agent.tool_call_parser_for(arch, kind, "org/opaque"), "")
+                self.assertEqual(self.agent.reasoning_parser_for(
+                    "vllm", arch, kind, "", "org/opaque"), "")
+        self.assertEqual(self.agent.reasoning_parser_for(
+            "vllm", "", "qwen3_5", "", "org/Qwen3.5-Thinking"), "")
+        self.assertEqual(self.agent.reasoning_parser_for(
+            "vllm", "NemotronHForCausalLM", "nemotron_h", "",
+            "org/qwen3-thinking"), "")
+
+    def test_expected_config_hash_and_validation_include_model_type(self):
+        base = {"format": "safetensors", "backend": "vllm", "repo": "org/model",
+                "model_file": "a.safetensors", "model_files": ["a.safetensors"],
+                "mmproj_file": "", "alias": "m", "context": 4096, "output": 1024,
+                "port": 8090, "llama_tag": "b13489", "architecture": ""}
+        self.agent.validate_bootstrap_params(dict(base, model_type="qwen3"))
+        with self.assertRaises(RuntimeError):
+            self.agent.validate_bootstrap_params(dict(base, model_type="../qwen3"))
+        cfg = self.agent.expected_config(dict(base, model_type="qwen3"), 4096)
+        without = self.agent.expected_config(base, 4096)
+        self.assertEqual(cfg["model_type"], "qwen3")
+        self.assertNotIn("model_type", without)  # compatibilidad con estados viejos
+        self.assertNotEqual(self.agent.config_hash(cfg), self.agent.config_hash(without))
+        cmd = self.agent.serve_command(
+            "vllm", "/m", "m", 8090, "k", 4096, architecture="",
+            model_type="qwen3", repo="org/plain")
+        self.assertIn("--tool-call-parser", cmd)
+        self.assertEqual(cmd[cmd.index("--tool-call-parser") + 1], "hermes")
+
+    def test_gemma_profile_never_emits_qwen3_parser_in_model_args(self):
+        for repo, config in (
+                ("org/Qwen3-Thinking",
+                 {"architectures": ["Gemma3ForCausalLM"], "model_type": "gemma3"}),
+                ("org/Qwen3.5-Thinking", {"model_type": "qwen3_5"}),
+                ("org/qwen3-thinking",
+                 {"architectures": ["NemotronHForCausalLM"], "model_type": "nemotron_h"})):
+            with self.subTest(repo=repo):
+                model = self._search_model(repo, config)
+                self.assertNotEqual(model.reasoning_parser, "qwen3")
+                args = model.args(8192, False)
+                self.assertNotIn("qwen3", args)
+                if model.backend:
+                    parsed = cli.build_parser().parse_args(args)
+                    self.assertNotEqual(getattr(parsed, "reasoning_parser", None), "qwen3")
+
+
+class TokenSecurityFlowTests(unittest.TestCase):
+    def test_upload_hf_token_uses_unique_path_and_secures_before_return(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        captured = {}
+        def fake_capture(cmd, **kwargs):
+            captured["cmd"] = [str(c) for c in cmd]
+            local = Path(captured["cmd"][captured["cmd"].index("upload") + 3])
+            captured["local"] = local
+            captured["content"] = local.read_text(encoding="utf-8")
+            captured["env"] = kwargs.get("env") or {}
+            return mock.Mock(returncode=0)
+        with mock.patch.object(cli, "run_capture", side_effect=fake_capture), \
+                mock.patch.object(cli, "_secure_remote_hf_token",
+                                  return_value=True) as secure:
+            path = cli._upload_hf_token(Path("colab.exe"), "sess", "hf_upload_secret_123")
+        self.assertRegex(path, r"^/content/\.colab-t3-hf-token\.[0-9a-f]{32}$")
+        self.assertNotEqual(path, cli.REMOTE_HF_TOKEN_FILE)
+        self.assertEqual(captured["cmd"][-1], path)
+        self.assertEqual(captured["content"], "hf_upload_secret_123\n")
+        self.assertNotIn("hf_upload_secret_123", " ".join(captured["cmd"]))
+        self.assertNotIn("hf_upload_secret_123", path)
+        self.assertNotIn("HF_TOKEN", captured["env"])
+        self.assertFalse(captured["local"].exists())
+        secure.assert_called_once_with(Path("colab.exe"), "sess", path)
+
+    def test_partial_upload_failure_cleans_only_unique_path(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        for mode in ("rc", "timeout"):
+            with self.subTest(mode=mode):
+                seen = {}
+                def fake_capture(cmd, **kwargs):
+                    seen["dest"] = str(cmd[-1])
+                    seen["local"] = Path(cmd[cmd.index("upload") + 3])
+                    if mode == "timeout":
+                        raise __import__("subprocess").TimeoutExpired("colab", 60)
+                    return mock.Mock(returncode=1)
+                with mock.patch.object(cli, "run_capture", side_effect=fake_capture), \
+                        mock.patch.object(cli, "_secure_remote_hf_token",
+                                          return_value=True) as secure, \
+                        mock.patch.object(cli, "_cleanup_remote_hf_token",
+                                          return_value=True) as cleanup:
+                    with self.assertRaises(cli.ToolError):
+                        cli._upload_hf_token(Path("colab.exe"), "sess", "hf_secret_123")
+                self.assertRegex(seen["dest"],
+                                 r"^/content/\.colab-t3-hf-token\.[0-9a-f]{32}$")
+                self.assertNotEqual(seen["dest"], cli.REMOTE_HF_TOKEN_FILE)
+                secure.assert_not_called()
+                cleanup.assert_called_once_with(
+                    Path("colab.exe"), "sess", seen["dest"])
+                self.assertFalse(seen["local"].exists())
+
+    def test_secure_failure_cleans_unique_path_and_blocks_bootstrap(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        seen = {}
+        def fake_capture(cmd, **kwargs):
+            seen["dest"] = str(cmd[-1])
+            return mock.Mock(returncode=0)
+        with mock.patch.object(cli, "run_capture", side_effect=fake_capture), \
+                mock.patch.object(cli, "_secure_remote_hf_token", return_value=False), \
+                mock.patch.object(cli, "_cleanup_remote_hf_token",
+                                  return_value=True) as cleanup:
+            with self.assertRaises(cli.ToolError) as caught:
+                cli._upload_hf_token(Path("colab.exe"), "sess", "hf_secret_123")
+        self.assertIn("0600", str(caught.exception))
+        cleanup.assert_called_once_with(Path("colab.exe"), "sess", seen["dest"])
+
+    @unittest.skipIf(os.name == "nt", "permisos POSIX")
+    def test_action_secure_hf_token_simulates_uploader_umask_and_consume_succeeds(self):
+        agent = load_agent()
+        self.addCleanup(agent.set_hf_download_token, "")
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = tmp / (".colab-t3-hf-token." + "d" * 32)
+        old_umask = os.umask(0o022)
+        try:
+            path.write_text("hf_file_secret\n", encoding="utf-8")
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+        with mock.patch.object(agent, "HF_TOKEN_NAME_RE",
+                               re.compile(re.escape(str(path)))):
+            self.assertTrue(agent.action_secure_hf_token(
+                {"hf_token_file": str(path)})["secured"])
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            with mock.patch.dict(os.environ, {
+                    "HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""}):
+                self.assertEqual(agent._consume_hf_token_file(path), "hf_file_secret")
+        self.assertFalse(path.exists())
+
+    def test_action_secure_rejects_fixed_or_foreign_paths(self):
+        agent = load_agent()
+        for bad in (str(agent.HF_TOKEN_FILE), "/content/other",
+                    "/content/.colab-t3-hf-token.XYZ"):
+            with self.subTest(path=bad), self.assertRaises(RuntimeError):
+                agent.action_secure_hf_token({"hf_token_file": bad})
+
+    def test_secure_and_cleanup_actions_run_under_action_lock(self):
+        agent = load_agent()
+        events = []
+        @contextlib.contextmanager
+        def fake_lock():
+            events.append("enter")
+            yield
+            events.append("exit")
+        for action, func in (("secure_hf_token", "action_secure_hf_token"),
+                             ("cleanup_hf_token", "action_cleanup_hf_token")):
+            with self.subTest(action=action):
+                events.clear()
+                agent.PARAMS = {"action": action}
+                with mock.patch.object(agent, "action_lock", side_effect=fake_lock) as lock, \
+                        mock.patch.object(agent, func,
+                                          return_value={"action": action, "ok": True}) as fn, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    agent.main()
+                self.assertEqual(lock.call_count, 1)
+                self.assertEqual(events, ["enter", "exit"])
+                fn.assert_called_once()
+        self.addCleanup(lambda: agent.__dict__.pop("PARAMS", None))
+
+
 class UpStateTests(unittest.TestCase):
     def _run_up(self, smoke_side_effect, bootstrap_extra=None, args_extra=(),
-                failure=None):
+                failure=None, parse_args=None):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
         env.start()
@@ -383,14 +729,23 @@ class UpStateTests(unittest.TestCase):
                      "alias": cli.DEFAULT_ALIAS, "served_model_id": cli.DEFAULT_ALIAS,
                      "port": 8090, "api_key": "k", "instance_id": "i", "config_hash": "h"}
         bootstrap.update(bootstrap_extra or {})
-        args = cli.build_parser().parse_args([
-            "up", "--session", "s", "--no-configure", "--tunnel", "ssh", *args_extra])
+        args = (parse_args if parse_args is not None else cli.build_parser().parse_args([
+            "up", "--session", "s", "--no-configure", "--tunnel", "ssh", *args_extra]))
+        self.remote_calls = []
+        def fake_remote(_agent, _session, params, *a, **k):
+            self.remote_calls.append(dict(params))
+            result = dict(bootstrap)
+            if params.get("alias"):
+                result["alias"] = params["alias"]
+                result["served_model_id"] = params["alias"]
+            return (0, "", result)
         patches = [
             mock.patch.object(cli, "ensure_colab_cli", return_value=Path("colab.exe")),
-            mock.patch.object(cli, "get_sessions", return_value={"s": {"hardware": "A100"}}),
+            mock.patch.object(cli, "get_sessions", return_value={
+                "s": {"hardware": "A100"}, cli.DEFAULT_SESSION: {"hardware": "A100"}}),
             mock.patch.object(cli, "ensure_ssh_identity", return_value=Path("key")),
             mock.patch.object(cli, "port_in_use", return_value=False),
-            mock.patch.object(cli, "run_remote", return_value=(0, "", bootstrap)),
+            mock.patch.object(cli, "run_remote", side_effect=fake_remote),
             mock.patch.object(cli, "open_ssh_tunnel",
                               return_value=("http://127.0.0.1:18080/v1", 123)),
             mock.patch.object(cli, "check_endpoint",
@@ -398,6 +753,7 @@ class UpStateTests(unittest.TestCase):
                                             "models_status": 200,
                                             "models": [cli.DEFAULT_ALIAS], "detail": ""}),
             mock.patch.object(cli, "smoke_chat", side_effect=smoke_side_effect),
+            mock.patch.object(cli, "test_tools", return_value=True),
         ]
         if failure is not None:
             patches.append(mock.patch.object(cli, failure[0],
@@ -409,6 +765,37 @@ class UpStateTests(unittest.TestCase):
         state = json.loads(cli.state_path().read_text(encoding="utf-8"))
         self.last_tmp = tmp
         return state
+
+
+    def test_model_type_only_safetensors_reaches_params_state_and_expected_config(self):
+        data = {
+            "siblings": [
+                {"rfilename": "model.safetensors", "size": 8 * 2**30},
+                {"rfilename": "config.json", "size": 1000},
+                {"rfilename": "tokenizer.json", "size": 2000},
+            ],
+            "config": {"model_type": "qwen3"},
+        }
+        with mock.patch.object(models, "hf_json", return_value=data), \
+                mock.patch.object(models, "hf_file_json", return_value={}):
+            model = models.search("org/plain")[0]
+        cfg = Path(self.enterContext(tempfile.TemporaryDirectory())) / "opencode.jsonc"
+        cfg.write_text("{}", encoding="utf-8")
+        args = cli.build_parser().parse_args(
+            model.args(8192, False) + ["--opencode-config", str(cfg), "--no-configure"])
+        state = self._run_up(lambda *a, **_k: (True, "0.2s"), parse_args=args)
+        params = self.remote_calls[0]
+        self.assertEqual(params["model_type"], "qwen3")
+        self.assertEqual(state["model_type"], "qwen3")
+        agent = load_agent()
+        agent.validate_bootstrap_params(dict(params))
+        cfg = agent.expected_config(dict(params), 4096)
+        self.assertEqual(cfg["model_type"], "qwen3")
+        cmd = agent.serve_command(
+            "vllm", "/m", "m", 8090, "k", 4096,
+            architecture=cfg.get("architecture", ""),
+            model_type=cfg["model_type"], repo=params["repo"])
+        self.assertEqual(cmd[cmd.index("--tool-call-parser") + 1], "hermes")
 
 
 if __name__ == "__main__":

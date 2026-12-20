@@ -226,16 +226,20 @@ def _local_hf_token():
 
 
 def _upload_hf_token(colab, session, token):
-    """Sube el token como archivo 0600 temporal via `colab upload` y lo borra.
+    """Sube el token a un archivo unico temporal, fija 0600 remoto y lo borra local.
 
     El contenido no va en argv, PARAMS, codigo ejecutado ni historial del CLI.
+    Devuelve la ruta remota unica para el bootstrap y la limpieza posterior.
     """
     token = str(token or "").strip()
     if not token or len(token) > 512 or any(ch.isspace() or ord(ch) < 32 for ch in token):
         raise ToolError("Token de Hugging Face no valido.")
+    owner = secrets.token_hex(16)
+    remote_path = f"{REMOTE_HF_TOKEN_UPLOAD}.{owner}"
     tmp_dir = state_dir() / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix="hf-token-", suffix=".txt", dir=str(tmp_dir))
+    upload_started = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(token + "\n")
@@ -243,11 +247,25 @@ def _upload_hf_token(colab, session, token):
             os.chmod(tmp_name, 0o600)
         except OSError:
             pass
-        res = run_capture(
-            colab_command(colab, "upload", "-s", session, tmp_name, REMOTE_HF_TOKEN_UPLOAD),
-            timeout=60, env=colab_env())
+        upload_started = True
+        try:
+            res = run_capture(
+                colab_command(colab, "upload", "-s", session, tmp_name, remote_path),
+                timeout=60, env=colab_env())
+        except subprocess.TimeoutExpired as exc:
+            raise ToolError("Tiempo agotado enviando el token HF a la VM.") from exc
         if res.returncode != 0:
             raise ToolError("No se pudo enviar el token HF a la VM para la descarga gated.")
+        if not _secure_remote_hf_token(colab, session, remote_path):
+            raise ToolError("No se pudieron fijar permisos 0600 al token HF en la VM.")
+        return remote_path
+    except BaseException:
+        if upload_started:
+            try:
+                _cleanup_remote_hf_token(colab, session, remote_path)
+            except Exception:
+                pass
+        raise
     finally:
         try:
             os.unlink(tmp_name)
@@ -797,7 +815,7 @@ _STATE_STR_KEYS = {
     "session", "repo", "quant", "model_file", "mmproj_file", "alias",
     "provider", "display_name", "gpu", "max_wait", "tunnel_pref", "tunnel_mode",
     "llama_tag", "opencode_config", "api_key", "identity", "backend", "format",
-    "architecture", "resolved_model_id", "client", "updated_at", "gpu_name",
+    "architecture", "model_type", "resolved_model_id", "client", "updated_at", "gpu_name",
     "driver", "credential", "gpu_grabbed",
 }
 
@@ -1978,18 +1996,32 @@ def smoke_vision(base_url, api_key, model_id, timeout=600, backend="llamacpp"):
         "violeta", "rosa", "rosado", "rosada", "marrón", "marron", "gris",
         "negro", "negra", "blanco", "blanca", "celeste", "dorado", "plateado",
     })
-    # Acepta frases ("The main color is red") pero no una negacion ni otro color
-    # mencionado antes; nunca convierte un fallo real en OK.
+    all_colors = red_words | other_colors
+    # Rechaza respuestas que admiten que no ven la imagen o que adivinan.
     if re.search(
-            r"\b(?:not|no|nunca|never|non|isn['’]?t|aren['’]?t|doesn['’]?t|"
-            r"don['’]?t|cannot|can['’]?t)\b(?:\s+\w+){0,3}\s+"
-            r"(?:red|reddish|rojo|roja|rojos|rojas|vermello|vermella|crimson|scarlet)\b",
+            r"\b(?:cannot|can['’]?t|unable|no puedo|no veo|not sure|unsure|"
+            r"no estoy seguro|might be|may be|maybe|perhaps|possibly|"
+            r"probablemente|quizas|quizás|tal vez|puede que|creo que|i think)\b",
             text):
-        return False, f"vision: la respuesta niega el color rojo ({content.strip()[:80]!r})"
-    words = re.findall(r"[a-záéíóúüñ]+", text)
-    first_color = next((word for word in words
-                        if word in red_words or word in other_colors), "")
+        return False, f"vision: la respuesta no es una observacion directa ({content.strip()[:80]!r})"
+    negated_before = re.compile(
+        r"(?:^|[^a-záéíóúüñ])(?:not|no|nunca|never|non|isn['’]?t|aren['’]?t|"
+        r"doesn['’]?t|don['’]?t|cannot|can['’]?t)\s+(?:\w+\s+){0,3}$")
+    first_color = ""
+    first_negated = ""
+    for match in re.finditer(r"[a-záéíóúüñ]+", text):
+        word = match.group(0)
+        if word not in all_colors:
+            continue
+        if negated_before.search(text[:match.start()]):
+            if word in red_words and not first_negated:
+                first_negated = word
+            continue
+        first_color = word
+        break
     if first_color not in red_words:
+        if first_negated:
+            return False, f"vision: la respuesta niega el color rojo ({content.strip()[:80]!r})"
         return False, f"vision: la respuesta no identifica el color rojo ({content.strip()[:80]!r})"
     return True, "vision OK"
 
@@ -2920,6 +2952,9 @@ def resolve_up_options(args, previous):
     else:
         model_files = base_files
     architecture = getattr(args, "architecture", None) or bval("architecture")
+    model_type = getattr(args, "model_type", None) or bval("model_type") or ""
+    if model_type and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(model_type)):
+        raise ToolError(f"--model-type no valido: {model_type!r}")
     fmt = getattr(args, "format", None) or bval("format") or (
         "safetensors" if model_files and any(not f.lower().endswith(".gguf") for f in model_files)
         else "gguf")
@@ -2930,7 +2965,8 @@ def resolve_up_options(args, previous):
     backend = getattr(args, "backend", None) or bval("backend") or "auto"
     if backend == "auto":
         if backends is not None:
-            backend, reason = backends.choose_backend(fmt, architecture, "", model_files, repo)
+            backend, reason = backends.choose_backend(
+                fmt, architecture, model_type, model_files, repo)
         else:
             backend = "llamacpp" if fmt == "gguf" else ""
         if not backend:
@@ -3179,6 +3215,7 @@ def resolve_up_options(args, previous):
         "backend": backend,
         "format": fmt,
         "architecture": architecture,
+        "model_type": model_type,
         "model_files": model_files,
         "model_sizes": model_sizes,
         "model_hashes": model_hashes,
@@ -3231,6 +3268,7 @@ def _provisional_state(opts, previous):
         "backend": opts.get("backend", "llamacpp"),
         "format": opts.get("format", "gguf"),
         "architecture": opts.get("architecture", ""),
+        "model_type": opts.get("model_type", ""),
         "model_files": opts.get("model_files", []),
         "model_sizes": opts.get("model_sizes", []),
         "model_hashes": opts.get("model_hashes", []),
@@ -3576,11 +3614,14 @@ def _cmd_up_locked(args):
         return 0
 
     token_uploaded = False
+    token_path = ""
     bootstrap_succeeded = False
     try:
         if needs_hf_token and hf_token:
             step("Enviando el token de Hugging Face a la VM para la descarga...")
-            _upload_hf_token(colab, session, hf_token)
+            uploaded_path = _upload_hf_token(colab, session, hf_token)
+            token_path = (uploaded_path if isinstance(uploaded_path, str) and uploaded_path
+                          else REMOTE_HF_TOKEN_FILE)
             token_uploaded = True
 
         # Si cambiamos de sesion, no dejar una credencial huerfana en el llavero.
@@ -3685,6 +3726,7 @@ def _cmd_up_locked(args):
             "backend": opts.get("backend", "llamacpp"),
             "format": opts.get("format", "gguf"),
             "architecture": opts.get("architecture", ""),
+            "model_type": opts.get("model_type", ""),
             "model_files": opts.get("model_files", []),
             "model_sizes": opts.get("model_sizes", []),
             "model_hashes": opts.get("model_hashes", []),
@@ -3707,8 +3749,8 @@ def _cmd_up_locked(args):
                 and not rotate_key and not opts.get("restart")):
             params["_expected_instance_id"] = previous.get("remote_instance_id")
         if needs_hf_token:
-            # El token se subio antes como archivo temporal; solo pasamos su ruta.
-            params["hf_token_file"] = REMOTE_HF_TOKEN_FILE
+            # El token se subio antes como archivo temporal unico; solo pasamos su ruta.
+            params["hf_token_file"] = token_path or REMOTE_HF_TOKEN_FILE
         emit("")
         motor = {"llamacpp": "llama.cpp + modelo GGUF",
                  "vllm": "vLLM + modelo Safetensors",
@@ -3721,7 +3763,7 @@ def _cmd_up_locked(args):
     finally:
         if token_uploaded and not bootstrap_succeeded:
             try:
-                if not _cleanup_remote_hf_token(colab, session):
+                if not _cleanup_remote_hf_token(colab, session, token_path):
                     warn("No se pudo confirmar el borrado del token HF temporal en la VM.")
             except Exception as exc:
                 warn(f"No se pudo borrar el token HF temporal en la VM: {exc}")
@@ -4326,10 +4368,22 @@ def _catalog_context_limit(repo, model_file, quant):
         return 0
 
 
-def _cleanup_remote_hf_token(colab, session):
-    """Pide al agente borrar el archivo temporal del token si no hubo bootstrap."""
+def _secure_remote_hf_token(colab, session, token_path):
     rc, out, res = run_remote(
-        REMOTE_AGENT, session, {"action": "cleanup_hf_token"},
+        REMOTE_AGENT, session,
+        {"action": "secure_hf_token", "hf_token_file": token_path},
+        colab, timeout=60, echo=False)
+    return (isinstance(res, dict) and res.get("ok") is True
+            and res.get("secured") is True and not res.get("error"))
+
+
+def _cleanup_remote_hf_token(colab, session, token_path=""):
+    """Pide al agente borrar solo el archivo temporal unico de este `up`."""
+    params = {"action": "cleanup_hf_token"}
+    if token_path:
+        params["hf_token_file"] = token_path
+    rc, out, res = run_remote(
+        REMOTE_AGENT, session, params,
         colab, timeout=60, echo=False)
     return isinstance(res, dict) and res.get("ok") and not res.get("error")
 
@@ -4351,6 +4405,8 @@ def add_up_arguments(parser):
                         help="Formato del modelo (por defecto gguf; safetensors si --model-files no es GGUF).")
     parser.add_argument("--architecture", default=None,
                         help="Arquitectura declarada en config.json (modelos Safetensors).")
+    parser.add_argument("--model-type", dest="model_type", default=None,
+                        help="model_type de config.json o metadatos GGUF (p. ej. qwen3, llama).")
     parser.add_argument("--model-files", default=None,
                         help="Shards GGUF o archivos Safetensors/configuracion, separados por comas.")
     parser.add_argument("--model-sizes", default=None,
