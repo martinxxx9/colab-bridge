@@ -20,6 +20,9 @@ ambas copias coinciden.
 """
 from dataclasses import dataclass
 
+# Presupuesto unico de VRAM para estimaciones (vLLM se lanza con 0.92 real).
+MEMORY_UTILIZATION = 0.92
+
 # --- Fork oficial de vLLM de Mistral (NemoChonk / Mistral 5) -----------------
 MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
 # Commit de la wheel precompilada fijado por Mistral para Hopper. El clon se
@@ -196,13 +199,11 @@ def compatibility(backend_id, gpu_name="", vram_gib=0, compute_capability=None,
         return "incompatible", "vram"
     if vram and size_gib:
         needed = estimate_memory_gib(size_gib, kv_kib, context, backend_id)
-        if needed > vram:
+        if needed > vram * MEMORY_UTILIZATION:
             # Cabe bajando contexto si los pesos + runtime ya caben.
             floor = estimate_memory_gib(size_gib, kv_kib, 4096, backend_id)
-            return ("limited", "reduce-context") if floor <= vram else ("incompatible", "vram")
-        if needed > vram * .92:
-            return "limited", "tight-vram"
-    return "compatible", ""
+            return ("limited", "reduce-context") if floor <= vram * MEMORY_UTILIZATION else ("incompatible", "vram")
+        return "compatible", ""
 
 
 def choose_backend(format, architecture="", model_type="", files=(), repo=""):

@@ -473,7 +473,8 @@ class ContextAndKvAuditTests(unittest.TestCase):
             "--model-file", "otro-archivo-Q8_0.gguf", "--no-mmproj"])
         opts = cli.resolve_up_options(args, {})
         self.assertEqual(opts["context_limit"], 262144)
-        self.assertEqual(opts["kv_kib"], 128)
+        self.assertEqual(opts["kv_kib"], models.UNKNOWN_KV_KIB)
+        self.assertFalse(opts["kv_known"])
         self.assertEqual(opts["size_gib"], 0.0)
         self.assertEqual(opts["projection_gib"], 0.0)
 
@@ -483,7 +484,8 @@ class ContextAndKvAuditTests(unittest.TestCase):
         previous = {"session": cli.DEFAULT_SESSION, "repo": "org/viejo",
                     "kv_kib": 999, "size_gib": 12.0, "projection_gib": 0.5}
         opts = cli.resolve_up_options(args, previous)
-        self.assertEqual(opts["kv_kib"], 128)
+        self.assertEqual(opts["kv_kib"], models.UNKNOWN_KV_KIB)
+        self.assertFalse(opts["kv_known"])
         self.assertEqual(opts["size_gib"], 0.0)
         self.assertEqual(opts["projection_gib"], 0.0)
         same_args = cli.build_parser().parse_args([

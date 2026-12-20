@@ -248,14 +248,13 @@ class Model:
         state, reason = backends.compatibility(self.backend, gpu_name, vram_gib,
                                                compute_capability, self.size, self.kv, context)
         vram = float(vram_gib or 0)
+        budget = vram * MEMORY_UTILIZATION
         if (self.backend and vision and (self.projection or self.vision) and vram
                 and state != "incompatible"):
             needed = self.memory(context, True)
-            if needed > vram:
+            if needed > budget:
                 floor = self.memory(4096, True)
-                return ("limited", "reduce-context") if floor <= vram else ("incompatible", "vram")
-            if needed > vram * .92:
-                return "limited", "tight-vram"
+                return ("limited", "reduce-context") if floor <= budget else ("incompatible", "vram")
         return state, reason
 
     def args(self, context, vision):

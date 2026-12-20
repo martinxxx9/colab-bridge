@@ -51,6 +51,9 @@ except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None  # type: ignore[assignment]
 
 VERSION = "1.5.5"
+# Si no se conoce la KV real del modelo (p. ej. GGUF externo sin metadatos),
+# margen conservador en KiB/token, alineado con models.UNKNOWN_KV_KIB.
+UNKNOWN_KV_KIB = 512
 TOOL_DIR = Path(__file__).resolve().parent
 REMOTE_AGENT = TOOL_DIR / "remote" / "agent.py"
 
@@ -790,7 +793,7 @@ _STATE_INT_KEYS = {
 _STATE_FLOAT_KEYS = {"download_gib", "model_size_gb", "size_gib", "projection_gib"}
 _STATE_BOOL_KEYS = {
     "high_mem", "secure", "active", "vision", "configured", "tools_ok",
-    "chat_ok", "tools_supported",
+    "chat_ok", "tools_supported", "kv_known",
 }
 _STATE_STR_KEYS = {
     "session", "repo", "quant", "model_file", "mmproj_file", "alias",
@@ -3081,14 +3084,22 @@ def resolve_up_options(args, previous):
     if raw_kv is None:
         if catalog_model is not None and catalog_model.kv > 0:
             kv_kib = int(catalog_model.kv)
-        elif repo == base.get("repo"):
-            kv_kib = _state_int(base.get("kv_kib"), 128) or 128
+            kv_known = bool(getattr(catalog_model, "kv_known", True))
+        elif repo == base.get("repo") and _state_int(base.get("kv_kib"), None):
+            kv_kib = _state_int(base.get("kv_kib"), UNKNOWN_KV_KIB) or UNKNOWN_KV_KIB
+            if kv_kib <= 0:
+                kv_kib = UNKNOWN_KV_KIB
+            kv_known = base.get("kv_known") if isinstance(base.get("kv_known"), bool) else True
         else:
-            kv_kib = 128
+            kv_kib = UNKNOWN_KV_KIB
+            kv_known = False
     else:
         kv_kib = _state_int(raw_kv, None)
         if kv_kib is None or kv_kib <= 0:
-            kv_kib = 128
+            kv_kib = UNKNOWN_KV_KIB
+            kv_known = False
+        else:
+            kv_known = True
     raw_size = getattr(args, "size_gib", None)
     if raw_size is None:
         if catalog_model is not None:
@@ -3149,6 +3160,7 @@ def resolve_up_options(args, previous):
         "model_sizes": model_sizes,
         "model_hashes": model_hashes,
         "kv_kib": kv_kib,
+        "kv_known": kv_known,
         "kv_full_kib": sliding["kv_full_kib"],
         "kv_sliding_kib": sliding["kv_sliding_kib"],
         "kv_window": sliding["kv_window"],
@@ -3199,7 +3211,8 @@ def _provisional_state(opts, previous):
         "model_files": opts.get("model_files", []),
         "model_sizes": opts.get("model_sizes", []),
         "model_hashes": opts.get("model_hashes", []),
-        "kv_kib": opts.get("kv_kib", 128),
+        "kv_kib": opts.get("kv_kib", UNKNOWN_KV_KIB),
+        "kv_known": opts.get("kv_known", False),
         "kv_full_kib": opts.get("kv_full_kib", 0),
         "kv_sliding_kib": opts.get("kv_sliding_kib", 0),
         "kv_window": opts.get("kv_window", 0),
@@ -3642,7 +3655,8 @@ def _cmd_up_locked(args):
         "model_files": opts.get("model_files", []),
         "model_sizes": opts.get("model_sizes", []),
         "model_hashes": opts.get("model_hashes", []),
-        "kv_kib": opts.get("kv_kib", 128),
+        "kv_kib": opts.get("kv_kib", UNKNOWN_KV_KIB),
+        "kv_known": opts.get("kv_known", False),
         "kv_full_kib": opts.get("kv_full_kib", 0),
         "kv_sliding_kib": opts.get("kv_sliding_kib", 0),
         "kv_window": opts.get("kv_window", 0),

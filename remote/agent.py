@@ -57,6 +57,7 @@ CLOUDFLARED_READY_TIMEOUT = 45
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
 MEMORY_UTILIZATION = 0.92
+UNKNOWN_KV_KIB = 512
 CONTEXT_OPTIONS = (1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096)
 KNOWN_SECRETS: set[str] = set()
 
@@ -1385,9 +1386,20 @@ def _estimate_for_params(params, context, backend=None, projection=None):
     if projection is None:
         projection = _projection_reserve(params) if backend == "llamacpp" else 0.0
     return estimate_memory_gib(
-        params.get("size_gib"), params.get("kv_kib") or 128, context, backend, projection,
+        params.get("size_gib"), _known_kv_kib(params), context, backend, projection,
         params.get("kv_full_kib") or 0, params.get("kv_sliding_kib") or 0,
         params.get("kv_window") or 0)
+
+
+def _known_kv_kib(params):
+    """KV efectiva: si es desconocida, nunca por debajo del margen conservador."""
+    try:
+        kv = float(params.get("kv_kib") or 0)
+    except (TypeError, ValueError):
+        kv = 0.0
+    if params.get("kv_known") is False or kv <= 0:
+        return max(kv, UNKNOWN_KV_KIB)
+    return kv
 
 
 def _projection_reserve(params):
