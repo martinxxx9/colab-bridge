@@ -175,6 +175,11 @@ class Desktop(unittest.TestCase):
 
     def test_live_progress(self):
         w = self.w
+        # El registro de Windows del runner puede desactivar animaciones; aqui
+        # probamos la barra activa y test_part4_ui cubre reduce-motion.
+        motion = patch.object(studio, "reduce_motion_enabled", return_value=False)
+        motion.start()
+        self.addCleanup(motion.stop)
         w.job = "reserve"
         w.controls()
         w.consume("Solicitando A100...\n")
