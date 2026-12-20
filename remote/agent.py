@@ -3,7 +3,7 @@
     colab exec -s SESION --timeout 0 -f <archivo>
 
 El orquestador local antepone una linea `PARAMS = json.loads(...)`. Acciones:
-bootstrap, cloudflared, status, logs y stop.
+bootstrap, cloudflared, status, logs, stop, secure_hf_token y cleanup_hf_token.
 
 Solo usa la biblioteca estandar; instala `huggingface_hub[hf_xet]` si falta.
 Los motores Safetensors (vLLM / fork Mistral) se instalan solo en esta VM y
@@ -45,6 +45,8 @@ API_KEY_FILE = WORK / ".api-key"
 _DEFAULT_API_KEY_FILE = API_KEY_FILE
 AGENT_LOCK = WORK / ".agent.lock"
 HF_TOKEN_FILE = Path("/content/.colab-t3-hf-token")
+HF_TOKEN_NAME_RE = re.compile(
+    r"/content/\.colab-t3-hf-token\.[0-9a-f]{32}")
 RESULT_PREFIX = "COLAT3_RESULT="
 HF_STALL_TIMEOUT = 300.0
 HF_DOWNLOAD_DEADLINE = 6 * 3600.0
@@ -101,8 +103,10 @@ SAFE_REPO_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 SAFE_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SAFE_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+SAFE_MODEL_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 MAX_CONTEXT_TOKENS = 1048576
 MAX_OUTPUT_TOKENS = 1048576
+MAX_LOAD_TIMEOUT = 86400
 BACKEND_FORMATS = {
     "llamacpp": "gguf",
     "vllm": "safetensors",
@@ -140,6 +144,15 @@ LLAMA_ASSET_SHA256 = {
             "9d438ae3f734860ef512a60695941c4094c5822a3f393c43c159011cd8bf67d6",
     },
 }
+# El proyector mmproj nuevo (p. ej. muse-glimmer-1.5) necesita >= b13489.
+MIN_MMPROJ_LLAMA_TAG = "b13489"
+
+
+def _llama_tag_supports_mmproj(tag):
+    def number(value):
+        match = re.fullmatch(r"b(\d+)", str(value or ""))
+        return int(match.group(1)) if match else -1
+    return number(tag) >= number(MIN_MMPROJ_LLAMA_TAG)
 
 # Debe fijarse antes de importar huggingface_hub para que no llene la salida de
 # `colab exec` con barras de progreso (miles de lineas con \r).
@@ -178,11 +191,28 @@ def set_hf_download_token(value):
     return token
 
 
+def _valid_hf_token_path(value):
+    if not isinstance(value, str):
+        return False
+    return value == str(HF_TOKEN_FILE) or bool(HF_TOKEN_NAME_RE.fullmatch(value))
+
+
 def _consume_hf_token_file(path=None):
     """Lee y borra el archivo temporal subido por `colab upload`."""
     path = Path(path or HF_TOKEN_FILE)
     if path.is_symlink() or not path.is_file():
         raise RuntimeError("No se encontro el archivo temporal del token HF en la VM.")
+    if os.name != "nt":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError as exc:
+            raise RuntimeError("No se pudo comprobar el archivo temporal del token HF en la VM.") from exc
+        if mode != 0o600:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise RuntimeError("El archivo temporal del token HF debe tener permisos 0600.")
     try:
         raw = path.read_text(encoding="utf-8")[:1024].strip()
     except OSError as exc:
@@ -194,6 +224,47 @@ def _consume_hf_token_file(path=None):
             path.unlink()
         except OSError:
             pass
+
+
+def action_secure_hf_token(params):
+    """Fija permisos 0600 al archivo unico subido, sin leer ni exponer el secreto."""
+    token_path = params.get("hf_token_file")
+    if not isinstance(token_path, str) or not HF_TOKEN_NAME_RE.fullmatch(token_path):
+        raise RuntimeError("Ruta de token HF no permitida.")
+    path = Path(token_path)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("No se encontro el archivo temporal del token HF en la VM.")
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        raise RuntimeError("No se pudieron fijar permisos 0600 al token HF en la VM.") from exc
+    if os.name != "nt":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError as exc:
+            raise RuntimeError("No se pudo comprobar el archivo temporal del token HF en la VM.") from exc
+        if mode != 0o600:
+            raise RuntimeError("El archivo temporal del token HF debe tener permisos 0600.")
+    return {"action": "secure_hf_token", "secured": True}
+
+
+def action_cleanup_hf_token(params):
+    """Borra solo el archivo unico de esta subida si el `up` aborto."""
+    token_path = params.get("hf_token_file")
+    if token_path in (None, ""):
+        return {"action": "cleanup_hf_token", "removed": False}
+    if not isinstance(token_path, str) or not HF_TOKEN_NAME_RE.fullmatch(token_path):
+        raise RuntimeError("Ruta de token HF no permitida.")
+    removed = False
+    try:
+        path = Path(token_path)
+        if path.exists() and not path.is_symlink():
+            path.unlink()
+            removed = True
+    except OSError as exc:
+        return {"action": "cleanup_hf_token", "removed": False,
+                "error": redact(str(exc))}
+    return {"action": "cleanup_hf_token", "removed": removed}
 
 
 def _hf_download_token():
@@ -2383,98 +2454,228 @@ def ensure_vllm(backend):
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
-def reasoning_parser_for(backend, architecture="", model_type="", requested="", repo=""):
+_DEEPSEEK_ARCHITECTURES = frozenset({
+    "deepseekv2forcausallm", "deepseekv3forcausallm", "deepseekv32forcausallm",
+})
+_DEEPSEEK_MODEL_TYPES = frozenset({
+    "deepseek_v2", "deepseek_v3", "deepseek_v32",
+})
+_QWEN_ARCHITECTURES = frozenset({
+    "qwen2forcausallm", "qwen2moeforcausallm",
+    "qwen2vlforconditionalgeneration", "qwen2_5_vlforconditionalgeneration",
+    "qwen3forcausallm", "qwen3moeforcausallm",
+    "qwen3vlforconditionalgeneration", "qwen3vlmoeforconditionalgeneration",
+})
+_QWEN_MODEL_TYPES = frozenset({
+    "qwen2", "qwen2_moe", "qwen2_vl", "qwen2_5_vl",
+    "qwen3", "qwen3_moe", "qwen3_vl", "qwen3_vl_moe",
+})
+_QWEN3_ARCHITECTURES = frozenset({
+    "qwen3forcausallm", "qwen3moeforcausallm",
+    "qwen3vlforconditionalgeneration", "qwen3vlmoeforconditionalgeneration",
+})
+_QWEN3_MODEL_TYPES = frozenset({
+    "qwen3", "qwen3_moe", "qwen3_vl", "qwen3_vl_moe",
+})
+_QWEN35_ARCHITECTURES = frozenset({
+    "qwen3_5forcausallm", "qwen3_5moeforcausallm",
+})
+_QWEN35_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe", "qwen3.5", "qwen3.5_moe"})
+_NEMOTRON_ARCHITECTURES = frozenset({
+    "nemotronhforcausallm", "nemotronforcausallm", "cascadeforcausallm",
+})
+_NEMOTRON_MODEL_TYPES = frozenset({
+    "nemotron_h", "nemotron", "nemotronh", "cascade3", "cascade_3",
+})
+_LLAMA_ARCHITECTURES = frozenset({"llamaforcausallm"})
+_LLAMA_MODEL_TYPES = frozenset({"llama"})
+_MIXTRAL_ARCHITECTURES = frozenset({"mixtralforcausallm"})
+_MIXTRAL_MODEL_TYPES = frozenset({"mixtral"})
+_MISTRAL_ARCHITECTURES = frozenset({
+    "mistralforcausallm", "mistral3forcausallm",
+    "pixtralforconditionalgeneration",
+})
+_MISTRAL_MODEL_TYPES = frozenset({"mistral", "mistral3", "pixtral"})
+_GLM_ARCHITECTURES = frozenset({"glm4forcausallm"})
+_GLM_MODEL_TYPES = frozenset({"glm4"})
+_GPTOSS_ARCHITECTURES = frozenset({"gptossforcausallm"})
+_GPTOSS_MODEL_TYPES = frozenset({"gpt_oss"})
+_CASCADE_REPO_RE = re.compile(
+    r"(?:^|[/\s_-])(?:nemotron[-_ ]labs[-_ ])?cascade[-_ ]?3(?:[/\s_.-]|$)")
+
+
+def _family(arch, kind, architectures, model_types):
+    return arch in architectures or kind in model_types
+
+
+def _repo_marks_qwen35_or_cascade(repo_text):
+    return (any(tag in repo_text for tag in ("qwen3.5", "qwen3_5"))
+            or bool(_CASCADE_REPO_RE.search(repo_text)))
+
+
+def _reasoning_parsers_allowed(arch, kind, repo_text, backend=""):
+    """Parsers de razonamiento verificados para la familia exacta del modelo."""
+    allowed = set()
     if backend == "vllm-mistral-fork":
+        return {"mistral"}
+    if _repo_marks_qwen35_or_cascade(repo_text):
+        return allowed  # Qwen3.5/Cascade 3 no tienen parser verificado
+    if _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES):
+        return allowed
+    if _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES):
+        return allowed
+    if _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES):
+        allowed.update({"deepseek_r1", "deepseek_v3"})
+    if _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES):
+        if _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES):
+            allowed.add("qwen3")
+        allowed.add("deepseek_r1")
+    if _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES):
+        allowed.add("deepseek_r1")
+    if _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES):
+        allowed.add("mistral")
+    if _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES):
+        allowed.add("glm45")
+    if _family(arch, kind, _GPTOSS_ARCHITECTURES, _GPTOSS_MODEL_TYPES):
+        allowed.add("openai_gptoss")
+    return allowed
+
+
+def reasoning_parser_for(backend, architecture="", model_type="", requested="", repo=""):
+    # La arquitectura/model_type exactos deciden la familia; el repo solo
+    # desempata la variante de razonamiento (R1, Thinking, Magistral...).
+    arch = str(architecture or "").strip().lower()
+    kind = str(model_type or "").strip().lower()
+    repo_text = str(repo or "").lower()
+    if backend == "vllm-mistral-fork":
+        if requested:
+            parser = str(requested)
+            if parser not in REASONING_PARSERS:
+                raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
+            if parser != "mistral":
+                raise RuntimeError(
+                    f"Parser de razonamiento no permitido para este modelo: {parser!r}.")
         return "mistral"
+    repo_override = _repo_marks_qwen35_or_cascade(repo_text)
+    qwen35 = _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES) or any(
+        tag in repo_text for tag in ("qwen3.5", "qwen3_5"))
+    nemotron = _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES) or bool(
+        _CASCADE_REPO_RE.search(repo_text))
+    deepseek = _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES)
+    qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES) and not repo_override
+    qwen = _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES) and not repo_override
+    llama = _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES)
+    glm = _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES)
+    mistral = _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES)
+    gptoss = _family(arch, kind, _GPTOSS_ARCHITECTURES, _GPTOSS_MODEL_TYPES)
     if requested:
         parser = str(requested)
         if parser not in REASONING_PARSERS:
             raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
+        if parser not in _reasoning_parsers_allowed(arch, kind, repo_text, backend):
+            raise RuntimeError(
+                f"Parser de razonamiento no permitido para este modelo: {parser!r}.")
         return parser
-    # La arquitectura sola no decide: DeepSeek-V3, GLM-4 o Qwen3-Instruct no
-    # razonan. Solo se infiere de marcadores explicitos de variante.
-    text = f"{architecture} {model_type} {repo}".lower()
-    if "qwq" in text:
+    if qwen35 or nemotron:
+        return ""
+    r1_markers = ("deepseek-r1", "deepseek_r1", "deepseekr1")
+    if (qwen or llama) and any(tag in repo_text for tag in r1_markers):
         return "deepseek_r1"
-    if "magistral" in text:
+    if qwen and "qwq" in repo_text:
+        return "deepseek_r1"
+    if mistral and "magistral" in repo_text:
         return "mistral"
-    if "deepseek" in text and any(tag in text for tag in ("-r1", "_r1", " r1", "reasoner")):
+    if deepseek and (any(tag in repo_text for tag in r1_markers) or any(
+            tag in repo_text for tag in ("-r1", "_r1", " r1", "reasoner"))):
         return "deepseek_r1"
-    if "thinking" in text:
-        if "qwen" in text:
+    if "thinking" in repo_text:
+        if qwen3:
             return "qwen3"
-        if "glm" in text:
+        if glm:
             return "glm45"
-        if "deepseek" in text:
+        if deepseek:
             return "deepseek_r1"
-    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
+    if gptoss:
         return "openai_gptoss"
-    if "glm" in text and any(tag in text for tag in (
-            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7", "glm-5", "glm5")):
+    if glm and any(tag in repo_text for tag in (
+            "glm-4.5", "glm-4.6", "glm-4.7", "glm4.5", "glm4.6", "glm4.7",
+            "glm-5", "glm5")):
         return "glm45"
     return ""
 
 
 def tool_call_parser_for(architecture="", model_type="", repo=""):
-    """Parser de tool calls verificado por arquitectura/familia; '' si no consta.
+    """Parser de tool calls por arquitectura/model_type exactos; '' si no consta.
 
-    No se asume hermes para todo lo desconocido: Gemma, Phi3/4, CommandR,
-    InternLM2, StarCoder2, Falcon, Mixtral o Llama-2 no usan ese formato.
+    La familia se decide solo por arquitectura/model_type exactos (el repo no
+    puede convertir un Gemma en Llama ni un Qwen base en hermes). El repo solo
+    desempata version/variante dentro de una familia ya identificada.
+    Granite/OpenAI GPT-OSS no tienen parser verificado para la vLLM fijada.
     """
     arch = str(architecture or "").strip().lower()
     kind = str(model_type or "").strip().lower()
-    text = f"{arch} {kind} {repo or ''}".strip().lower()
-    # DeepSeek-R1 (tambien distills) no usa el parser de tools de V3.
-    if "deepseek" in text and any(tag in text for tag in (
-            "deepseek-r1", "deepseek_r1", "deepseekr1", "-r1", "_r1", " r1", "reasoner")):
+    repo_text = str(repo or "").lower()
+    if _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES):
         return ""
-    # Qwen: qwen3_coder es solo para Qwen3-Coder; Qwen2.5-Coder y Qwen normales usan hermes.
-    if "qwen" in text:
-        if "qwen3" in text and "coder" in text:
+    if _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES):
+        return ""
+    if _repo_marks_qwen35_or_cascade(repo_text):
+        return ""
+    # DeepSeek-R1 y sus destilados Qwen/Llama no usan parser de tools.
+    if any(tag in repo_text for tag in ("deepseek-r1", "deepseek_r1", "deepseekr1")):
+        return ""
+    # DeepSeek-R1 (tambien distills) no usa el parser de tools de V3.
+    if _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES):
+        if any(tag in repo_text for tag in (
+                "deepseek-r1", "deepseek_r1", "deepseekr1", "-r1", "_r1",
+                " r1", "reasoner")):
+            return ""
+        if (arch == "deepseekv32forcausallm" or kind == "deepseek_v32"
+                or any(tag in repo_text for tag in (
+                    "deepseek-v3.1", "deepseek_v3.1", "deepseek_v31",
+                    "deepseek-v3_1", "deepseekv31", "deepseek-v3.2",
+                    "deepseek_v3.2", "deepseek_v32", "deepseekv32",
+                    "deepseek-v3_2"))):
+            return "deepseek_v31"
+        return "deepseek_v3"
+    # Qwen2/Qwen2.5/Qwen3 usan hermes; solo Qwen3-Coder usa qwen3_coder.
+    # Qwen original y Qwen3.5 (qwen3_5 / qwen3.5) no estan en los conjuntos
+    # y tampoco heredan parser si el repo los delata como variante 3.5.
+    if _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES):
+        if any(tag in repo_text for tag in ("qwen3.5", "qwen3_5")):
+            return ""
+        is_qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES)
+        if is_qwen3 and ("qwen3-coder" in repo_text or "qwen3_coder" in repo_text
+                         or "qwen3 coder" in repo_text):
             return "qwen3_coder"
         return "hermes"
-    # Llama: version explicita; Llama-4 tiene parser propio y Llama 2/Vicuna/
-    # CodeLlama o un LlamaForCausalLM sin version no asumen llama3_json.
-    if "llama" in text or arch == "llamaforcausallm":
-        if any(tag in text for tag in ("llama-2", "llama2", "llama_2",
-                                       "llama-1", "llama1", "llama_1")):
-            return ""
-        if any(tag in text for tag in ("llama-4", "llama4", "llama_4")):
-            return "llama4_json"
-        if any(tag in text for tag in ("llama-3", "llama3", "llama_3")):
-            return "llama3_json"
-        return ""
     # Mixtral antiguo no usa el formato mistral de tools.
-    if "mixtral" in text:
+    if _family(arch, kind, _MIXTRAL_ARCHITECTURES, _MIXTRAL_MODEL_TYPES):
         return ""
-    if "mistral" in text or "pixtral" in text:
-        # Mistral-7B v0.1/v0.2 no declaran tools; v0.3+ y modelos nuevos si.
-        if "pixtral" not in text and any(tag in text for tag in (
+    # Mistral-7B v0.1/v0.2 no declaran tools; v0.3+ y modelos nuevos si.
+    if _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES):
+        is_pixtral = arch == "pixtralforconditionalgeneration" or kind == "pixtral"
+        if not is_pixtral and any(tag in repo_text for tag in (
                 "v0.1", "v0.2", "v0_1", "v0_2")):
             return ""
         return "mistral"
-    # DeepSeek V3.1/V3.2 usan su parser propio; V2/V3 base usan deepseek_v3.
-    if "deepseek" in text:
-        if any(tag in text for tag in ("deepseek-v3.1", "deepseek_v3.1", "deepseek_v31",
-                                       "deepseek-v3_1", "deepseekv31", "deepseek-v3.2",
-                                       "deepseek_v3.2", "deepseek_v32", "deepseekv32",
-                                       "deepseek-v3_2")):
-            return "deepseek_v31"
-        if arch in ("deepseekv2forcausallm", "deepseekv3forcausallm") or any(tag in text for tag in (
-                "deepseek-v2", "deepseek_v2", "deepseekv2",
-                "deepseek-v3", "deepseek_v3", "deepseekv3")):
-            return "deepseek_v3"
+    # Llama: version explicita; Llama-4 tiene parser propio y Llama 2/Vicuna/
+    # CodeLlama o un LlamaForCausalLM sin version no asumen llama3_json.
+    if _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES):
+        if any(tag in repo_text for tag in ("llama-2", "llama2", "llama_2",
+                                            "llama-1", "llama1", "llama_1")):
+            return ""
+        if any(tag in repo_text for tag in ("llama-4", "llama4", "llama_4")):
+            return "llama4_json"
+        if any(tag in repo_text for tag in ("llama-3", "llama3", "llama_3")):
+            return "llama3_json"
         return ""
     # GLM-4.5/4.6/4.7 usan glm45; GLM-4 antiguo y GLM-5 (sin verificar) no.
-    if "glm" in text:
-        if any(tag in text for tag in ("glm-4.5", "glm-4.6", "glm-4.7",
-                                       "glm4.5", "glm4.6", "glm4.7")):
+    if _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES):
+        if any(tag in repo_text for tag in ("glm-4.5", "glm-4.6", "glm-4.7",
+                                            "glm4.5", "glm4.6", "glm4.7")):
             return "glm45"
         return ""
-    if "granite" in text:
-        return "granite"
-    if "gptoss" in text or "gpt-oss" in text or "gpt_oss" in text:
-        return "openai"
     return ""
 
 
@@ -2619,6 +2820,8 @@ def expected_config(params, context):
         "api_key": str(params.get("api_key") or ""),
         "llama_tag": str(params.get("llama_tag") or "b13489"),
     }
+    if params.get("model_type"):
+        cfg["model_type"] = str(params["model_type"])
     if str(params.get("format") or "gguf") == "safetensors":
         cfg.update({
             "backend": str(params.get("backend") or "vllm"),
@@ -2745,6 +2948,25 @@ def config_hash(cfg):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _strict_int_param(params, key, *, default=None, low=None, high=None, label=None):
+    name = label or key
+    raw = params.get(key)
+    if raw is None or raw == "":
+        if default is None:
+            return None
+        value = default
+    else:
+        if type(raw) is not int:
+            raise RuntimeError(f"{name} no valido.")
+        value = raw
+    if low is not None and value < low:
+        raise RuntimeError(f"{name} no puede ser negativo." if low == 0
+                           else f"{name} fuera de rango.")
+    if high is not None and value > high:
+        raise RuntimeError(f"{name} fuera de rango (0-{high}): {value}.")
+    return value
+
+
 def validate_bootstrap_params(params):
     fmt = str(params.get("format") or "gguf")
     if fmt not in ("gguf", "safetensors"):
@@ -2756,83 +2978,65 @@ def validate_bootstrap_params(params):
     if fmt != expected_format:
         raise RuntimeError(
             f"Motor {backend} incompatible con formato {fmt}; requiere {expected_format}.")
+    if params.get("repo") in (None, "") or not isinstance(params.get("repo"), str):
+        raise RuntimeError("Falta repo o no es valido.")
     validate_repo(params.get("repo"))
-    alias = str(params.get("alias") or "")
-    if not SAFE_ALIAS_RE.fullmatch(alias):
+    alias = params.get("alias")
+    if not isinstance(alias, str) or not SAFE_ALIAS_RE.fullmatch(alias):
         raise RuntimeError(f"Alias no valido: {alias!r}.")
-    raw_port = params.get("port")
-    try:
-        port = 8090 if raw_port in (None, "") else int(raw_port)
-    except (TypeError, ValueError):
-        raise RuntimeError("Puerto no valido.")
-    if not 1 <= port <= 65535:
-        raise RuntimeError(f"Puerto fuera de rango (1-65535): {port}.")
-    try:
-        context = int(params.get("context") or 0)
-    except (TypeError, ValueError):
-        raise RuntimeError("context no valido.")
-    if context < 0:
-        raise RuntimeError("context no puede ser negativo.")
-    if context > MAX_CONTEXT_TOKENS:
-        raise RuntimeError(f"context fuera de rango (0-{MAX_CONTEXT_TOKENS}): {context}.")
-    raw_limit = params.get("context_limit")
-    if raw_limit not in (None, ""):
-        try:
-            context_limit = int(raw_limit)
-        except (TypeError, ValueError):
-            raise RuntimeError("context_limit no valido.")
-        if context_limit < 0 or context_limit > MAX_CONTEXT_TOKENS:
-            raise RuntimeError(
-                f"context_limit fuera de rango (0-{MAX_CONTEXT_TOKENS}): {context_limit}.")
-    raw_output = params.get("output")
-    if raw_output not in (None, ""):
-        try:
-            output = int(raw_output)
-        except (TypeError, ValueError):
-            raise RuntimeError("output no valido.")
-        if output < 0:
-            raise RuntimeError("output no puede ser negativo.")
-        if output > MAX_OUTPUT_TOKENS:
-            raise RuntimeError(f"output fuera de rango (0-{MAX_OUTPUT_TOKENS}): {output}.")
+    params["port"] = _strict_int_param(
+        params, "port", default=8090, low=1, high=65535, label="Puerto")
+    _strict_int_param(params, "context", default=0, low=0,
+                      high=MAX_CONTEXT_TOKENS, label="context")
+    _strict_int_param(params, "context_limit", low=0,
+                      high=MAX_CONTEXT_TOKENS, label="context_limit")
+    _strict_int_param(params, "output", low=0,
+                      high=MAX_OUTPUT_TOKENS, label="output")
+    _strict_int_param(params, "load_timeout", low=1,
+                      high=MAX_LOAD_TIMEOUT, label="load_timeout")
     raw_parser = params.get("reasoning_parser")
     if raw_parser not in (None, ""):
         if not isinstance(raw_parser, str) or raw_parser not in REASONING_PARSERS:
             raise RuntimeError(f"Parser de razonamiento no permitido: {raw_parser!r}.")
+    raw_model_type = params.get("model_type")
+    if raw_model_type in (None, ""):
+        raw_model_type = ""
+    elif (not isinstance(raw_model_type, str)
+          or not SAFE_MODEL_TYPE_RE.fullmatch(raw_model_type)):
+        raise RuntimeError(f"model_type no valido: {raw_model_type!r}.")
+    architecture = params.get("architecture")
+    if architecture in (None, ""):
+        architecture = ""
+    elif not isinstance(architecture, str):
+        raise RuntimeError(f"architecture no valida: {architecture!r}.")
+    if raw_parser not in (None, "") and (architecture or raw_model_type):
+        allowed = _reasoning_parsers_allowed(
+            architecture.strip().lower(), raw_model_type.strip().lower(),
+            str(params.get("repo") or "").lower(), backend)
+        if raw_parser not in allowed:
+            raise RuntimeError(
+                f"Parser de razonamiento no permitido para este modelo: {raw_parser!r}.")
+    elif raw_parser not in (None, ""):
+        if backend == "vllm-mistral-fork":
+            if raw_parser != "mistral":
+                raise RuntimeError(
+                    f"Parser de razonamiento no permitido para este modelo: {raw_parser!r}.")
+        elif backend == "vllm":
+            raise RuntimeError(
+                "Parser de razonamiento no permitido sin arquitectura/model_type "
+                "verificados para este modelo.")
     for key in ("size_gib", "projection_gib", "download_gib"):
         raw_value = params.get(key)
         if raw_value in (None, ""):
             continue
-        if isinstance(raw_value, bool):
+        if type(raw_value) not in (int, float):
             raise RuntimeError(f"{key} no valido.")
-        try:
-            value = float(raw_value)
-        except (TypeError, ValueError):
-            raise RuntimeError(f"{key} no valido.")
+        value = float(raw_value)
         if not math.isfinite(value) or value < 0 or value > 10000:
             raise RuntimeError(f"{key} fuera de rango (0-10000): {raw_value!r}.")
     for key in ("kv_kib", "kv_full_kib", "kv_sliding_kib"):
-        raw_value = params.get(key)
-        if raw_value in (None, ""):
-            continue
-        if isinstance(raw_value, bool):
-            raise RuntimeError(f"{key} no valido.")
-        try:
-            value = int(raw_value)
-        except (TypeError, ValueError):
-            raise RuntimeError(f"{key} no valido.")
-        if value < 0 or value > 65536:
-            raise RuntimeError(f"{key} fuera de rango (0-65536): {value}.")
-    raw_window = params.get("kv_window")
-    if raw_window not in (None, ""):
-        if isinstance(raw_window, bool):
-            raise RuntimeError("kv_window no valido.")
-        try:
-            window = int(raw_window)
-        except (TypeError, ValueError):
-            raise RuntimeError("kv_window no valido.")
-        if window < 0 or window > MAX_CONTEXT_TOKENS:
-            raise RuntimeError(
-                f"kv_window fuera de rango (0-{MAX_CONTEXT_TOKENS}): {window}.")
+        _strict_int_param(params, key, low=0, high=65536)
+    _strict_int_param(params, "kv_window", low=0, high=MAX_CONTEXT_TOKENS)
     _sampling_values(params)
     if fmt == "safetensors":
         validate_model_files(params.get("model_files") or [])
@@ -2848,13 +3052,17 @@ def validate_bootstrap_params(params):
         if not SAFE_TAG_RE.fullmatch(tag) or tag not in LLAMA_ASSET_SHA256:
             raise RuntimeError(
                 f"Release de llama.cpp no fijada: {tag!r}.")
+        if params.get("mmproj_file") and not _llama_tag_supports_mmproj(tag):
+            raise RuntimeError(
+                f"El proyector mmproj requiere llama.cpp >= {MIN_MMPROJ_LLAMA_TAG}; "
+                f"la release {tag!r} no lo soporta.")
     if "api_key" in params and params.get("api_key") is not None:
         validate_api_key(params.get("api_key"))
     if params.get("hf_token") not in (None, ""):
         raise RuntimeError("El token HF no se envia en PARAMS; usa el archivo temporal de la VM.")
     token_file = params.get("hf_token_file")
     if token_file not in (None, ""):
-        if not isinstance(token_file, str) or token_file != str(HF_TOKEN_FILE):
+        if not _valid_hf_token_path(token_file):
             raise RuntimeError("Ruta de token HF no permitida.")
     return params
 
@@ -3653,7 +3861,7 @@ def action_bootstrap(params):
         env["VLLM_API_KEY"] = api_key
         cmd = serve_command(backend, model_path, alias, port, api_key, context,
                             output=output, architecture=cfg.get("architecture", ""),
-                            model_type=str(params.get("model_type") or ""),
+                            model_type=str(cfg.get("model_type", "")),
                             repo=str(params.get("repo") or ""),
                             reasoning_parser=str(params.get("reasoning_parser") or ""),
                             sampling=sampling)
@@ -3702,7 +3910,7 @@ def action_bootstrap(params):
     tools_supported = True
     if backend == "vllm":
         tools_supported = bool(tool_call_parser_for(
-            cfg.get("architecture", ""), str(params.get("model_type") or ""),
+            cfg.get("architecture", ""), str(cfg.get("model_type", "")),
             str(params.get("repo") or "")))
     try:
         pid_identity = process_identity(proc.pid)
@@ -4256,6 +4464,12 @@ def main():
         elif action == "stop":
             with action_lock():
                 result = action_stop(params)
+        elif action == "secure_hf_token":
+            with action_lock():
+                result = action_secure_hf_token(params)
+        elif action == "cleanup_hf_token":
+            with action_lock():
+                result = action_cleanup_hf_token(params)
         else:
             raise RuntimeError(f"Accion remota desconocida: {action!r}")
         if nonce:
@@ -4269,9 +4483,10 @@ def main():
         # No relanzamos como SystemExit: en Jupyter/IPython eso ensucia la
         # salida con un traceback de ultratb. El orquestador detecta ok=false.
         log("ERROR: " + message.replace("\n", "\n[colab-t3] "))
-        if action == "bootstrap" and params.get("hf_token_file") == str(HF_TOKEN_FILE):
+        token_path = params.get("hf_token_file")
+        if action == "bootstrap" and _valid_hf_token_path(token_path):
             try:
-                HF_TOKEN_FILE.unlink(missing_ok=True)
+                Path(token_path).unlink(missing_ok=True)
             except OSError:
                 pass
         payload = {"action": action, "error": redact(message)}

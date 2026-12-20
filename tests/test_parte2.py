@@ -485,10 +485,15 @@ class TestSecureRotation(unittest.TestCase):
             captured["env"] = kwargs.get("env") or {}
             return mock.Mock(returncode=0)
 
-        with mock.patch.object(ct, "run_capture", side_effect=fake_capture):
-            ct._upload_hf_token(Path("colab.exe"), "sess", "hf_upload_secret_123")
+        with mock.patch.object(ct, "run_capture", side_effect=fake_capture), \
+                mock.patch.object(ct, "_secure_remote_hf_token", return_value=True):
+            remote_path = ct._upload_hf_token(
+                Path("colab.exe"), "sess", "hf_upload_secret_123")
         self.assertEqual(captured["content"], "hf_upload_secret_123\n")
-        self.assertEqual(captured["cmd"][-1], ct.REMOTE_HF_TOKEN_UPLOAD)
+        self.assertRegex(remote_path,
+                         r"^/content/\.colab-t3-hf-token\.[0-9a-f]{32}$")
+        self.assertEqual(captured["cmd"][-1], remote_path)
+        self.assertNotEqual(remote_path, ct.REMOTE_HF_TOKEN_UPLOAD)
         self.assertNotIn("hf_upload_secret_123", " ".join(captured["cmd"]))
         self.assertNotIn("HF_TOKEN", captured["env"])
         self.assertFalse(captured["local"].exists())

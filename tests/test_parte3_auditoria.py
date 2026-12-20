@@ -150,8 +150,9 @@ class ToolParserAuditTests(unittest.TestCase):
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4-9B-Instruct"), "")
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4.5-Air"), "glm45")
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-5"), "")
-        self.assertEqual(parser("GraniteForCausalLM", "granite", "org/granite"), "granite")
-        self.assertEqual(parser("GptOssForCausalLM", "gpt_oss", "org/gpt-oss-20b"), "openai")
+        # Granite/OpenAI no tienen parser verificado para la vLLM fijada.
+        self.assertEqual(parser("GraniteForCausalLM", "granite", "org/granite"), "")
+        self.assertEqual(parser("GptOssForCausalLM", "gpt_oss", "org/gpt-oss-20b"), "")
 
     def test_serve_command_omits_auto_tool_choice_without_known_parser(self):
         cmd = self.agent.serve_command(
@@ -537,7 +538,7 @@ class ContextAndKvAuditTests(unittest.TestCase):
     def test_bootstrap_validation_accepts_and_bounds_new_resource_params(self):
         valid = {"format": "gguf", "backend": "llamacpp", "repo": "org/model",
                  "model_file": "model.gguf", "mmproj_file": "mmproj.gguf", "alias": "model",
-                 "context": 4096, "output": 1024, "port": 8090, "llama_tag": "b13335",
+                 "context": 4096, "output": 1024, "port": 8090, "llama_tag": "b13489",
                  "size_gib": 30.63, "projection_gib": 0.84, "download_gib": 31.47,
                  "kv_kib": 80, "kv_full_kib": 2, "kv_sliding_kib": 2, "kv_window": 1024}
         self.agent.validate_bootstrap_params(valid)

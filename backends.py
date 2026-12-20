@@ -263,10 +263,11 @@ def serve_command(backend_id, *, model, alias, port, api_key, context,
                 "--gpu-memory-utilization", str(gpu_memory_utilization),
                 "--max-model-len", str(int(context))]
     if backend_id == "vllm":
+        # Sin arquitectura/model_type no hay tool-call-parser verificado: no se
+        # anuncia auto-tool-choice. El agente usa su propio serve_command.
         return ["vllm", "serve", model,
                 "--host", "127.0.0.1", "--port", str(int(port)),
                 "--served-model-name", alias,
-                "--enable-auto-tool-choice",
                 "--gpu-memory-utilization", str(gpu_memory_utilization),
                 "--max-model-len", str(int(context))]
     raise ValueError(f"Sin comando de servidor para el motor {backend_id!r}")
