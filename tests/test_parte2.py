@@ -1025,9 +1025,10 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "port_in_use", return_value=False), \
                 mock.patch.object(agent, "find_other_bridge_server_pids", return_value=[555]), \
                 mock.patch.object(agent, "terminate_pid", return_value=agent.TERMINATE_STOPPED) as terminate, \
-                mock.patch.object(agent.shutil, "disk_usage", side_effect=RuntimeError("fin")), \
-                mock.patch.object(agent, "ensure_llama", side_effect=AssertionError("no descargar")):
-            with self.assertRaisesRegex(RuntimeError, "fin"):
+                mock.patch.object(agent.shutil, "disk_usage",
+                                  return_value=mock.Mock(free=200 * 1024**3)), \
+                mock.patch.object(agent, "ensure_llama", side_effect=RuntimeError("fin descarga")):
+            with self.assertRaisesRegex(RuntimeError, "fin descarga"):
                 agent.action_bootstrap(params)
         terminate.assert_called_once()
         self.assertEqual(terminate.call_args.args[:2], (555, "servidor del modelo anterior"))
