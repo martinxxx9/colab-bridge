@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.5.5 — 2026-12-20
+
+Corrección de concurrencia al romper locks caducados.
 
 ### Estabilidad
 
