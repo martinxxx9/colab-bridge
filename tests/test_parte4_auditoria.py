@@ -1,9 +1,11 @@
 """Pruebas offline de la parte 4 de la auditoria 1.5.5 (estimaciones, cotas y limpieza)."""
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import bridge
 import colab_t3 as cli
 import models
 
@@ -67,6 +69,71 @@ class EstimatesAuditTests(unittest.TestCase):
                                              context=4096, vision=True)
         self.assertIn(state, ("limited", "incompatible"))
         self.assertNotEqual((state, reason), ("compatible", ""))
+
+
+class DestinationCleanupAuditTests(unittest.TestCase):
+    def _write_install(self, folder, version, manifest=True):
+        import hashlib
+        import json
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        for relative in bridge.REQUIRED_INSTALL_FILES:
+            path = folder / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if relative == "colab_t3.py":
+                path.write_text(f'VERSION = "{version}"\n', encoding="utf-8")
+            elif relative.endswith(".json"):
+                path.write_text("[]\n", encoding="utf-8")
+            else:
+                path.write_bytes(("fixture-" + relative).encode("utf-8"))
+        if manifest:
+            files = {}
+            for relative in bridge.REQUIRED_INSTALL_FILES:
+                data = (folder / relative).read_bytes()
+                files[relative] = {"size": len(data),
+                                   "sha256": hashlib.sha256(data).hexdigest()}
+            (folder / bridge.MANIFEST_NAME).write_text(
+                json.dumps({"schema": 1, "files": files}), encoding="utf-8")
+        return folder
+
+    def test_unrecognized_destination_is_preserved_and_install_fails(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
+            home, root = Path(home), Path(root)
+            extracted = self._write_install(home / "ColabBridge-x" / "Colab-Bridge", "2.0.0")
+            bridge._mark_staging(extracted.parent)
+            destination = root / "2.0.0" / "Colab-Bridge"
+            destination.mkdir(parents=True)
+            notes = destination / "notas-usuario.txt"
+            notes.write_text("no borrar", encoding="utf-8")
+            with mock.patch.object(bridge, "download", return_value=extracted):
+                with self.assertRaisesRegex(ValueError, "no se reconoce"):
+                    bridge.install({"tag_name": "v2.0.0"}, root=root)
+            self.assertEqual(notes.read_text(encoding="utf-8"), "no borrar")
+            self.assertEqual(list(home.iterdir()), [])
+
+    def test_marked_staging_and_recognized_install_destinations_are_replaced(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
+            home, root = Path(home), Path(root)
+            extracted = self._write_install(home / "ColabBridge-x" / "Colab-Bridge", "2.0.0")
+            bridge._mark_staging(extracted.parent)
+            marked = root / "2.0.0" / "Colab-Bridge"
+            marked.mkdir(parents=True)
+            bridge._mark_staging(marked)
+            with mock.patch.object(bridge, "download", return_value=extracted):
+                executable = bridge.install({"tag_name": "v2.0.0"}, root=root)
+            self.assertTrue(executable.is_file())
+            self.assertFalse((marked / bridge.STAGING_MARKER).exists())
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
+            home, root = Path(home), Path(root)
+            extracted = self._write_install(home / "ColabBridge-x" / "Colab-Bridge", "2.0.0")
+            bridge._mark_staging(extracted.parent)
+            broken = self._write_install(root / "2.0.0" / "Colab-Bridge", "2.0.0")
+            (broken / "runtime" / "pythonw.exe").unlink()
+            self.assertFalse(bridge._valid_install(broken, "2.0.0"))
+            with mock.patch.object(bridge, "download", return_value=extracted):
+                executable = bridge.install({"tag_name": "v2.0.0"}, root=root)
+            self.assertTrue(executable.is_file())
+            self.assertTrue((executable.parent / "runtime" / "pythonw.exe").is_file())
 
 
 if __name__ == "__main__":

@@ -715,15 +715,22 @@ def _previous_version(root, current):
     return max(candidates, key=lambda value: tuple(map(int, value.split("."))), default=None)
 
 
-def _recognizable_install(folder):
-    """True solo si la version contiene una instalacion reconocible de Colab Bridge."""
-    folder = Path(folder)
-    install = folder / "Colab-Bridge"
+def _recognizable_install_dir(install, version=None):
+    """True solo si la carpeta es una instalacion reconocible de Colab Bridge."""
+    install = Path(install)
     if not install.is_dir() or install.is_symlink():
         return False
     if not (install / "Colab-Bridge.exe").is_file():
         return False
-    return bool(_version_from_install(install)) and (install / "studio.py").is_file()
+    found = _version_from_install(install)
+    if not found or (version is not None and found != version):
+        return False
+    return (install / "studio.py").is_file()
+
+
+def _recognizable_install(folder):
+    """True solo si la version contiene una instalacion reconocible de Colab Bridge."""
+    return _recognizable_install_dir(Path(folder) / "Colab-Bridge")
 
 
 def _cleanup_old_installs(root, current, previous):
@@ -785,15 +792,21 @@ def _install_locked(release, root):
         shutil.copytree(extracted, staging, dirs_exist_ok=True)
         if not _valid_install(staging, version, require_manifest=True):
             raise ValueError("Installed package failed verification")
-        if destination.exists():
+        if destination.exists() or destination.is_symlink():
             # A previous interrupted copy is not a valid installation. Replace
-            # it only after the verified staging copy is ready to be renamed.
+            # it only after the verified staging copy is ready to be renamed,
+            # and only if it is ours (marked staging or recognizable install).
             if _valid_install(destination, version):
                 return executable
-            if destination.is_dir():
-                shutil.rmtree(destination)
-            else:
-                destination.unlink()
+            recognized = (destination.is_dir() and not destination.is_symlink()
+                          and (_is_marked_staging(destination)
+                               or _recognizable_install_dir(destination, version)))
+            if not recognized:
+                raise ValueError(
+                    f"La carpeta de destino {destination} ya existe y no se reconoce "
+                    "como una instalacion de Colab Bridge; no se borra. Revisala o "
+                    "muevela manualmente antes de instalar.")
+            shutil.rmtree(destination)
         staging.replace(destination)
         (destination / STAGING_MARKER).unlink(missing_ok=True)
         if not _valid_install(destination, version, require_manifest=True):
