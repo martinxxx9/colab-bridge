@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.5.3 — 2026-12-20
+
+Catálogo de 2026 con Qwen3.5 9B/4B para T4 y Nemotron Labs Cascade 3.
 
 ### Catálogo
 
