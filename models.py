@@ -1198,7 +1198,6 @@ def inspect_repo(repo, data):
                    if i["rfilename"].lower().endswith(".safetensors.index.json")]
     root_index_items = sorted([i for i in index_items if "/" not in i["rfilename"]],
                               key=lambda i: i["rfilename"])
-    index_item = None
     problem_note = ""
     chosen_index = None
     selected = []
@@ -1230,7 +1229,6 @@ def inspect_repo(repo, data):
                 if missing:
                     candidate_note = "Falta un shard listado en el índice Safetensors; el modelo no es instalable."
                     continue
-                index_item = candidate
                 selected = shard_names
                 chosen_index = candidate
                 break

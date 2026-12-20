@@ -453,7 +453,7 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
                 index = end
 
     def reader():
-        nonlocal pending
+        nonlocal pending, pending_over
         try:
             while True:
                 data = os.read(proc.stdout.fileno(), 4096)
@@ -486,7 +486,6 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
             if echo and hidden and (pending or pending_over):
                 if pending_over:
                     pending += "... [linea larga omitida]"
-                    pending_over = False
                 show_line(pending)
                 pending = ""
         except Exception:
