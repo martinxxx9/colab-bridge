@@ -535,7 +535,7 @@ class ContextAndKvAuditTests(unittest.TestCase):
     def test_bootstrap_validation_accepts_and_bounds_new_resource_params(self):
         valid = {"format": "gguf", "backend": "llamacpp", "repo": "org/model",
                  "model_file": "model.gguf", "mmproj_file": "mmproj.gguf", "alias": "model",
-                 "context": 4096, "output": 1024, "port": 8090, "llama_tag": "b13335",
+                 "context": 4096, "output": 1024, "port": 8090, "llama_tag": "b13489",
                  "size_gib": 30.63, "projection_gib": 0.84, "download_gib": 31.47,
                  "kv_kib": 80, "kv_full_kib": 2, "kv_sliding_kib": 2, "kv_window": 1024}
         self.agent.validate_bootstrap_params(valid)

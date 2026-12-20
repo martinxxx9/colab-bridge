@@ -134,6 +134,15 @@ LLAMA_ASSET_SHA256 = {
             "9d438ae3f734860ef512a60695941c4094c5822a3f393c43c159011cd8bf67d6",
     },
 }
+# El proyector mmproj nuevo (p. ej. muse-glimmer-1.5) necesita >= b13489.
+MIN_MMPROJ_LLAMA_TAG = "b13489"
+
+
+def _llama_tag_supports_mmproj(tag):
+    def number(value):
+        match = re.fullmatch(r"b(\d+)", str(value or ""))
+        return int(match.group(1)) if match else -1
+    return number(tag) >= number(MIN_MMPROJ_LLAMA_TAG)
 
 # Debe fijarse antes de importar huggingface_hub para que no llene la salida de
 # `colab exec` con barras de progreso (miles de lineas con \r).
@@ -2678,6 +2687,10 @@ def validate_bootstrap_params(params):
         if not SAFE_TAG_RE.fullmatch(tag) or tag not in LLAMA_ASSET_SHA256:
             raise RuntimeError(
                 f"Release de llama.cpp no fijada: {tag!r}.")
+        if params.get("mmproj_file") and not _llama_tag_supports_mmproj(tag):
+            raise RuntimeError(
+                f"El proyector mmproj requiere llama.cpp >= {MIN_MMPROJ_LLAMA_TAG}; "
+                f"la release {tag!r} no lo soporta.")
     if "api_key" in params and params.get("api_key") is not None:
         validate_api_key(params.get("api_key"))
     if params.get("hf_token") not in (None, ""):

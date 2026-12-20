@@ -90,6 +90,7 @@ COLAB_CLI_SPEC = "google-colab-cli==0.8.1"
 REMOTE_HF_TOKEN_UPLOAD = "/content/.colab-t3-hf-token"
 REMOTE_HF_TOKEN_FILE = "/content/.colab-t3-hf-token"
 KNOWN_LLAMA_TAGS = frozenset({"b13335", "b13489"})
+MIN_MMPROJ_LLAMA_TAG = "b13489"
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
 KEYRING_SERVICE = "Colab Bridge"
@@ -2860,6 +2861,13 @@ def _validate_llama_tag(value):
     return tag
 
 
+def _llama_tag_supports_mmproj(tag):
+    def number(value):
+        match = re.fullmatch(r"b(\d+)", str(value or ""))
+        return int(match.group(1)) if match else -1
+    return number(tag) >= number(MIN_MMPROJ_LLAMA_TAG)
+
+
 def _valid_saved_opencode_config(value):
     try:
         path = Path(str(value)).expanduser()
@@ -3027,6 +3035,10 @@ def resolve_up_options(args, previous):
     if tunnel not in ("auto", "ssh", "cloudflared"):
         raise ToolError(f"--tunnel no valido: {tunnel!r}")
     llama_tag = _validate_llama_tag(args.llama_tag or bval("llama_tag") or DEFAULT_LLAMA_TAG)
+    if mmproj_file and not _llama_tag_supports_mmproj(llama_tag):
+        warn(f"llama.cpp {llama_tag} no soporta el proyector mmproj "
+             f"(requiere >= {MIN_MMPROJ_LLAMA_TAG}); se usa {MIN_MMPROJ_LLAMA_TAG}.")
+        llama_tag = MIN_MMPROJ_LLAMA_TAG
     if args.opencode_config:
         opencode_config = os.path.abspath(os.path.expanduser(str(args.opencode_config)))
     else:
