@@ -1,7 +1,10 @@
 """Pruebas offline de la parte 4 de la auditoria 1.5.5 (estimaciones, cotas y limpieza)."""
+import io
 import importlib.util
 import tempfile
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -69,6 +72,82 @@ class EstimatesAuditTests(unittest.TestCase):
                                              context=4096, vision=True)
         self.assertIn(state, ("limited", "incompatible"))
         self.assertNotEqual((state, reason), ("compatible", ""))
+
+
+class HttpDeadlineAuditTests(unittest.TestCase):
+    def _server(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/hop/"):
+                    remaining = int(self.path.rsplit("/", 1)[-1])
+                    time.sleep(0.2)
+                    if remaining > 0:
+                        self.send_response(302)
+                        self.send_header("Location", f"/hop/{remaining - 1}")
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b"{}")
+                    except OSError:
+                        pass
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        import threading
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_deadline_covers_redirects_and_headers_in_both_http_clients(self):
+        base = self._server()
+        agent = load_agent()
+        for client in (cli, agent):
+            with self.subTest(client=client.__name__):
+                started = time.monotonic()
+                status, _body, raw = client.http_json(base + "/hop/4", None, timeout=0.4)
+                elapsed = time.monotonic() - started
+                self.assertIsNone(status)
+                self.assertTrue("tiempo total agotado" in raw or "timed out" in raw)
+                self.assertLess(elapsed, 0.65)
+
+    def test_remote_http_open_sets_deadline_remaining_before_headers(self):
+        # La conexion recibe el tiempo restante, no el timeout completo de cada salto.
+        base = self._server()
+        seen = []
+        agent = load_agent()
+        original_agent = agent._BoundedHTTPConnection.connect
+
+        def spy_agent(self):
+            seen.append(self.timeout)
+            return original_agent(self)
+
+        with mock.patch.object(agent._BoundedHTTPConnection, "connect", spy_agent):
+            status, _body, raw = agent.http_json(base + "/hop/1", None, timeout=0.35)
+        self.assertIsNone(status)
+        self.assertTrue("tiempo total agotado" in raw or "timed out" in raw)
+        self.assertTrue(seen)
+        self.assertTrue(all(0 < value <= 0.35 for value in seen))
+
+    def test_latest_reads_with_cap_and_rejects_unexpected_json(self):
+        with mock.patch.object(bridge, "urlopen", return_value=io.BytesIO(
+                b"x" * (bridge.RELEASE_MAX_BYTES + 1))):
+            with self.assertRaisesRegex(ValueError, "demasiado grande"):
+                bridge.latest("1.5.5")
+        for payload in (b"not json", b"[]", b'{"assets": []}', b'{"tag_name": 7}'):
+            with self.subTest(payload=payload):
+                with mock.patch.object(bridge, "urlopen", return_value=io.BytesIO(payload)):
+                    with self.assertRaisesRegex(ValueError, "no valida"):
+                        bridge.latest("1.5.5")
 
 
 class DestinationCleanupAuditTests(unittest.TestCase):

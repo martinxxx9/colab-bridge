@@ -23,6 +23,7 @@ import argparse
 import base64
 import codecs
 import contextlib
+import http.client
 import json
 import math
 import os
@@ -1689,6 +1690,116 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_OPEN_STATE = threading.local()
+
+
+def _open_remaining():
+    state = getattr(_OPEN_STATE, "state", None)
+    if state is None:
+        return None
+    return state["deadline"] - time.monotonic()
+
+
+def _register_open_socket(sock):
+    state = getattr(_OPEN_STATE, "state", None)
+    if state is None:
+        return
+    with state["lock"]:
+        state["sock"] = sock
+        expired = state["expired"]
+        remaining = state["deadline"] - time.monotonic()
+    if expired or remaining <= 0:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise TimeoutError("tiempo total agotado")
+    try:
+        sock.settimeout(max(0.05, remaining))
+    except OSError:
+        pass
+
+
+class _BoundedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        remaining = _open_remaining()
+        if remaining is not None:
+            if remaining <= 0:
+                raise TimeoutError("tiempo total agotado")
+            self.timeout = max(0.05, remaining)
+        super().connect()
+        _register_open_socket(self.sock)
+
+
+class _BoundedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        remaining = _open_remaining()
+        if remaining is not None:
+            if remaining <= 0:
+                raise TimeoutError("tiempo total agotado")
+            self.timeout = max(0.05, remaining)
+        super().connect()
+        _register_open_socket(self.sock)
+
+
+class _BoundedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_BoundedHTTPConnection, req)
+
+
+class _BoundedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_BoundedHTTPSConnection, req, context=self._context)
+
+
+def _open_with_deadline(opener, req, deadline):
+    """Abre la peticion con la cota total cubriendo conexion y cabeceras."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("tiempo total agotado")
+    state = {"deadline": deadline, "lock": threading.Lock(), "sock": None,
+             "expired": False, "done": False}
+
+    def expire():
+        with state["lock"]:
+            if state["done"] or state["expired"]:
+                return
+            state["expired"] = True
+            sock = state["sock"]
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    timer = threading.Timer(remaining, expire)
+    timer.daemon = True
+    timer.start()
+    _OPEN_STATE.state = state
+    try:
+        resp = opener.open(req, timeout=max(0.05, remaining))
+        with state["lock"]:
+            expired = state["expired"]
+            state["done"] = True
+        timer.cancel()
+        if expired or time.monotonic() > deadline:
+            with contextlib.suppress(Exception):
+                resp.close()
+            raise TimeoutError("tiempo total agotado")
+        return resp
+    except Exception:
+        with state["lock"]:
+            state["done"] = True
+        timer.cancel()
+        raise
+    finally:
+        _OPEN_STATE.state = None
+
+
 def _read_http_body(resp, deadline):
     chunks = []
     total = 0
@@ -1724,14 +1835,14 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
     if api_key:
         # La clave pertenece al endpoint original, nunca al destino de una redirección.
         req.add_unredirected_header("Authorization", "Bearer " + api_key)
-    handlers = [_SafeRedirectHandler()]
+    handlers = [_SafeRedirectHandler(), _BoundedHTTPHandler(), _BoundedHTTPSHandler()]
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     if host in ("127.0.0.1", "localhost", "::1"):
         handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
     deadline = time.monotonic() + max(0.05, float(timeout))
     try:
-        with opener.open(req, timeout=max(0.05, float(timeout))) as resp:
+        with _open_with_deadline(opener, req, deadline) as resp:
             if time.monotonic() > deadline:
                 raise TimeoutError("tiempo total agotado")
             raw = _read_http_body(resp, deadline)

@@ -59,14 +59,20 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def urlopen(url, timeout=12, *, allowed_hosts=GITHUB_ASSET_HOSTS):
-    """urlopen https con redirecciones limitadas a los hosts esperados."""
+def urlopen(url, timeout=12, *, allowed_hosts=GITHUB_ASSET_HOSTS, deadline=None):
+    """urlopen https con redirecciones limitadas a los hosts esperados.
+
+    La cota (deadline o timeout) cubre conexion y lectura de cabeceras.
+    """
     request = (url if isinstance(url, Request)
                else Request(str(url), headers={"User-Agent": "colab-bridge/updater"}))
     if not _host_allowed(request.full_url, allowed_hosts):
         raise ValueError("URL remota no permitida")
-    opener = build_opener(_SafeRedirectHandler(allowed_hosts))
-    return opener.open(request, timeout=timeout)
+    opener = build_opener(_SafeRedirectHandler(allowed_hosts),
+                          cli._BoundedHTTPHandler(), cli._BoundedHTTPSHandler())
+    if deadline is None:
+        deadline = time.monotonic() + max(0.05, float(timeout))
+    return cli._open_with_deadline(opener, request, deadline)
 LANGUAGES = {"en": "English", "es": "Español", "gl": "Galego"}
 
 # Limites de la actualizacion: un asset erroneo nunca debe llenar el disco ni
@@ -77,6 +83,7 @@ MAX_ZIP_ENTRIES = 20000
 MAX_UNCOMPRESSED_BYTES = 4 * 1024 ** 3
 MAX_COMPRESSION_RATIO = 200
 CATALOG_MAX_BYTES = 256000
+RELEASE_MAX_BYTES = 256 * 1024
 MANIFEST_NAME = "install-manifest.json"
 LAST_SHORTCUT_ERROR = ""
 # Primera version que debe traer manifiesto obligatorio; las anteriores se
@@ -393,7 +400,15 @@ def sync_catalog(path):
 def latest(version):
     with urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=12,
                  allowed_hosts=RELEASE_API_HOSTS) as r:
-        release = json.load(r)
+        raw = r.read(RELEASE_MAX_BYTES + 1)
+    if len(raw) > RELEASE_MAX_BYTES:
+        raise ValueError("Respuesta de version demasiado grande")
+    try:
+        release = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Respuesta de version no valida") from exc
+    if not isinstance(release, dict) or not isinstance(release.get("tag_name"), str):
+        raise ValueError("Respuesta de version no valida")
     tag = release["tag_name"]
     if re.fullmatch(r"v\d+\.\d+\.\d+", tag) and tuple(map(int, tag[1:].split("."))) > tuple(map(int, version.split("."))):
         return release
@@ -549,7 +564,8 @@ def download(release, root=None):
     deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
     total = 0
     with tempfile.TemporaryFile() as out:
-        with urlopen(url, timeout=60, allowed_hosts=GITHUB_ASSET_HOSTS) as response:
+        with urlopen(url, timeout=60, allowed_hosts=GITHUB_ASSET_HOSTS,
+                     deadline=deadline) as response:
             headers = getattr(response, "headers", None)
             length = headers.get("Content-Length") if headers is not None else None
             if length not in (None, ""):
@@ -560,8 +576,13 @@ def download(release, root=None):
                 if declared != size:
                     raise ValueError("Tamaño de paquete no válido")
             while True:
-                if time.monotonic() > deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise ValueError("Descarga de actualización agotada")
+                try:
+                    response.fp.raw._sock.settimeout(max(0.05, remaining))
+                except Exception:
+                    pass
                 chunk = response.read(1048576)
                 if not chunk:
                     break
