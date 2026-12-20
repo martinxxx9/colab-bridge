@@ -1966,10 +1966,30 @@ def smoke_vision(base_url, api_key, model_id, timeout=600, backend="llamacpp"):
     if not isinstance(content, str) or not content.strip():
         return False, "vision: respuesta sin content"
     text = content.strip().lower()
+    red_words = frozenset({
+        "red", "reddish", "rojo", "roja", "rojos", "rojas",
+        "vermello", "vermella", "crimson", "scarlet", "ruby", "carmine",
+    })
+    other_colors = frozenset({
+        "blue", "green", "yellow", "orange", "purple", "pink", "brown",
+        "grey", "gray", "black", "white", "cyan", "magenta", "violet",
+        "turquoise", "gold", "golden", "silver", "beige", "navy", "maroon",
+        "azul", "verde", "amarillo", "amarilla", "naranja", "morado", "morada",
+        "violeta", "rosa", "rosado", "rosada", "marrón", "marron", "gris",
+        "negro", "negra", "blanco", "blanca", "celeste", "dorado", "plateado",
+    })
+    # Acepta frases ("The main color is red") pero no una negacion ni otro color
+    # mencionado antes; nunca convierte un fallo real en OK.
+    if re.search(
+            r"\b(?:not|no|nunca|never|non|isn['’]?t|aren['’]?t|doesn['’]?t|"
+            r"don['’]?t|cannot|can['’]?t)\b(?:\s+\w+){0,3}\s+"
+            r"(?:red|reddish|rojo|roja|rojos|rojas|vermello|vermella|crimson|scarlet)\b",
+            text):
+        return False, f"vision: la respuesta niega el color rojo ({content.strip()[:80]!r})"
     words = re.findall(r"[a-záéíóúüñ]+", text)
-    first = words[0] if words else ""
-    if first not in ("red", "rojo", "roja", "vermello", "vermella",
-                     "crimson", "scarlet"):
+    first_color = next((word for word in words
+                        if word in red_words or word in other_colors), "")
+    if first_color not in red_words:
         return False, f"vision: la respuesta no identifica el color rojo ({content.strip()[:80]!r})"
     return True, "vision OK"
 

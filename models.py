@@ -139,20 +139,81 @@ def _reasoning_profile(repo, name, category, architecture="", model_type="", bac
     return False, ""
 
 
+_SAMPLING_QWEN_ARCHS = frozenset({
+    "qwen2forcausallm", "qwen2moeforcausallm", "qwen2vlforconditionalgeneration",
+    "qwen2_5_vlforconditionalgeneration", "qwen3forcausallm", "qwen3moeforcausallm",
+    "qwen3vlforconditionalgeneration", "qwen3vlmoeforconditionalgeneration",
+    "qwen3_5forcausallm", "qwen3_5moeforcausallm",
+})
+_SAMPLING_QWEN_TYPES = frozenset({
+    "qwen2", "qwen2_moe", "qwen2_vl", "qwen2_5_vl", "qwen3", "qwen3_moe",
+    "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe",
+})
+_SAMPLING_QWEN2_ARCHS = frozenset({
+    "qwen2forcausallm", "qwen2moeforcausallm", "qwen2vlforconditionalgeneration",
+    "qwen2_5_vlforconditionalgeneration",
+})
+_SAMPLING_QWEN2_TYPES = frozenset({"qwen2", "qwen2_moe", "qwen2_vl", "qwen2_5_vl"})
+_SAMPLING_QWEN3_ARCHS = _SAMPLING_QWEN_ARCHS - _SAMPLING_QWEN2_ARCHS
+_SAMPLING_QWEN3_TYPES = _SAMPLING_QWEN_TYPES - _SAMPLING_QWEN2_TYPES
+_SAMPLING_LLAMA_ARCHS = frozenset({"llamaforcausallm"})
+_SAMPLING_NEMOTRON_ARCHS = frozenset({"nemotronhforcausallm", "nemotronforcausallm"})
+_SAMPLING_NEMOTRON_TYPES = frozenset({"nemotron_h", "nemotron", "nemotronh"})
+_QWEN3_FAMILY_RE = re.compile(
+    r"(?:^|[/\s_-])qwen3(?:\.[0-9]+)?(?:[/\s_.:-]|$)")
+_QWEN2_FAMILY_RE = re.compile(
+    r"(?:^|[/\s_-])qwen2(?:\.[0-9]+)?(?:[/\s_.:-]|$)")
+_LLAMA33_RE = re.compile(r"(?:^|[/\s_-])llama[-_ ]?3\.3(?:[/\s_.:-]|$)")
+_CODER_RE = re.compile(r"(?:^|[/\s_.-])coder(?:[/\s_.-]|$)")
+_QWEN3_4B_INSTRUCT_RE = re.compile(
+    r"(?:^|[/\s_-])qwen3[-_ ]4b[-_ ]instruct(?:[/\s_.-]|$)")
+_CASCADE3_RE = re.compile(
+    r"(?:^|[/\s_-])(?:nemotron[-_ ]labs[-_ ])?cascade[-_ ]3(?:[/\s_.-]|$)")
+
+
 def _sampling_profile(repo, name, category, architecture="", model_type="", backend="llamacpp"):
     if backend == "vllm-mistral-fork" or repo == backends.NEMOCHONK_REPO:
         return {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
     if backend != "llamacpp":
         return {}  # vLLM usa el generation_config del repositorio
-    text = f"{repo} {name} {architecture} {model_type}".lower()
-    if "nemotron" in text:
+    arch = str(architecture or "").strip().lower()
+    kind = str(model_type or "").strip().lower()
+    blob = f"{repo} {name}".lower()
+    family = None
+    if arch or kind:
+        # Con arquitectura/model_type, la familia es exacta (nunca substring)
+        # y el repo solo desempata variante/version dentro de esa familia.
+        if arch in _SAMPLING_NEMOTRON_ARCHS or kind in _SAMPLING_NEMOTRON_TYPES:
+            family = "nemotron"
+        elif arch in _SAMPLING_QWEN3_ARCHS or kind in _SAMPLING_QWEN3_TYPES:
+            family = "qwen3"
+        elif arch in _SAMPLING_QWEN2_ARCHS or kind in _SAMPLING_QWEN2_TYPES:
+            family = "qwen2"
+        elif arch in _SAMPLING_LLAMA_ARCHS or kind == "llama":
+            family = "llama"
+        else:
+            family = "other"
+    else:
+        # Catalogo GGUF curado: no trae arquitectura; se exige el nombre de
+        # familia como token exacto, no una coincidencia por substring.
+        if _CASCADE3_RE.search(blob):
+            family = "nemotron"
+        elif _QWEN3_FAMILY_RE.search(blob):
+            family = "qwen3"
+        elif _QWEN2_FAMILY_RE.search(blob):
+            family = "qwen2"
+        elif _LLAMA33_RE.search(blob):
+            family = "llama"
+    if family == "nemotron":
         # Defaults publicados por NVIDIA/Jpluethe: top_k desactivado (0).
         return {"temperature": 1.0, "top_p": 0.95, "top_k": 0}
-    if "coder" in text or "qwen3-4b-instruct" in text:
+    if family in ("qwen3", "qwen2") and _CODER_RE.search(blob):
         return {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
-    if category == "Reasoning" or "qwen3" in text:
+    if family == "qwen3" and _QWEN3_4B_INSTRUCT_RE.search(blob):
+        return {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
+    if family == "qwen3" or category == "Reasoning":
         return {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
-    if "llama-3.3" in text or "llama 3.3" in text:
+    if family == "llama" and _LLAMA33_RE.search(blob):
         return {"temperature": 0.6, "top_p": 0.9, "top_k": 20}
     return {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
 
@@ -869,6 +930,24 @@ def _positive_int(value):
             and value > 0 else None)
 
 
+def _context_limit_from_config(config, default=32768):
+    """Limite de contexto de config.json, mirando tambien text_config (VL)."""
+    if not isinstance(config, dict):
+        return default
+    configs = []
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict):
+        configs.append(text_config)
+    configs.append(config)
+    for item in configs:
+        for key in ("max_position_embeddings", "max_model_len", "n_ctx"):
+            value = item.get(key)
+            if (isinstance(value, int) and not isinstance(value, bool)
+                    and 4096 <= value <= 2097152):
+                return value
+    return default
+
+
 def _sliding_layers_from_config(config, layers):
     """-> (full_layers, sliding_layers, window) segun layer_types/patron."""
     window = _positive_int(config.get("sliding_window"))
@@ -1268,12 +1347,7 @@ def inspect_repo(repo, data):
                 "Exige codigo remoto (auto_map/trust_remote_code); rechazado por seguridad."
                 if reason == "remote-code" else
                 "Sin motor compatible conocido; no se simula soporte.")
-    limit = 32768
-    for key in ("max_position_embeddings", "max_model_len", "n_ctx"):
-        value = config.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and 4096 <= value <= 2097152:
-            limit = value
-            break
+    limit = _context_limit_from_config(config)
     kv_layout = _kv_layout_from_config(config)
     kv = kv_layout["kv_kib"] if kv_layout else None
     kv_known = kv is not None

@@ -74,6 +74,73 @@ class LlamaTagGuardTests(unittest.TestCase):
         self.agent.validate_bootstrap_params(dict(base, mmproj_file="", llama_tag="b13335"))
 
 
+class ContextSamplingSmokeTests(unittest.TestCase):
+    def test_safetensors_vl_limit_reads_text_config(self):
+        data = {
+            "siblings": [
+                {"rfilename": "model.safetensors", "size": 8 * 2**30},
+                {"rfilename": "config.json", "size": 1000},
+                {"rfilename": "tokenizer.json", "size": 2000},
+            ],
+            "config": {
+                "architectures": ["Qwen3VLForConditionalGeneration"],
+                "model_type": "qwen3_vl",
+                "text_config": {"max_position_embeddings": 131072,
+                                "num_hidden_layers": 36, "num_attention_heads": 32,
+                                "num_key_value_heads": 8, "head_dim": 128},
+            },
+        }
+        with mock.patch.object(models, "hf_json", return_value=data):
+            model = models.search("org/vl")[0]
+        self.assertEqual(model.limit, 131072)
+        self.assertEqual(models._context_limit_from_config(
+            {"text_config": {"max_model_len": 262144}}), 262144)
+        self.assertEqual(models._context_limit_from_config(
+            {"max_position_embeddings": 65536,
+             "text_config": {"max_position_embeddings": 131072}}), 131072)
+
+    def test_sampling_uses_exact_family_not_repo_substring(self):
+        profile = models._sampling_profile
+        self.assertEqual(profile("org/Qwen3-Coder-30B", "Qwen3-Coder-30B", "Coding",
+                                 "Qwen3MoeForCausalLM", "qwen3_moe"),
+                         {"temperature": 0.7, "top_p": 0.8, "top_k": 20})
+        self.assertEqual(profile("org/Qwen3-8B", "Qwen3-8B", "General",
+                                 "Qwen3ForCausalLM", "qwen3"),
+                         {"temperature": 0.6, "top_p": 0.95, "top_k": 20})
+        self.assertEqual(profile("org/Llama-3.3-70B", "Llama-3.3-70B", "General",
+                                 "LlamaForCausalLM", "llama"),
+                         {"temperature": 0.6, "top_p": 0.9, "top_k": 20})
+        # Un Gemma en un repo con "qwen3-coder" o "nemotron" no hereda su sampling.
+        self.assertEqual(profile("org/Qwen3-Coder-Nemotron", "Qwen3-Coder-Nemotron",
+                                 "General", "Gemma3ForCausalLM", "gemma3"),
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        self.assertEqual(profile("org/llama-3.3-qwen3", "llama-3.3-qwen3", "General",
+                                 "Gemma3ForCausalLM", "gemma3"),
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        # Gemma/Qwen con "coder" pegado sin token exacto tampoco hereda.
+        self.assertEqual(profile("org/decoder", "decoder", "General",
+                                 "Qwen3ForCausalLM", "qwen3"),
+                         {"temperature": 0.6, "top_p": 0.95, "top_k": 20})
+
+    def test_vision_smoke_accepts_phrases_but_rejects_wrong_or_negated(self):
+        def check(answer):
+            body = {"choices": [{"message": {"content": answer}}]}
+            with mock.patch.object(cli, "http_json", return_value=(200, body, "")):
+                return cli.smoke_vision("http://localhost", "k", "m")
+
+        for answer in ("Red", "The main color of the square is red.",
+                       "It is red.", "Rojo oscuro", "This image shows a red square.",
+                       "The square is reddish."):
+            with self.subTest(answer=answer):
+                self.assertTrue(check(answer)[0], answer)
+        for answer in ("Blue", "The main color is blue, not red.",
+                       "The square is not red.", "No es rojo.",
+                       "I cannot see the image.", "There is no red in the image.",
+                       "Green and red.", ""):
+            with self.subTest(answer=answer):
+                self.assertFalse(check(answer)[0], answer)
+
+
 class ValidationExactnessTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
