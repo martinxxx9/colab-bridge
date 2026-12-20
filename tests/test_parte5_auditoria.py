@@ -56,6 +56,14 @@ class CatalogCoherenceTests(unittest.TestCase):
         same_file = list(rows[0])
         same_file[0] = "Otro nombre"
         self.assertFalse(models.valid_gguf_rows([rows[0], same_file]))
+        # Una fila sin archivos que declara q6 tambien genera -Q6_K.gguf:
+        # choca con otra fila explicita de ese mismo archivo.
+        implicit = ["Implicito", "example/Test-GGUF", "General", 1, 2, 48, 8192]
+        self.assertTrue(models.valid_gguf_row(implicit))
+        explicit = ["Explicito Q6", "example/Test-GGUF", "General", 1, None, 48, 8192,
+                    "", "Test-Q6_K.gguf"]
+        self.assertTrue(models.valid_gguf_row(explicit))
+        self.assertFalse(models.valid_gguf_rows([implicit, explicit]))
 
     def test_incoherent_safetensors_rows_are_rejected(self):
         rows = self._st_rows()
@@ -63,8 +71,12 @@ class CatalogCoherenceTests(unittest.TestCase):
         no_kv = dict(rows[0])
         no_kv.pop("kv_kib")
         self.assertFalse(models.valid_safetensors_row(no_kv))
-        bad_sum = dict(rows[0], download_gib=10.0)
-        self.assertFalse(models.valid_safetensors_row(bad_sum))
+        low_download = dict(rows[0], download_gib=10.0)
+        self.assertFalse(models.valid_safetensors_row(low_download))
+        # Solo file_sizes incoherente: size_gib y download_gib siguen cuadrando.
+        bad_sizes = dict(rows[0], file_sizes=list(rows[0]["file_sizes"]))
+        bad_sizes["file_sizes"][0] -= 2**30
+        self.assertFalse(models.valid_safetensors_row(bad_sizes))
         zero = dict(rows[0], size_gib=0)
         self.assertFalse(models.valid_safetensors_row(zero))
         self.assertFalse(models.valid_safetensors_rows([rows[0], dict(rows[0])]))
@@ -280,6 +292,25 @@ class ServerDownOnlineTests(unittest.TestCase):
                 "online": True, "usage_raw": "", "info": down}
         for _ in range(4):
             w.metrics(data)
+        self.assertEqual(w.server_down_streak, 0)
+        self.assertFalse(w._server_down_notified)
+        self.assertTrue(w.alert.isHidden())
+        self.assertIn("connected", w.server_label.text().lower())
+
+    def test_online_true_clears_server_down_even_if_status_fails(self):
+        w = self.window()
+        info = {"ok": True, "server_running": True, "gpu_name": "T4",
+                "vram_gib": 15, "free_gib": 14, "temperature": 40,
+                "utilization": 0, "model_ids": ["m"]}
+        w.result("recover", (self.state, info, True))
+        down = dict(info, server_running=False)
+        base = {"generation": w.poll_generation, "page": 2, "status_ok": True,
+                "online": False, "usage_raw": "", "info": down}
+        for _ in range(3):
+            w.metrics(base)
+        self.assertFalse(w.alert.isHidden())
+        self.assertTrue(w._server_down_notified)
+        w.metrics(dict(base, status_ok=False, online=True, info={}))
         self.assertEqual(w.server_down_streak, 0)
         self.assertFalse(w._server_down_notified)
         self.assertTrue(w.alert.isHidden())

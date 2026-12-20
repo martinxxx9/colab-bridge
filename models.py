@@ -620,28 +620,39 @@ def valid_gguf_row(row):
 
 
 def _gguf_row_key(row):
-    """Identidad de una fila GGUF: nombre visible y (repo, archivos)."""
-    name, repo, _kind, _q4, _q6, _kv, _limit, *extra = row
+    """Identidad de una fila GGUF: nombre visible y (repo, archivos) posibles.
+
+    Sin archivos explicitos la fila puede usarse como Q4_K_M y, si declara q6,
+    tambien como Q6_K; se incluyen ambos nombres derivados para detectar
+    choques con filas que si los declaren.
+    """
+    name, repo, _kind, _q4, q6, _kv, _limit, *extra = row
     file_field = extra[1] if len(extra) > 1 and isinstance(extra[1], str) else ""
     parts = tuple(part for part in file_field.split(",") if part)
-    if not parts:
-        parts = (repo.split("/")[-1].removesuffix("-GGUF") + "-Q4_K_M.gguf",)
-    return name.strip().casefold(), (repo.casefold(), parts)
+    if parts:
+        identities = frozenset({(repo.casefold(), parts)})
+    else:
+        base = repo.split("/")[-1].removesuffix("-GGUF")
+        files = [(base + "-Q4_K_M.gguf",)]
+        if q6 is not None:
+            files.append((base + "-Q6_K.gguf",))
+        identities = frozenset((repo.casefold(), files_item) for files_item in files)
+    return name.strip().casefold(), identities
 
 
 def _safetensors_row_key(row):
     return (str(row.get("name", "")).strip().casefold(),
-            (str(row.get("repo", "")).casefold(), tuple(row.get("files") or ())))
+            frozenset({(str(row.get("repo", "")).casefold(), tuple(row.get("files") or ()))}))
 
 
 def _rows_coherent(rows, key):
     names, identities = set(), set()
     for row in rows:
-        name, identity = key(row)
-        if name in names or identity in identities:
+        name, row_identities = key(row)
+        if name in names or any(identity in identities for identity in row_identities):
             return False
         names.add(name)
-        identities.add(identity)
+        identities.update(row_identities)
     return True
 
 
@@ -663,12 +674,12 @@ def _filter_rows(rows, validator, key):
         if not validator(row):
             problems.append(f"fila {index}: no valida o incoherente")
             continue
-        name, identity = key(row)
-        if name in names or identity in identities:
+        name, row_identities = key(row)
+        if name in names or any(identity in identities for identity in row_identities):
             problems.append(f"fila {index}: duplicada")
             continue
         names.add(name)
-        identities.add(identity)
+        identities.update(row_identities)
         good.append(row)
     return good, problems
 

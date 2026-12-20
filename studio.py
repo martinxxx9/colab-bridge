@@ -3245,10 +3245,12 @@ class Studio(QWidget):
             else:
                 self.cost.setText(self.t("Usage unavailable", "Consumo no disponible"))
             online = data.get("online")
-            if status_ok is True:
-                # El endpoint respondiendo manda: un status contradictorio no
-                # debe alertar de servidor caido con el servidor conectado.
-                if info.get("server_running") is True or online is True:
+            # El endpoint respondiendo manda aunque el status falle o diga lo
+            # contrario: limpia cualquier alerta previa de servidor detenido.
+            if online is True:
+                self._clear_server_down_state()
+            if status_ok is True and online is not True:
+                if info.get("server_running") is True:
                     self._clear_server_down_state()
                 elif info.get("server_running") is False:
                     self.server_down_streak += 1

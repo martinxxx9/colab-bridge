@@ -1,5 +1,23 @@
 # Changelog
 
+## Sin publicar
+
+Cambios posteriores a la publicación de 1.5.5 (auditoría 1.5.5). Comportamiento previsto para la próxima versión; pendiente de verificación en VM.
+
+### Visión y rendimiento
+
+- Los modelos con proyector `mmproj` (Glimmer) quedan ligados a llama.cpp b13489 en el cliente y el agente, de modo que un tag anterior heredado no se usa con ellos (parte 3).
+- La detección de visión exige `vision_config`/`vision_tower` no vacíos y reconoce Mistral3 y Llama4 por arquitectura/model_type; un GGUF con `--vision` sin `mmproj` no lanza smoke de imagen (parte 5).
+- El parser de tools se decide por arquitectura/model_type exactos verificados (el repositorio solo desempata versiones), sin heredar parser por substring (parte 3).
+- El presupuesto de VRAM del 0.92 se aplica de forma coherente en estimaciones, compatibilidad y arranque de vLLM (parte 4).
+- El muestreo de descargas HF se limita al progreso de destino e incompletos del archivo esperado, con crecimiento monótono; el posible falso stall si `hf_xet` escribe fuera de esas rutas queda pendiente de verificar en VM (parte 2).
+
+### Catálogo e interfaz
+
+- El catálogo valida coherencia (duplicados, shards completos, tamaños, `kv_kib`) y una fila mala se omite con aviso en vez de tumbar el sync o caer en silencio al catálogo empaquetado; la KV de Nemotron Cascade 3 queda documentada desde la config pública (6 KiB/token), pendiente de medir en VM (parte 5).
+- `down` solo da una sesión por desaparecida con el marcador explícito de `colab sessions`; `reconnect` re-guarda OpenCode aunque la URL no cambie; la alerta de servidor detenido no salta con el endpoint online (parte 5).
+- La pantalla de conexión muestra salida máxima y si la visión está activa usando `connection_details` (parte 5).
+
 ## 1.5.5 — 2026-12-20
 
 Corrección de concurrencia al romper locks caducados.
@@ -33,7 +51,7 @@ Visión de Muse Glimmer 1.5 (mmproj en el catálogo, pin de llama.cpp actualizad
 ### Visión
 
 - La entrada «Muse Glimmer 1.5 30B (Meta INT4)» del catálogo ahora incluye el proyector `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (1.55 GiB), habilitando visión de imágenes con llama.cpp b13489 (PR ggml-org/llama.cpp#35153); el puente no ofrece ruta de vídeo.
-- El pin de llama.cpp se actualiza de b13335 a b13489, con SHA-256 verificados de los assets CUDA 12.8 x64; los modelos con mmproj (Glimmer) quedan ligados a b13489 en el cliente y el agente.
+- El pin de llama.cpp se actualiza de b13335 a b13489, con SHA-256 verificados de los assets CUDA 12.8 x64.
 - El smoke de visión funciona para Glimmer con el checkbox «Visión» marcado, degradando a texto con aviso si falla.
 
 ## 1.5.1 — 2026-12-19
@@ -58,10 +76,10 @@ Resumen de la auditoría 1.5.0 integrada en las PR #27 (parte 1), #28 (parte 2) 
 ### API, visión y rendimiento
 
 - La visión se respeta en Safetensors y degrada a texto con aviso honesto ante fallo, sin anunciar visión que no funciona.
-- El parser de tools solo se activa por arquitectura/model_type exactos verificados (el repositorio solo desempata versiones), sin heredar parser por substring.
-- Las descargas HF muestrean cada 2-5 s solo el progreso de destino e incompletos del archivo esperado, con crecimiento monótono; hay heartbeat durante hash/extracción y se verifica el hash tras la descarga y de nuevo en cada `up`.
+- El parser de tools se elige por coincidencia de arquitectura, model_type y repositorio.
+- Las descargas HF muestrean cada 2-5 s el destino y los archivos incompletos, con heartbeat durante hash/extracción; se verifica el hash tras la descarga y de nuevo en cada `up`.
 - Login con timeouts generosos (900 s) e idle watchdog (600 s).
-- Presupuesto de VRAM del 0.92 aplicado de forma coherente en estimaciones, compatibilidad y arranque de vLLM, y derivación de contexto/KV para GGUF y vLLM.
+- Presupuesto de VRAM del 0.92 en las estimaciones de contexto y derivación de contexto/KV para GGUF y vLLM.
 
 ## 1.5.0 — 2026-12-19
 
