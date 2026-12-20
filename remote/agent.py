@@ -1928,21 +1928,103 @@ def ensure_hf_hub():
     return huggingface_hub
 
 
-def ensure_model(repo, filename):
+def _models_in_drive():
+    return str(MODELS).startswith("/content/drive/")
+
+
+def _hf_sibling_expected(repo, filename):
+    """Tamano y sha256 esperados de un archivo segun la API publica de HF."""
+    url = ("https://huggingface.co/api/models/"
+           + urllib.parse.quote(str(repo), safe="/") + "?blobs=true")
+    headers = {"User-Agent": "colab-bridge/agent", "Accept": "application/json"}
+    token = _hf_download_token()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(_BoundedHTTPSHandler())
+    deadline = time.monotonic() + 15
+    try:
+        with _open_with_deadline(opener, request, deadline) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+    except Exception:
+        return None, ""
+    if len(raw) > 2 * 1024 * 1024:
+        return None, ""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, ""
+    siblings = data.get("siblings") if isinstance(data, dict) else None
+    for item in siblings or []:
+        if not isinstance(item, dict) or item.get("rfilename") != filename:
+            continue
+        size = item.get("size")
+        size = size if type(size) is int and size > 0 else None
+        lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
+        digest = str(lfs.get("sha256") or lfs.get("oid") or "").lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            digest = ""
+        return size, digest
+    return None, ""
+
+
+def _cached_gguf_ok(path, expected_size=None, expected_hash=""):
+    if type(expected_size) is not int or expected_size <= 1024 * 1024:
+        return False
+    try:
+        if path.stat().st_size != expected_size:
+            return False
+        with path.open("rb") as stream:
+            if stream.read(4) != b"GGUF":
+                return False
+        if expected_hash and _sha256_file(path) != expected_hash:
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def ensure_model(repo, filename, expected_size=None, expected_hash=None):
     repo = validate_repo(repo)
     filename = validate_filename(filename, "gguf")
+    if expected_size in (None, ""):
+        expected_size = None
+    else:
+        if isinstance(expected_size, bool):
+            raise RuntimeError("Tamano esperado GGUF no valido.")
+        try:
+            expected_size = int(expected_size)
+        except (TypeError, ValueError):
+            raise RuntimeError("Tamano esperado GGUF no valido.")
+        if expected_size <= 0:
+            raise RuntimeError("Tamano esperado GGUF no valido.")
+    expected_hash = str(expected_hash or "").lower()
+    if expected_hash and not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+        raise RuntimeError("Hash esperado GGUF no valido.")
     hub = ensure_hf_hub()
     try:
         hub.utils.disable_progress_bars()
     except Exception:
         pass
     folder = MODELS / repo
-    cached=folder/filename
-    if str(MODELS).startswith("/content/drive/") and cached.is_file() and cached.stat().st_size>1048576:
-        with cached.open("rb") as stream:
-            if stream.read(4)==b"GGUF":
-                log("Reutilizando GGUF de Google Drive.")
-                return cached
+    cached = folder / filename
+    if _models_in_drive() and cached.is_file():
+        verify_size, verify_hash = expected_size, expected_hash
+        if verify_size is None or not verify_hash:
+            api_size, api_hash = _hf_sibling_expected(repo, filename)
+            if verify_size is None:
+                verify_size = api_size
+            if not verify_hash:
+                verify_hash = api_hash
+        if _cached_gguf_ok(cached, verify_size, verify_hash):
+            log("Reutilizando GGUF de Google Drive (tamano/hash verificados).")
+            return cached
+        log(f"GGUF en Google Drive no coincide con el tamano/hash esperado de "
+            f"{filename}; se descarta y se vuelve a descargar.")
+        try:
+            cached.unlink()
+        except OSError:
+            pass
     folder.mkdir(parents=True, exist_ok=True)
 
     baseline_bytes = _download_progress_bytes(folder, [filename])
@@ -3533,7 +3615,15 @@ def action_bootstrap(params):
         for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
             env.pop(key, None)
         # El mmproj se descarga/carga aparte (--mmproj), nunca como --shard.
-        model_paths = [ensure_model(params["repo"], filename) for filename in gguf_files]
+        gguf_sizes = (model_sizes if isinstance(model_sizes, list)
+                      and len(model_sizes) == len(gguf_files) else [])
+        gguf_hashes = (model_hashes if isinstance(model_hashes, list)
+                       and len(model_hashes) == len(gguf_files) else [])
+        model_paths = [
+            ensure_model(params["repo"], filename,
+                         gguf_sizes[index] if gguf_sizes else None,
+                         gguf_hashes[index] if gguf_hashes else None)
+            for index, filename in enumerate(gguf_files)]
         model_path = model_paths[0]
         mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None
         context, output, cfg = apply_gguf_limit(

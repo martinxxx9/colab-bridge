@@ -177,6 +177,118 @@ class UiLogBoundAuditTests(unittest.TestCase):
             self.assertIn("line 3999", w.log.toPlainText())
 
 
+class ExternalsAuditTests(unittest.TestCase):
+    def test_auxiliary_ggufs_filtered_and_mmproj_only_for_matching_model(self):
+        siblings = [
+            {"rfilename": "Qwen3-VL-8B-Q4_K_M.gguf", "size": 5 * 2**30},
+            {"rfilename": "Qwen3-VL-32B-Q4_K_M.gguf", "size": 18 * 2**30},
+            {"rfilename": "mmproj-Qwen3-VL-8B-BF16.gguf", "size": 2**30},
+            {"rfilename": "imatrix-Qwen3-VL-8B.gguf", "size": 3 * 2**20},
+            {"rfilename": "draft-Qwen3-VL-8B.gguf", "size": 2 * 2**20},
+            {"rfilename": "vocab.gguf", "size": 2 * 2**20},
+            {"rfilename": "model-imatrix-Q4_K_M.gguf", "size": 2 * 2**20},
+            {"rfilename": "model-draft.gguf", "size": 2 * 2**20},
+        ]
+        with mock.patch.object(models, "hf_json", return_value={"siblings": siblings}), \
+                mock.patch.object(models, "_gguf_metadata", return_value={}):
+            found = models.search("org/vl-GGUF")
+        self.assertEqual([m.file for m in found],
+                         ["Qwen3-VL-8B-Q4_K_M.gguf", "Qwen3-VL-32B-Q4_K_M.gguf"])
+        by_file = {m.file: m for m in found}
+        self.assertEqual(by_file["Qwen3-VL-8B-Q4_K_M.gguf"].projection,
+                         "mmproj-Qwen3-VL-8B-BF16.gguf")
+        self.assertTrue(by_file["Qwen3-VL-8B-Q4_K_M.gguf"].vision)
+        self.assertEqual(by_file["Qwen3-VL-32B-Q4_K_M.gguf"].projection, "")
+        self.assertFalse(by_file["Qwen3-VL-32B-Q4_K_M.gguf"].vision)
+        self.assertEqual(len(by_file["Qwen3-VL-8B-Q4_K_M.gguf"].file_sizes), 1)
+        self.assertEqual(by_file["Qwen3-VL-8B-Q4_K_M.gguf"].file_sizes[0], 5 * 2**30)
+
+    def test_multiple_safetensors_indices_warns_and_chooses_valid_one(self):
+        siblings = [
+            {"rfilename": "a.safetensors.index.json", "size": 1000},
+            {"rfilename": "b.safetensors.index.json", "size": 1000},
+            {"rfilename": "model-00001-of-00001.safetensors", "size": 4 * 2**30},
+            {"rfilename": "config.json", "size": 1000},
+            {"rfilename": "tokenizer.json", "size": 2000},
+        ]
+        data = {"siblings": siblings,
+                "config": {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+                           "max_position_embeddings": 131072, "num_hidden_layers": 36,
+                           "num_attention_heads": 32, "num_key_value_heads": 8,
+                           "head_dim": 128}}
+        indices = {
+            "a.safetensors.index.json": {"weight_map": {"a": "missing.safetensors"}},
+            "b.safetensors.index.json": {"weight_map": {
+                "a": "model-00001-of-00001.safetensors"}},
+        }
+
+        def fetch(_repo, name):
+            return indices[name]
+
+        with mock.patch.object(models, "hf_json", return_value=data), \
+                mock.patch.object(models, "hf_file_json", side_effect=fetch):
+            model = models.search("org/dual")[0]
+        self.assertEqual(model.backend, "vllm")
+        self.assertIn("Varios índices Safetensors", model.note)
+        self.assertIn("b.safetensors.index.json", model.note)
+        self.assertIn("model-00001-of-00001.safetensors", model.files)
+
+    def test_drive_gguf_cache_reused_only_if_size_and_hash_match(self):
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.MODELS = Path(tmp) / "models"
+            folder = agent.MODELS / "org/model"
+            folder.mkdir(parents=True)
+            cached = folder / "model.gguf"
+            payload = b"GGUF" + b"\0" * (1024 * 1024 + 100)
+            cached.write_bytes(payload)
+            import hashlib
+            digest = hashlib.sha256(payload).hexdigest()
+            hub = mock.Mock()
+            with mock.patch.object(agent, "ensure_hf_hub", return_value=hub), \
+                    mock.patch.object(agent, "_models_in_drive", return_value=True):
+                path = agent.ensure_model("org/model", "model.gguf",
+                                          len(payload), digest)
+                self.assertEqual(path, cached)
+                hub.hf_hub_download.assert_not_called()
+                # Mismo tamano pero hash distinto: no se reutiliza.
+                hub.hf_hub_download.side_effect = lambda **kw: str(cached)
+                with mock.patch.object(agent, "_hf_sibling_expected",
+                                       return_value=(len(payload), "0" * 64)):
+                    with self.assertRaises(RuntimeError):
+                        agent.ensure_model("org/model", "model.gguf")
+                hub.hf_hub_download.assert_called_once()
+
+    def test_drive_truncated_gguf_is_discarded_and_redownloaded(self):
+        agent = load_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent.MODELS = Path(tmp) / "models"
+            folder = agent.MODELS / "org/model"
+            folder.mkdir(parents=True)
+            cached = folder / "model.gguf"
+            truncated = b"GGUF" + b"\0" * (1024 * 1024 + 100)
+            cached.write_bytes(truncated)
+            expected_size = len(truncated) + 4096
+            downloaded = b"GGUF" + b"\1" * (expected_size - 4)
+            import hashlib
+            expected_hash = hashlib.sha256(downloaded).hexdigest()
+            hub = mock.Mock()
+
+            def fake_download(**_kwargs):
+                cached.write_bytes(downloaded)
+                return str(cached)
+
+            hub.hf_hub_download.side_effect = fake_download
+            with mock.patch.object(agent, "ensure_hf_hub", return_value=hub), \
+                    mock.patch.object(agent, "_models_in_drive", return_value=True), \
+                    mock.patch.object(agent, "_hf_sibling_expected",
+                                      return_value=(expected_size, expected_hash)):
+                path = agent.ensure_model("org/model", "model.gguf")
+            self.assertEqual(path, cached)
+            self.assertEqual(cached.stat().st_size, expected_size)
+            hub.hf_hub_download.assert_called_once()
+
+
 class HttpDeadlineAuditTests(unittest.TestCase):
     def _server(self):
         class Handler(BaseHTTPRequestHandler):

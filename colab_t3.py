@@ -3147,9 +3147,9 @@ def resolve_up_options(args, previous):
         raise ToolError("--model-sizes no valido.")
     if raw_hashes and not model_hashes:
         raise ToolError("--model-hashes no valido.")
-    if model_sizes and len(model_sizes) != len(model_files):
+    if model_sizes and len(model_sizes) != (len(model_files) if model_files else (1 if fmt == "gguf" else 0)):
         raise ToolError("--model-sizes debe tener un tamano por archivo de --model-files.")
-    if model_hashes and len(model_hashes) != len(model_files):
+    if model_hashes and len(model_hashes) != (len(model_files) if model_files else (1 if fmt == "gguf" else 0)):
         raise ToolError("--model-hashes debe tener un hash por archivo de --model-files.")
 
     if fmt == "safetensors":

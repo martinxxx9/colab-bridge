@@ -292,6 +292,11 @@ class Model:
                      *sampling, *reasoning]
             if self.files:
                 extra += ["--format", "gguf", "--model-files", ",".join(self.files)]
+            expected_manifest = len(self.files) if self.files else 1
+            if len(self.file_sizes) == expected_manifest:
+                extra += ["--model-sizes", ",".join(str(int(n)) for n in self.file_sizes)]
+            if len(self.file_hashes) == expected_manifest:
+                extra += ["--model-hashes", ",".join(str(h or "") for h in self.file_hashes)]
             download = self.download_gib or self.size
             if vision and self.projection:
                 download += self._projection_memory()
@@ -731,6 +736,20 @@ def _safe_sibling(item):
 
 GGUF_SHARD_RE = re.compile(
     r"^(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
+_GGUF_GENERIC_TOKENS = frozenset({
+    "gguf", "mmproj", "f16", "bf16", "f32", "fp16", "fp32", "fp8", "xs", "xxs", "nl"})
+_GGUF_AUX_TOKENS = frozenset({"imatrix", "draft", "vocab"})
+
+
+def _gguf_auxiliary_name(filename):
+    """True para proyectores, borradores, imatrix o vocabulario, no modelos."""
+    name = str(filename).rsplit("/", 1)[-1].lower()
+    if "mmproj" in name or re.search(r"(?:^|/)dflash-", filename, re.I):
+        return True
+    stem = name[:-5] if name.endswith(".gguf") else name
+    tokens = [token for token in re.split(r"[-_.]+", stem) if token]
+    return any(token in _GGUF_AUX_TOKENS or token.startswith("imatrix")
+               for token in tokens)
 
 
 def _gguf_sibling(item):
@@ -1009,7 +1028,7 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
     standalone = []
     for item in items:
         f = item["rfilename"]
-        if re.search("mmproj", f, re.I) or re.search(r"(?:^|/)dflash-", f, re.I):
+        if _gguf_auxiliary_name(f):
             continue
         match = GGUF_SHARD_RE.fullmatch(f)
         if match:
@@ -1017,27 +1036,47 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
             groups.setdefault(key, []).append((int(match.group("index")), item))
         else:
             standalone.append(item)
+    model_slots = len(groups) + len([item for item in standalone
+                                     if not (groups and item["rfilename"].startswith("ngram/"))])
 
     gated_note = _gated_note(gated)
 
+    def name_tokens(filename):
+        name = str(filename).rsplit("/", 1)[-1].lower()
+        if name.endswith(".gguf"):
+            name = name[:-5]
+        return {token for token in re.findall(r"[a-z0-9]+", name)
+                if len(token) >= 2 and not token.isdigit()
+                and token not in _GGUF_GENERIC_TOKENS
+                and not re.fullmatch(r"i?q\d+", token)}
+
     def projection_for(filename):
-        """Elige mmproj por carpeta/coincidencia de tokens; limitacion: si hay
-        varios proyectores compatibles en la misma carpeta decide por tamano."""
+        """Adjunta solo un mmproj de la misma carpeta que corresponda al modelo."""
         candidates = [i for i in items if re.search("mmproj", i["rfilename"], re.I)]
         if not candidates:
             return "", 0.0
         model_dir = filename.rsplit("/", 1)[0] if "/" in filename else ""
-        same_dir = [i for i in candidates
-                    if (i["rfilename"].rsplit("/", 1)[0] if "/" in i["rfilename"] else "") == model_dir]
-        pool = same_dir or candidates
-        tokens = {t.lower() for t in re.findall(r"[A-Za-z0-9]+", filename)
-                  if len(t) >= 3 and not t.isdigit()}
+        pool = [i for i in candidates
+                if (i["rfilename"].rsplit("/", 1)[0] if "/" in i["rfilename"] else "") == model_dir]
+        if not pool:
+            return "", 0.0
+        tokens = name_tokens(filename)
+        model_params = {token for token in re.findall(r"\d+(?:\.\d+)?b", filename.lower())}
         ranked = []
         for item in pool:
-            name = item["rfilename"]
-            lowered = name.lower()
-            score = sum(1 for token in tokens if token in lowered)
-            ranked.append((-score, item["size"], name, item))
+            projector_params = {token for token in
+                                re.findall(r"\d+(?:\.\d+)?b", item["rfilename"].lower())}
+            if model_params and projector_params and not (model_params & projector_params):
+                continue
+            score = len(tokens & name_tokens(item["rfilename"]))
+            if score > 0:
+                ranked.append((-score, item["size"], item["rfilename"], item))
+        if not ranked:
+            if len(pool) == 1 and model_slots == 1:
+                item = pool[0]
+                ranked.append((0, item["size"], item["rfilename"], item))
+            else:
+                return "", 0.0
         ranked.sort(key=lambda row: (row[0], row[1], row[2]))
         chosen = ranked[0][3]
         return chosen["rfilename"], chosen["size"] / 2**30
@@ -1053,11 +1092,14 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                 or [index for index, _ in ordered] != list(range(1, total + 1))):
             continue
         names = tuple(item["rfilename"] for _, item in ordered)
+        sizes = tuple(int(item["size"]) for _, item in ordered)
+        hashes = tuple(_sibling_hash(item) for _, item in ordered)
         size = sum(item["size"] for _, item in ordered)
         kv, limit, kv_known = _gguf_profile(_gguf_metadata(repo, names[0]))
         projection, projection_gib = projection_for(names[0])
         results.append(Model(prefix.rsplit("/", 1)[-1], repo, names[0], "Externo",
                              size / 2**30, kv, limit, files=names,
+                             file_sizes=sizes, file_hashes=hashes,
                              projection=projection, vision=bool(projection),
                              projection_gib=projection_gib,
                              download_gib=size / 2**30,
@@ -1084,6 +1126,8 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                 ngram_name = ngram["rfilename"]
                 ngram_quant = ngram_name.rsplit("/", 1)[-1].removesuffix(".gguf").rsplit("-", 1)[-1]
                 names = (main["rfilename"], ngram_name)
+                sizes = (int(main["size"]), int(ngram["size"]))
+                hashes = (_sibling_hash(main), _sibling_hash(ngram))
                 download = (main["size"] + ngram["size"]) / 2**30
                 results.append(Model(
                     f"{prefix.rsplit('/', 1)[-1]} · {ngram_quant} engram",
@@ -1091,7 +1135,8 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                     projection=projection, projection_gib=projection_gib,
                     params_total_b=35, params_active_b=3,
                     quant_label=f"{quant} · GSQ-RCO uncensored/abliterated",
-                    download_gib=download, files=names, vision=bool(projection),
+                    download_gib=download, files=names,
+                    file_sizes=sizes, file_hashes=hashes, vision=bool(projection),
                     license=license_id, gated=gated, kv_known=kv_known,
                     note=base_note("El shard ngram se carga en RAM; se pasa como shard adicional.")))
 
@@ -1103,6 +1148,8 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
             continue
         kv, meta_limit, kv_known = _gguf_profile(_gguf_metadata(repo, f))
         projection, projection_gib = projection_for(f)
+        item_sizes = (int(item["size"]),)
+        item_hashes = (_sibling_hash(item),)
         if repo == ABIRAY_I1_REPO:
             quant = f.rsplit("-", 1)[-1].removesuffix(".gguf")
             results.append(Model(f[:-5], repo, f, "Externo", item["size"] / 2**30,
@@ -1110,6 +1157,7 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                                  projection_gib=projection_gib, params_total_b=35,
                                  params_active_b=3, quant_label=quant,
                                  vision=bool(projection),
+                                 file_sizes=item_sizes, file_hashes=item_hashes,
                                  download_gib=item["size"] / 2**30,
                                  license=license_id, gated=gated, kv_known=kv_known,
                                  note=base_note()))
@@ -1118,6 +1166,7 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                 f[:-5], repo, f, "Externo", item["size"] / 2**30, kv, meta_limit,
                 projection=projection, projection_gib=projection_gib,
                 vision=bool(projection),
+                file_sizes=item_sizes, file_hashes=item_hashes,
                 download_gib=item["size"] / 2**30,
                 license=license_id, gated=gated, kv_known=kv_known,
                 note=base_note()))
@@ -1147,39 +1196,55 @@ def inspect_repo(repo, data):
     size_by_name = {i["rfilename"]: i["size"] for i in root_shards}
     index_items = [i for i in safe
                    if i["rfilename"].lower().endswith(".safetensors.index.json")]
-    root_index_items = [i for i in index_items if "/" not in i["rfilename"]]
-    index_item = (sorted(root_index_items, key=lambda i: i["rfilename"])[0]
-                  if root_index_items else None)
+    root_index_items = sorted([i for i in index_items if "/" not in i["rfilename"]],
+                              key=lambda i: i["rfilename"])
+    index_item = None
     problem_note = ""
     chosen_index = None
     selected = []
-    if index_items and index_item is None:
+    multiple_index_note = ""
+    if index_items and not root_index_items:
         problem_note = ("El índice Safetensors está en una subcarpeta; el conjunto "
                         "debe estar en la raíz del repositorio.")
-    elif index_item is not None:
-        index_name = index_item["rfilename"]
-        try:
-            index_doc = (data.get("safetensors_index")
-                         if isinstance(data.get("safetensors_index"), dict)
-                         else hf_file_json(repo, index_name))
-            weight_map = index_doc.get("weight_map") if isinstance(index_doc, dict) else None
-            if not isinstance(weight_map, dict) or not weight_map:
-                raise ValueError("index sin weight_map")
-            shard_names = sorted(set(weight_map.values()))
-            if not all(isinstance(name, str) and _safe_model_filename(name)
-                       and name.lower().endswith(".safetensors") for name in shard_names):
-                raise ValueError("index con shard no válido")
-            if any("/" in name for name in shard_names):
-                problem_note = ("El índice Safetensors apunta a subcarpetas; el "
-                                "conjunto debe estar en la raíz del repositorio.")
-            else:
+    elif root_index_items:
+        candidate_note = ""
+        for candidate in root_index_items:
+            index_name = candidate["rfilename"]
+            try:
+                index_doc = (data.get("safetensors_index")
+                             if len(root_index_items) == 1
+                             and isinstance(data.get("safetensors_index"), dict)
+                             else hf_file_json(repo, index_name))
+                weight_map = index_doc.get("weight_map") if isinstance(index_doc, dict) else None
+                if not isinstance(weight_map, dict) or not weight_map:
+                    raise ValueError("index sin weight_map")
+                shard_names = sorted(set(weight_map.values()))
+                if not all(isinstance(name, str) and _safe_model_filename(name)
+                           and name.lower().endswith(".safetensors") for name in shard_names):
+                    raise ValueError("index con shard no válido")
+                if any("/" in name for name in shard_names):
+                    candidate_note = ("El índice Safetensors apunta a subcarpetas; el "
+                                      "conjunto debe estar en la raíz del repositorio.")
+                    continue
                 missing = [name for name in shard_names if name not in size_by_name]
                 if missing:
-                    problem_note = "Falta un shard listado en el índice Safetensors; el modelo no es instalable."
-            selected = shard_names
-            chosen_index = index_item
-        except Exception:
-            problem_note = "Índice Safetensors ausente o ilegible; no se puede validar el conjunto de shards."
+                    candidate_note = "Falta un shard listado en el índice Safetensors; el modelo no es instalable."
+                    continue
+                index_item = candidate
+                selected = shard_names
+                chosen_index = candidate
+                break
+            except Exception:
+                candidate_note = "Índice Safetensors ausente o ilegible; no se puede validar el conjunto de shards."
+        if chosen_index is None:
+            problem_note = candidate_note or (
+                "Índice Safetensors ausente o ilegible; no se puede validar el conjunto de shards.")
+        elif len(root_index_items) > 1:
+            others = ", ".join(item["rfilename"] for item in root_index_items
+                               if item["rfilename"] != chosen_index["rfilename"])
+            multiple_index_note = (
+                f"Varios índices Safetensors en la raíz; se usa "
+                f"{chosen_index['rfilename']} y se ignoran: {others}.")
     elif len(root_shards) > 1:
         # Un juego estándar y completo prefix-00001-of-NNNNN.safetensors es
         # determinista aunque falte el índice; cualquier mezcla ambigua se rechaza.
@@ -1267,6 +1332,8 @@ def inspect_repo(repo, data):
                 "Exige codigo remoto (auto_map/trust_remote_code); rechazado por seguridad."
                 if reason == "remote-code" else
                 "Sin motor compatible conocido; no se simula soporte.")
+    if multiple_index_note:
+        note = (note + " " if note else "") + multiple_index_note
     limit = 32768
     for key in ("max_position_embeddings", "max_model_len", "n_ctx"):
         value = config.get(key)
