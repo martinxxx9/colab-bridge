@@ -32,6 +32,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -779,6 +780,35 @@ def _atomic_write_bytes(path, data, mode=None):
             tmp.unlink(missing_ok=True)
 
 
+def _ensure_private_file(path, mode=0o600):
+    """POSIX: asegura modo privado en un archivo regular sin seguir symlinks."""
+    if os.name == "nt":
+        return True
+    path = Path(path)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if stat.S_IMODE(info.st_mode) != mode:
+            os.fchmod(fd, mode)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _migrate_legacy_state(target=None):
     """Copia una sola vez el estado legacy ~/.colab-t3 al directorio nuevo.
 
@@ -803,7 +833,10 @@ def _migrate_legacy_state(target=None):
             if source.is_file() and not destination.exists():
                 mode = 0o600 if name == "state.json" else None
                 _atomic_write_bytes(destination, source.read_bytes(), mode=mode)
-        if (target / "state.json").is_file():
+        state_file = target / "state.json"
+        # Un estado preexistente de una migracion parcial tambien debe quedar
+        # privado; sin pisar su contenido y sin seguir symlinks.
+        if _ensure_private_file(state_file) and state_file.is_file():
             _atomic_write_bytes(target / LEGACY_MIGRATION_MARKER,
                                 b"migrated from ~/.colab-t3\n")
             return True
