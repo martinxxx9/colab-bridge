@@ -70,9 +70,15 @@ class VisionAuditTests(unittest.TestCase):
         self.assertFalse(models.config_vision({"image_token_index": 1}, "Custom"))
 
     def test_vision_still_detected_by_vision_config_and_known_vl_architecture(self):
-        self.assertTrue(models.config_vision({"vision_config": {}}, "Custom"))
+        # Un vision_config vacio no declara vision; con contenido si.
+        self.assertFalse(models.config_vision({"vision_config": {}}, "Custom"))
+        self.assertTrue(models.config_vision({"vision_config": {"depth": 24}}, "Custom"))
         self.assertTrue(models.config_vision({}, "Qwen2_5_VLForConditionalGeneration"))
         self.assertTrue(models.config_vision({}, "Gemma3ForConditionalGeneration"))
+        self.assertTrue(models.config_vision({}, "Mistral3ForConditionalGeneration"))
+        self.assertTrue(models.config_vision({}, "Llama4ForConditionalGeneration"))
+        self.assertTrue(models.config_vision({"model_type": "mistral3"}, "Custom"))
+        self.assertTrue(models.config_vision({"model_type": "llama4"}, "Custom"))
         self.assertTrue(models.config_vision({"model_type": "qwen2_vl"}, "Custom"))
         self.assertFalse(models.config_vision({"model_type": "qwen2_vl_audio"}, "Custom"))
         self.assertFalse(models.config_vision({"model_type": "vision_encoder"}, "Custom"))

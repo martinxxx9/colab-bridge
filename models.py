@@ -67,7 +67,9 @@ def normalize_category(value):
 _VISION_ARCHITECTURES = frozenset({
     "qwen2vlforconditionalgeneration", "qwen2_5_vlforconditionalgeneration",
     "qwen3vlforconditionalgeneration", "gemma3forconditionalgeneration",
-    "pixtralforconditionalgeneration", "llavaforconditionalgeneration",
+    "pixtralforconditionalgeneration", "mistral3forconditionalgeneration",
+    "llama4forconditionalgeneration",
+    "llavaforconditionalgeneration",
     "llavanextforconditionalgeneration", "idefics2forconditionalgeneration",
     "idefics3forconditionalgeneration", "internvlforconditionalgeneration",
     "minicpmvforconditionalgeneration", "mllamaforconditionalgeneration",
@@ -75,26 +77,31 @@ _VISION_ARCHITECTURES = frozenset({
 # model_type VL exactos (nunca coincidencias por substring).
 _VISION_MODEL_TYPES = frozenset({
     "qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe",
-    "pixtral", "llava", "llava_next",
+    "pixtral", "mistral3", "llama4", "llava", "llava_next",
     "idefics2", "idefics3", "internvl", "mllama", "minicpmv",
 })
 
 
 def config_vision(config, architecture="", model_type=""):
-    """Vision solo por vision_config/vision_tower, arquitectura VL conocida
-    o model_type VL exacto.
+    """Vision solo por vision_config/vision_tower no vacios, arquitectura VL
+    conocida o model_type VL exacto.
 
-    preprocessor_config.json, processor_config.json o un sufijo generico
-    ForConditionalGeneration (audio, texto, etc.) no declaran vision.
+    Un vision_config vacio no declara vision; preprocessor_config.json,
+    processor_config.json o un sufijo generico ForConditionalGeneration
+    (audio, texto, etc.) tampoco.
     """
     config = config if isinstance(config, dict) else {}
-    for key in ("vision_config", "vision_tower"):
-        if isinstance(config.get(key), dict) or config.get(key):
-            return True
+    containers = [config]
     text_config = config.get("text_config")
     if isinstance(text_config, dict):
+        containers.append(text_config)
+    for container in containers:
         for key in ("vision_config", "vision_tower"):
-            if isinstance(text_config.get(key), dict) or text_config.get(key):
+            value = container.get(key)
+            if isinstance(value, dict):
+                if value:
+                    return True
+            elif value:
                 return True
     arch = str(architecture or ((config.get("architectures") or [""])[0]) or "").lower()
     if arch in _VISION_ARCHITECTURES:
@@ -1231,7 +1238,7 @@ def inspect_repo(repo, data):
     if "config.json" in root_names:
         family = f"{architecture} {model_type}".lower()
         wants_vision_config = any(tag in family for tag in (
-            "mistral3", "vl", "vision", "gemma3", "pixtral", "llava", "internvl"))
+            "mistral3", "llama4", "vl", "vision", "gemma3", "pixtral", "llava", "internvl"))
         if (not architecture or not config
                 or (wants_vision_config and not config_vision(config, architecture, model_type))
                 or (not offline and kv_kib_from_config(config) is None)):

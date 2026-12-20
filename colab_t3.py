@@ -3824,7 +3824,12 @@ def _cmd_up_locked(args):
             f"(health={check['health_status']}, models={check['models_status']}): {check['detail']}"
         )
     ok(f"Endpoint operativo: {base_url}  |  modelos: {', '.join(check['models'])}")
-    has_vision_contract = bool(state.get("mmproj_file") or state.get("vision"))
+    # En GGUF la vision exige proyector mmproj: un --vision manual sin mmproj
+    # no debe lanzar un smoke de imagen condenado a fallar. En Safetensors el
+    # motor declara vision por arquitectura/config sin mmproj.
+    has_vision_contract = bool(
+        state.get("mmproj_file")
+        or (state.get("vision") and state.get("format") != "gguf"))
     if opts["smoke"]:
         step("Probando una peticion de chat minima (smoke test)...")
         vision_report = {}

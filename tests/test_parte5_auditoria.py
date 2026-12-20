@@ -84,6 +84,58 @@ class ReconnectOpenCodeTests(unittest.TestCase):
             context=4096, output=2048, served_model_id="m")
 
 
+class VisionSmokeContractTests(unittest.TestCase):
+    def _run_up(self, args_extra):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        bootstrap = {"ok": True, "reused": False, "gpu_name": "NVIDIA A100",
+                     "vram_gib": 40.0, "driver": "1", "context": 8192, "output": 4096,
+                     "alias": ct.DEFAULT_ALIAS, "served_model_id": ct.DEFAULT_ALIAS,
+                     "port": 8090, "api_key": "k", "instance_id": "i", "config_hash": "h"}
+        args = ct.build_parser().parse_args([
+            "up", "--session", "s", "--no-configure", "--tunnel", "ssh", *args_extra])
+        seen = {}
+
+        def smoke(base, key, model, backend="llamacpp", has_vision=False, vision_report=None):
+            seen["has_vision"] = has_vision
+            return True, "0.2s"
+
+        patches = [
+            mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab.exe")),
+            mock.patch.object(ct, "get_sessions", return_value={"s": {"hardware": "A100"}}),
+            mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")),
+            mock.patch.object(ct, "port_in_use", return_value=False),
+            mock.patch.object(ct, "run_remote", return_value=(0, "", bootstrap)),
+            mock.patch.object(ct, "open_ssh_tunnel",
+                              return_value=("http://127.0.0.1:18080/v1", 123)),
+            mock.patch.object(ct, "check_endpoint",
+                              return_value={"ok": True, "health_status": 200,
+                                            "models_status": 200,
+                                            "models": [ct.DEFAULT_ALIAS], "detail": ""}),
+            mock.patch.object(ct, "smoke_chat", side_effect=smoke),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.assertEqual(ct.cmd_up(args), 0)
+        return json.loads(ct.state_path().read_text(encoding="utf-8")), seen
+
+    def test_manual_gguf_vision_without_mmproj_skips_vision_smoke(self):
+        state, seen = self._run_up([
+            "--repo", "org/custom-GGUF", "--model-file", "model-Q4_K_M.gguf", "--vision"])
+        self.assertEqual(state.get("mmproj_file"), "")
+        self.assertFalse(seen["has_vision"])
+        self.assertFalse(state["vision_ok"])
+
+    def test_default_gguf_with_mmproj_runs_vision_smoke(self):
+        state, seen = self._run_up([])
+        self.assertTrue(state.get("mmproj_file"))
+        self.assertTrue(seen["has_vision"])
+        self.assertTrue(state["vision_ok"])
+
+
 @unittest.skipUnless(find_spec("PySide6"), "PySide6 no instalado")
 class ServerDownOnlineTests(unittest.TestCase):
     @classmethod
