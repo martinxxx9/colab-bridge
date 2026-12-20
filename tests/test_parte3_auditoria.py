@@ -360,23 +360,23 @@ class ContextAndKvAuditTests(unittest.TestCase):
         self.assertEqual(vision.context(40, True), 131072)
 
     def test_gguf_cli_passes_kv_size_and_projection_to_agent(self):
-        llamas = [m for m in models.catalog("Q4_K_M")
-                  if m.repo == "bartowski/Llama-3.3-70B-Instruct-GGUF"]
-        self.assertTrue(llamas)
-        llama = max(llamas, key=lambda m: m.size)
-        args = cli.build_parser().parse_args(llama.args(8192, False))
-        self.assertEqual(args.kv_kib, llama.kv)
-        self.assertAlmostEqual(args.size_gib, llama.size, places=2)
+        officials = [m for m in models.catalog("Q4_K_M")
+                     if m.repo == "ggml-org/Qwen4-35B-A3B-GGUF"]
+        self.assertTrue(officials)
+        official = max(officials, key=lambda m: m.size)
+        args = cli.build_parser().parse_args(official.args(8192, False))
+        self.assertEqual(args.kv_kib, official.kv)
+        self.assertAlmostEqual(args.size_gib, official.size, places=2)
         opts = cli.resolve_up_options(args, {})
-        self.assertEqual(opts["kv_kib"], llama.kv)
-        self.assertAlmostEqual(opts["size_gib"], llama.size, places=2)
+        self.assertEqual(opts["kv_kib"], official.kv)
+        self.assertAlmostEqual(opts["size_gib"], official.size, places=2)
         # CLI manual sin --kv-kib/--size-gib: se toman del catalogo local.
         manual = cli.build_parser().parse_args([
-            "up", "--repo", llama.repo, "--model-file", llama.file,
-            "--context-limit", str(llama.limit)])
+            "up", "--repo", official.repo, "--model-file", official.file,
+            "--context-limit", str(official.limit)])
         opts_manual = cli.resolve_up_options(manual, {})
-        self.assertEqual(opts_manual["kv_kib"], llama.kv)
-        self.assertAlmostEqual(opts_manual["size_gib"], llama.size, places=2)
+        self.assertEqual(opts_manual["kv_kib"], official.kv)
+        self.assertAlmostEqual(opts_manual["size_gib"], official.size, places=2)
         qwen = next(m for m in models.catalog("Q4_K_M")
                     if m.repo == "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF")
         with_vision = cli.resolve_up_options(
@@ -469,10 +469,10 @@ class ContextAndKvAuditTests(unittest.TestCase):
 
     def test_catalog_fallback_only_lends_limit_not_kv_or_size(self):
         args = cli.build_parser().parse_args([
-            "up", "--repo", "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF",
+            "up", "--repo", "unsloth/Qwen3.5-9B-GGUF",
             "--model-file", "otro-archivo-Q8_0.gguf", "--no-mmproj"])
         opts = cli.resolve_up_options(args, {})
-        self.assertEqual(opts["context_limit"], 32768)
+        self.assertEqual(opts["context_limit"], 262144)
         self.assertEqual(opts["kv_kib"], 128)
         self.assertEqual(opts["size_gib"], 0.0)
         self.assertEqual(opts["projection_gib"], 0.0)

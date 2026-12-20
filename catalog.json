@@ -1,16 +1,11 @@
-﻿[
+[
  ["Qwen4 35B A3B Cyber","sergiogmn/Qwen4-35B-A3B-Cyber-GGUF","Programación",30.63,40.75,80,131072,"mmproj-Qwen4-35B-A3B-BF16.gguf","","",0.84,"apache-2.0",false,false],
  ["Qwen4 35B A3B (official)","ggml-org/Qwen4-35B-A3B-GGUF","General",30.63,null,80,131072,"mmproj-Qwen4-35B-A3B-Q8_0.gguf","Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf,Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf,Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf","Q4_K_M · 35B total / 3B active",0.57,"apache-2.0",false,false],
  ["Qwen3.8 Flash Next (experimental)","ggml-org/Qwen3.8-Flash-Next-GGUF","Razonamiento",77.42,null,96,262144,"mmproj-Qwen3.8-Flash-Next-Q8_0.gguf","Qwen3.8-Flash-Next-Q2_K-00001-of-00002.gguf,Qwen3.8-Flash-Next-Q2_K-00002-of-00002.gguf","Q2_K · 177B total / 6B active · CPU/RAM offload required; not automatic yet",0.57,"qwen-community-1.0",false,true],
  ["Qwen4 35B A3B Uncensored","benthecarman/Qwen4-35B-A3B-uncensored-GGUF","General",30.15,null,80,131072,"","Qwen4-35B-A3B-uncensored-IQ4_XS.gguf","IQ4_XS · 35B total / 3B active · community uncensored",null,"apache-2.0",false,false],
  ["Muse Glimmer 1.5 30B (Meta INT4)","meta-models/Muse-Glimmer-1.5-30B-GGUF","General",14.61,null,52,1048576,"mmproj-Muse-Glimmer-1.5-30B-INT4.gguf","Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf","INT4-Q4_K · 29.6B dense · QAD official",1.55,"apache-2.0",false,false],
  ["Qwen3.8 Flash Next Uncensored","mradermacher/Qwen3.8-Flash-Next-Uncensored-GGUF","Razonamiento",74.92,null,96,262144,"","Qwen3.8-Flash-Next-Uncensored.Q2_K.gguf","Q2_K · 177B total / 6B active · community uncensored; CPU/RAM offload required",null,"qwen-community-1.0",false,true],
- ["Qwen3 Coder 30B A3B","unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF","Programación",17.28,23.37,96,131072,"","","",null,"apache-2.0",false,false],
- ["Qwen2.5 Coder 32B","bartowski/Qwen2.5-Coder-32B-Instruct-GGUF","Programación",18.49,25.04,256,32768,"","","",null,"apache-2.0",false,false],
- ["Qwen2.5 Coder 14B","bartowski/Qwen2.5-Coder-14B-Instruct-GGUF","Programación",8.37,11.29,192,32768,"","","",null,"apache-2.0",false,false],
- ["Qwen2.5 Coder 7B","bartowski/Qwen2.5-Coder-7B-Instruct-GGUF","Programación",4.36,5.82,56,32768,"","","",null,"apache-2.0",false,false],
- ["Qwen3 8B","unsloth/Qwen3-8B-GGUF","Razonamiento",4.68,6.26,144,32768,"","","",null,"apache-2.0",false,false],
- ["Llama 3.3 70B","bartowski/Llama-3.3-70B-Instruct-GGUF","General",39.60,null,320,131072,"","","",null,"llama3.3",false,false],
- ["Qwen2.5 Coder 3B","bartowski/Qwen2.5-Coder-3B-Instruct-GGUF","Programación",1.80,2.37,36,32768,"","","",null,"qwen-research",false,false],
- ["Qwen3 4B Instruct 2507","unsloth/Qwen3-4B-Instruct-2507-GGUF","General",2.33,3.08,144,131072,"","","",null,"apache-2.0",false,false]
+ ["Qwen3.5 9B (vision)","unsloth/Qwen3.5-9B-GGUF","General",5.29,null,32,262144,"mmproj-BF16.gguf","Qwen3.5-9B-Q4_K_M.gguf","Q4_K_M · 9.6B dense · vision",0.86,"apache-2.0",false,false],
+ ["Qwen3.5 4B (vision)","unsloth/Qwen3.5-4B-GGUF","General",2.55,null,32,262144,"mmproj-BF16.gguf","Qwen3.5-4B-Q4_K_M.gguf","Q4_K_M · 4.7B dense · vision",0.63,"apache-2.0",false,false],
+ ["Nemotron Labs Cascade 3 30B A3B","Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF","Razonamiento",22.83,null,6,1048576,"","cascade-3-Q4_K_M.gguf","Q4_K_M · 30B total / 3B active · hybrid Mamba/MoE · community quantization",null,"openmdw-1.1",false,false]
 ]

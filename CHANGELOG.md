@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Catálogo
+
+- El catálogo mantiene solo modelos de 2026 y añade Qwen3.5 9B y Qwen3.5 4B (GGUF Q4_K_M con visión, 262 144 tokens de contexto) como opciones modernas para una T4; Qwen3.5 9B es el modelo sugerido en T4.
+- Qwen3.5 4B y Qwen3.5 9B salen de «Más modelos» al pasar al catálogo principal.
+- Se añade Nemotron Labs Cascade 3 30B A3B (GGUF Q4_K_M comunitario de 22.83 GiB, 30B totales / 3B activos, contexto de 1 048 576 tokens, licencia OpenMDW-1.1) con razonamiento activado y muestreo recomendado (temperatura 1.0, top_p 0.95, top_k 0). No cabe en T4/L4; requiere A100 40 GB o superior.
+
 ## 1.5.2 — 2026-12-19
 
 Visión y vídeo de Muse Glimmer 1.5 (mmproj en el catálogo, pin de llama.cpp actualizado a b13489).

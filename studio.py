@@ -2834,9 +2834,9 @@ class Studio(QWidget):
                 self.tiles.append(t)
         else:
             items = self.remote or list(models.catalog(self.quant.currentText(), self.catalog_path))
-            # Perfil verificado con una lectura real desde OpenCode en una T4.
+            # Perfil sugerido en T4 entre los modelos de 2026 del catalogo.
             if not self.remote and "T4" in self.info["gpu_name"].split() and self.quant.currentText() == "Q4_K_M":
-                items.sort(key=lambda m: m.repo != "unsloth/Qwen3-8B-GGUF")
+                items.sort(key=lambda m: m.repo != "unsloth/Qwen3.5-9B-GGUF")
             if not self.remote:
                 # Categorias nuevas del catalogo remoto: clave canonica + opcion filtrable.
                 known = {self.category.itemData(i) for i in range(self.category.count())}

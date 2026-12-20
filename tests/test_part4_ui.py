@@ -278,7 +278,7 @@ class Part4DesktopTests(unittest.TestCase):
         w = self.make(dont_show=False)
         w.info = {"gpu_name": "Tesla T4", "vram_gib": 15, "free_gib": 14.56}
         w.show_page(1)
-        w.category.setCurrentIndex(w.category.findData("Coding"))
+        w.category.setCurrentIndex(w.category.findData("General"))
         w.context.setCurrentIndex(w.context.findText("8192"))
         self.app.processEvents()
         enabled = [i for i, tile in enumerate(w.tiles) if tile.isEnabled()]

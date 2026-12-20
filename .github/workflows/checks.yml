@@ -49,12 +49,12 @@ jobs:
         run: python -m mypy --ignore-missing-imports --explicit-package-bases bridge.py models.py backends.py colab_t3.py remote/agent.py
       - name: Audit pinned dependencies
         run: python -m pip_audit -r requirements-win.txt
-      - name: Run offline test suite with coverage
+      - name: Run offline test suite
         env:
           COLAB_T3_HOME: ${{ runner.temp }}/colab-bridge-test
-        run: |
-          python -m coverage run --include="studio.py,bridge.py,models.py,backends.py,colab_t3.py,galician.py,remote/agent.py" -m unittest discover -s tests -v
-          python -m coverage report --show-missing --fail-under=60
+        run: python -m coverage run --include="studio.py,bridge.py,models.py,backends.py,colab_t3.py,galician.py,remote/agent.py" -m unittest discover -s tests -v
+      - name: Report coverage
+        run: python -m coverage report --show-missing --fail-under=60
   build:
     runs-on: windows-latest
     timeout-minutes: 30

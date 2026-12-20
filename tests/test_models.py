@@ -141,8 +141,45 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(flash.compatibility("NVIDIA RTX PRO 6000", 95, "12.0")[0], "incompatible")
         self.assertEqual(flash.compatibility("NVIDIA RTX PRO 6000", 95, "12.0")[1], "requires-offload")
         self.assertEqual(flash.context(95), 0)
-        self.assertEqual(rows["bartowski/Llama-3.3-70B-Instruct-GGUF"].license, "llama3.3")
-        self.assertEqual(rows["unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"].kv, 96)
+        qwen9 = rows["unsloth/Qwen3.5-9B-GGUF"]
+        qwen4 = rows["unsloth/Qwen3.5-4B-GGUF"]
+        self.assertEqual((qwen9.kv, qwen9.limit, qwen4.kv, qwen4.limit),
+                         (32, 262144, 32, 262144))
+        self.assertAlmostEqual(qwen9.size, 5.29, places=2)
+        self.assertAlmostEqual(qwen9.projection_gib, 0.86, places=2)
+        self.assertEqual(qwen9.projection, "mmproj-BF16.gguf")
+        self.assertEqual(qwen9.license, "apache-2.0")
+        self.assertAlmostEqual(qwen4.size, 2.55, places=2)
+        self.assertAlmostEqual(qwen4.projection_gib, 0.63, places=2)
+        nemotron = rows["Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"]
+        self.assertAlmostEqual(nemotron.size, 22.83, places=2)
+        self.assertEqual((nemotron.kv, nemotron.kv_known, nemotron.limit),
+                         (6, True, 1048576))
+        self.assertEqual(nemotron.license, "openmdw-1.1")
+        self.assertEqual(nemotron.category, "Reasoning")
+        self.assertTrue(nemotron.reasoning)
+        self.assertEqual(nemotron.file, "cascade-3-Q4_K_M.gguf")
+        self.assertAlmostEqual(nemotron.temperature, 1.0)
+        self.assertAlmostEqual(nemotron.top_p, 0.95)
+        self.assertEqual(nemotron.top_k, 0)
+        self.assertFalse(nemotron.requires_offload)
+        self.assertEqual(nemotron.context(39), 1048576)
+        self.assertEqual(nemotron.context(14.56), 0)
+        args = cli.build_parser().parse_args(nemotron.args(8192, False))
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["model_file"], "cascade-3-Q4_K_M.gguf")
+        self.assertEqual(opts["quant"], "Q4_K_M")
+        self.assertEqual(opts["context_limit"], 1048576)
+        self.assertEqual(opts["kv_kib"], 6)
+        self.assertEqual(opts["top_k"], 0)
+        self.assertTrue(opts["reasoning"])
+        # La cuantizacion nativa tambien aparece al elegir Q6_K con su etiqueta real.
+        native = [m for m in models.catalog("Q6_K")
+                  if m.repo == "Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"]
+        self.assertEqual(len(native), 1)
+        self.assertEqual(native[0].file, "cascade-3-Q4_K_M.gguf")
+        self.assertEqual(native[0].quant, "Q4_K_M")
+        self.assertIn("Q4_K_M", native[0].name)
         # El tamano del mmproj entra en memoria y descarga solo con vision activa.
         self.assertGreater(cyber.memory(8192, True) - cyber.memory(8192, False), 0.8)
         self.assertIsInstance(cyber._projection_memory(), float)

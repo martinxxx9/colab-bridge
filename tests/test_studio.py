@@ -175,6 +175,11 @@ class Desktop(unittest.TestCase):
 
     def test_live_progress(self):
         w = self.w
+        # El registro de Windows del runner puede desactivar animaciones; aqui
+        # probamos la barra activa y test_part4_ui cubre reduce-motion.
+        motion = patch.object(studio, "reduce_motion_enabled", return_value=False)
+        motion.start()
+        self.addCleanup(motion.stop)
         w.job = "reserve"
         w.controls()
         w.consume("Solicitando A100...\n")
@@ -710,15 +715,15 @@ class Desktop(unittest.TestCase):
         w = self.w
         w.info = {"gpu_name": "Tesla T4", "free_gib": 14.56, "vram_gib": 15}
         w.show_page(1)
-        self.assertEqual(w.selected[0].repo, "unsloth/Qwen3-8B-GGUF")
-        self.assertEqual(w.selected[1], 32768)
-        w.category.setCurrentIndex(1)
+        self.assertEqual(w.selected[0].repo, "unsloth/Qwen3.5-9B-GGUF")
+        self.assertEqual(w.selected[1], 131072)
+        w.category.setCurrentIndex(w.category.findData("General"))
         self.assertEqual(w.selected[0].category, w.category.currentData())
-        self.assertEqual(w.category.currentText(), "Coding")
+        self.assertEqual(w.category.currentText(), "General")
         w.set_language("es")
         w.show_page(1)
-        w.category.setCurrentIndex(1)
-        self.assertEqual(w.category.currentText(), "Programación")
+        w.category.setCurrentIndex(w.category.findData("General"))
+        self.assertEqual(w.category.currentText(), "General")
         self.assertEqual(w.selected[0].category, w.category.currentData())
 
     def test_vram_filter(self):

@@ -44,7 +44,7 @@ class TestCatalog(unittest.TestCase):
             self.assertIn(",", shards)
             for shard in shards.split(","):
                 self.assertTrue(shard.strip().endswith(".gguf"))
-        self.assertEqual(len(rows), 14)
+        self.assertEqual(len(rows), 9)
 
     @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
     def test_head_check_reports_missing_rows(self):
@@ -55,12 +55,12 @@ class TestCatalog(unittest.TestCase):
         seen = []
         def head(url):
             seen.append(url)
-            if "Llama-3.3-70B" in url:
+            if "Qwen4-35B-A3B-uncensored-IQ4_XS" in url:
                 return 404
             return 200
         missing = studio.catalog_missing_files(path, head=head)
         self.assertEqual(len(missing), 1)
-        self.assertIn("Llama-3.3-70B", missing[0][1])
+        self.assertIn("Qwen4-35B-A3B-uncensored-IQ4_XS", missing[0][1])
         self.assertTrue(any("ggml-org" not in url for url in seen))
 
     @unittest.skipUnless(HAS_QT, "PySide6 no instalado")
