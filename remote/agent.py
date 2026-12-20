@@ -1099,7 +1099,9 @@ def _open_remaining():
     state = getattr(_OPEN_STATE, "state", None)
     if state is None:
         return None
-    return state["deadline"] - time.monotonic()
+    remaining = state["deadline"] - time.monotonic()
+    cap = state.get("max_timeout")
+    return min(remaining, cap) if cap is not None else remaining
 
 
 def _register_open_socket(sock):
@@ -1110,6 +1112,9 @@ def _register_open_socket(sock):
         state["sock"] = sock
         expired = state["expired"]
         remaining = state["deadline"] - time.monotonic()
+        cap = state.get("max_timeout")
+        if cap is not None:
+            remaining = min(remaining, cap)
     if expired or remaining <= 0:
         try:
             sock.close()
@@ -1117,7 +1122,7 @@ def _register_open_socket(sock):
             pass
         raise TimeoutError("tiempo total agotado")
     try:
-        sock.settimeout(max(0.05, remaining))
+        sock.settimeout(max(0.001, remaining))
     except OSError:
         pass
 
@@ -1128,7 +1133,7 @@ class _BoundedHTTPConnection(http.client.HTTPConnection):
         if remaining is not None:
             if remaining <= 0:
                 raise TimeoutError("tiempo total agotado")
-            self.timeout = max(0.05, remaining)
+            self.timeout = max(0.001, remaining)
         super().connect()
         _register_open_socket(self.sock)
 
@@ -1139,7 +1144,7 @@ class _BoundedHTTPSConnection(http.client.HTTPSConnection):
         if remaining is not None:
             if remaining <= 0:
                 raise TimeoutError("tiempo total agotado")
-            self.timeout = max(0.05, remaining)
+            self.timeout = max(0.001, remaining)
         super().connect()
         _register_open_socket(self.sock)
 
@@ -1154,13 +1159,15 @@ class _BoundedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_BoundedHTTPSConnection, req, context=self._context)
 
 
-def _open_with_deadline(opener, req, deadline):
+def _open_with_deadline(opener, req, deadline, max_timeout=None):
     """Abre la peticion con la cota total cubriendo conexion y cabeceras."""
-    remaining = deadline - time.monotonic()
+    now = time.monotonic()
+    remaining = deadline - now
     if remaining <= 0:
         raise TimeoutError("tiempo total agotado")
+    cap = remaining if max_timeout is None else max(0.001, float(max_timeout))
     state = {"deadline": deadline, "lock": threading.Lock(), "sock": None,
-             "expired": False, "done": False}
+             "expired": False, "done": False, "max_timeout": cap}
 
     def expire():
         with state["lock"]:
@@ -1183,7 +1190,7 @@ def _open_with_deadline(opener, req, deadline):
     timer.start()
     _OPEN_STATE.state = state
     try:
-        resp = opener.open(req, timeout=max(0.05, remaining))
+        resp = opener.open(req, timeout=max(0.001, min(remaining, cap)))
         with state["lock"]:
             expired = state["expired"]
             state["done"] = True
@@ -1193,10 +1200,13 @@ def _open_with_deadline(opener, req, deadline):
                 resp.close()
             raise TimeoutError("tiempo total agotado")
         return resp
-    except Exception:
+    except Exception as exc:
         with state["lock"]:
             state["done"] = True
+            expired = state["expired"]
         timer.cancel()
+        if expired or isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+            raise TimeoutError("tiempo total agotado") from None
         raise
     finally:
         _OPEN_STATE.state = None
@@ -1211,10 +1221,15 @@ def _read_bounded(resp, deadline):
             raise TimeoutError("tiempo total agotado")
         try:
             sock = resp.fp.raw._sock
-            sock.settimeout(max(0.05, remaining))
+            sock.settimeout(max(0.001, remaining))
         except Exception:
             pass
-        chunk = resp.read(65536)
+        try:
+            chunk = resp.read(65536)
+        except Exception as exc:
+            if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+                raise TimeoutError("tiempo total agotado") from None
+            raise
         if not chunk:
             break
         total += len(chunk)
@@ -1241,9 +1256,10 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
     if "127.0.0.1" in url or "localhost" in url:
         handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
-    deadline = time.monotonic() + max(0.05, float(timeout))
+    timeout_value = max(0.05, float(timeout))
+    deadline = time.monotonic() + timeout_value
     try:
-        with _open_with_deadline(opener, req, deadline) as resp:
+        with _open_with_deadline(opener, req, deadline, timeout_value) as resp:
             if time.monotonic() > deadline:
                 raise TimeoutError("tiempo total agotado")
             raw = _read_bounded(resp, deadline)
@@ -1257,7 +1273,9 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
             return None, None, "tiempo total agotado"
         try:
             raw = _read_bounded(exc, deadline)
-        except Exception:
+        except Exception as body_exc:
+            if isinstance(body_exc, TimeoutError) or time.monotonic() >= deadline:
+                return None, None, "tiempo total agotado"
             raw = ""
         try:
             body = json.loads(raw) if raw.strip() else None
@@ -1265,6 +1283,8 @@ def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
             body = None
         return exc.code, body, raw
     except Exception as exc:
+        if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+            return None, None, "tiempo total agotado"
         return None, None, redact(str(exc))
 
 

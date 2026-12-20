@@ -70,9 +70,10 @@ def urlopen(url, timeout=12, *, allowed_hosts=GITHUB_ASSET_HOSTS, deadline=None)
         raise ValueError("URL remota no permitida")
     opener = build_opener(_SafeRedirectHandler(allowed_hosts),
                           cli._BoundedHTTPHandler(), cli._BoundedHTTPSHandler())
+    timeout_value = max(0.05, float(timeout))
     if deadline is None:
-        deadline = time.monotonic() + max(0.05, float(timeout))
-    return cli._open_with_deadline(opener, request, deadline)
+        deadline = time.monotonic() + timeout_value
+    return cli._open_with_deadline(opener, request, deadline, timeout_value)
 LANGUAGES = {"en": "English", "es": "Español", "gl": "Galego"}
 
 # Limites de la actualizacion: un asset erroneo nunca debe llenar el disco ni
@@ -580,7 +581,7 @@ def download(release, root=None):
                 if remaining <= 0:
                     raise ValueError("Descarga de actualización agotada")
                 try:
-                    response.fp.raw._sock.settimeout(max(0.05, remaining))
+                    response.fp.raw._sock.settimeout(max(0.001, remaining))
                 except Exception:
                     pass
                 chunk = response.read(1048576)

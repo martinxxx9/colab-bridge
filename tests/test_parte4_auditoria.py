@@ -332,7 +332,7 @@ class HttpDeadlineAuditTests(unittest.TestCase):
                 status, _body, raw = client.http_json(base + "/hop/4", None, timeout=0.4)
                 elapsed = time.monotonic() - started
                 self.assertIsNone(status)
-                self.assertTrue("tiempo total agotado" in raw or "timed out" in raw)
+                self.assertEqual(raw, "tiempo total agotado")
                 self.assertLess(elapsed, 0.65)
 
     def test_remote_http_open_sets_deadline_remaining_before_headers(self):
@@ -343,15 +343,52 @@ class HttpDeadlineAuditTests(unittest.TestCase):
         original_agent = agent._BoundedHTTPConnection.connect
 
         def spy_agent(self):
+            result = original_agent(self)
             seen.append(self.timeout)
-            return original_agent(self)
+            return result
 
         with mock.patch.object(agent._BoundedHTTPConnection, "connect", spy_agent):
             status, _body, raw = agent.http_json(base + "/hop/1", None, timeout=0.35)
         self.assertIsNone(status)
-        self.assertTrue("tiempo total agotado" in raw or "timed out" in raw)
-        self.assertTrue(seen)
+        self.assertEqual(raw, "tiempo total agotado")
+        self.assertGreaterEqual(len(seen), 2)
         self.assertTrue(all(0 < value <= 0.35 for value in seen))
+        # El segundo salto usa el tiempo restante, no el timeout inicial completo.
+        self.assertLess(seen[-1], seen[0])
+
+    def test_open_with_deadline_translates_expired_socket_errors_only(self):
+        for client in (cli, load_agent()):
+            with self.subTest(client=client.__name__):
+                class ExpiredOpener:
+                    def open(self, req, timeout=None):
+                        state = client._OPEN_STATE.state
+                        with state["lock"]:
+                            state["expired"] = True
+                        raise OSError(9, "Bad file descriptor")
+
+                class EarlyErrorOpener:
+                    def open(self, req, timeout=None):
+                        raise OSError("fallo real de red")
+
+                with self.assertRaisesRegex(TimeoutError, "tiempo total agotado"):
+                    client._open_with_deadline(ExpiredOpener(), object(),
+                                               time.monotonic() + 5)
+                with self.assertRaisesRegex(OSError, "fallo real de red"):
+                    client._open_with_deadline(EarlyErrorOpener(), object(),
+                                               time.monotonic() + 5)
+                # El tope inicial no se amplifica por redondeo de monotonic.
+                seen_timeout = []
+
+                class CaptureOpener:
+                    def open(self, req, timeout=None):
+                        seen_timeout.append(timeout)
+                        raise OSError("fallo real de red")
+
+                with self.assertRaisesRegex(OSError, "fallo real de red"):
+                    client._open_with_deadline(CaptureOpener(), object(),
+                                               time.monotonic() + 0.35 + 1e-16, 0.35)
+                self.assertTrue(seen_timeout)
+                self.assertTrue(all(0 < value <= 0.35 for value in seen_timeout))
 
     def test_latest_reads_with_cap_and_rejects_unexpected_json(self):
         with mock.patch.object(bridge, "urlopen", return_value=io.BytesIO(
