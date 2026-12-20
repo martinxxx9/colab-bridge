@@ -7,5 +7,6 @@
  ["Qwen3.8 Flash Next Uncensored","mradermacher/Qwen3.8-Flash-Next-Uncensored-GGUF","Razonamiento",74.92,null,96,262144,"","Qwen3.8-Flash-Next-Uncensored.Q2_K.gguf","Q2_K · 177B total / 6B active · community uncensored; CPU/RAM offload required",null,"qwen-community-1.0",false,true],
  ["Qwen3.5 9B (vision)","unsloth/Qwen3.5-9B-GGUF","General",5.29,null,32,262144,"mmproj-BF16.gguf","Qwen3.5-9B-Q4_K_M.gguf","Q4_K_M · 9.6B dense · vision",0.86,"apache-2.0",false,false],
  ["Qwen3.5 4B (vision)","unsloth/Qwen3.5-4B-GGUF","General",2.55,null,32,262144,"mmproj-BF16.gguf","Qwen3.5-4B-Q4_K_M.gguf","Q4_K_M · 4.7B dense · vision",0.63,"apache-2.0",false,false],
- ["Nemotron Labs Cascade 3 30B A3B","Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF","Razonamiento",22.83,null,6,1048576,"","cascade-3-Q4_K_M.gguf","Q4_K_M · 30B total / 3B active · hybrid Mamba/MoE · community quantization",null,"openmdw-1.1",false,false]
+ ["Nemotron Labs Cascade 3 30B A3B","Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF","Razonamiento",22.83,null,6,1048576,"","cascade-3-Q4_K_M.gguf","Q4_K_M · 30B total / 3B active · hybrid Mamba/MoE · community quantization",null,"openmdw-1.1",false,false],
+ ["Nemotron Labs Cascade 3 30B A3B (mixed precision)","Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF","Razonamiento",17.60,null,6,1048576,"","cascade-3-Q4_0-experts-Q8_0.gguf","Q4_0-experts+Q8_0 · 30B total / 3B active · hybrid Mamba/MoE · community mixed precision · experimental",null,"openmdw-1.1",false,false]
 ]

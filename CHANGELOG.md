@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Catálogo
+
+- Se añade la variante mixta experimental `cascade-3-Q4_0-experts-Q8_0.gguf` (17.60 GiB, Q4_0 en los expertos enrutados, Q8_0 en 118 tensores y F32 en el resto, misma arquitectura híbrida Mamba/MoE de 30B totales / 3B activos, contexto de 1 048 576 tokens, licencia OpenMDW-1.1) de Nemotron Labs Cascade 3 30B A3B como segunda entrada GGUF del repositorio, con razonamiento activado y muestreo recomendado (temperatura 1.0, top_p 0.95, top_k 0). No sustituye a `cascade-3-Q4_K_M.gguf`.
+
 ## 1.5.3 — 2026-12-20
 
 Catálogo de 2026 con Qwen3.5 9B/4B para T4 y Nemotron Labs Cascade 3.

@@ -116,8 +116,9 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(q4.quant, "INT4-Q4_K")
 
     def test_catalog_sizes_kv_license_and_offload_are_consistent(self):
-        rows = {m.repo: m for m in models.catalog("Q4_K_M")
-                if m.repo.endswith("-GGUF")}
+        catalog = [m for m in models.catalog("Q4_K_M") if m.repo.endswith("-GGUF")]
+        rows = {m.repo: m for m in catalog
+                if m.repo != "Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"}
         cyber = rows["sergiogmn/Qwen4-35B-A3B-Cyber-GGUF"]
         official = rows["ggml-org/Qwen4-35B-A3B-GGUF"]
         uncensored = rows["benthecarman/Qwen4-35B-A3B-uncensored-GGUF"]
@@ -151,7 +152,10 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(qwen9.license, "apache-2.0")
         self.assertAlmostEqual(qwen4.size, 2.55, places=2)
         self.assertAlmostEqual(qwen4.projection_gib, 0.63, places=2)
-        nemotron = rows["Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"]
+        nemotron_rows = [m for m in catalog
+                         if m.repo == "Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"]
+        self.assertEqual(len(nemotron_rows), 2)
+        nemotron = next(m for m in nemotron_rows if m.file == "cascade-3-Q4_K_M.gguf")
         self.assertAlmostEqual(nemotron.size, 22.83, places=2)
         self.assertEqual((nemotron.kv, nemotron.kv_known, nemotron.limit),
                          (6, True, 1048576))
@@ -173,13 +177,45 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(opts["kv_kib"], 6)
         self.assertEqual(opts["top_k"], 0)
         self.assertTrue(opts["reasoning"])
+        mixed = next(m for m in nemotron_rows
+                     if m.file == "cascade-3-Q4_0-experts-Q8_0.gguf")
+        self.assertAlmostEqual(mixed.size, 17.60, places=2)
+        self.assertEqual((mixed.kv, mixed.kv_known, mixed.limit), (6, True, 1048576))
+        self.assertEqual(mixed.license, "openmdw-1.1")
+        self.assertEqual(mixed.category, "Reasoning")
+        self.assertTrue(mixed.reasoning)
+        self.assertEqual(mixed.quant, "Q4_0-experts+Q8_0")
+        self.assertEqual(mixed.quant_label.split(" · ", 1)[0], "Q4_0-experts+Q8_0")
+        self.assertIn("community mixed precision", mixed.quant_label)
+        self.assertIn("experimental", mixed.quant_label)
+        self.assertIn("Q4_0-experts+Q8_0", mixed.name)
+        self.assertAlmostEqual(mixed.temperature, 1.0)
+        self.assertAlmostEqual(mixed.top_p, 0.95)
+        self.assertEqual(mixed.top_k, 0)
+        self.assertFalse(mixed.requires_offload)
+        self.assertEqual(mixed.context(39), 1048576)
+        self.assertEqual(mixed.context(14.56), 0)
+        mixed_args = cli.build_parser().parse_args(mixed.args(8192, False))
+        mixed_opts = cli.resolve_up_options(mixed_args, {})
+        self.assertEqual(mixed_opts["model_file"], "cascade-3-Q4_0-experts-Q8_0.gguf")
+        self.assertEqual(mixed_opts["quant"], "Q4_0-experts+Q8_0")
+        self.assertEqual(mixed_opts["context_limit"], 1048576)
+        self.assertEqual(mixed_opts["kv_kib"], 6)
+        self.assertEqual(mixed_opts["top_k"], 0)
+        self.assertTrue(mixed_opts["reasoning"])
         # La cuantizacion nativa tambien aparece al elegir Q6_K con su etiqueta real.
         native = [m for m in models.catalog("Q6_K")
                   if m.repo == "Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"]
-        self.assertEqual(len(native), 1)
-        self.assertEqual(native[0].file, "cascade-3-Q4_K_M.gguf")
-        self.assertEqual(native[0].quant, "Q4_K_M")
-        self.assertIn("Q4_K_M", native[0].name)
+        self.assertEqual(len(native), 2)
+        native_by_file = {m.file: m for m in native}
+        self.assertEqual(set(native_by_file),
+                         {"cascade-3-Q4_K_M.gguf", "cascade-3-Q4_0-experts-Q8_0.gguf"})
+        self.assertEqual(native_by_file["cascade-3-Q4_K_M.gguf"].quant, "Q4_K_M")
+        self.assertIn("Q4_K_M", native_by_file["cascade-3-Q4_K_M.gguf"].name)
+        native_mixed = native_by_file["cascade-3-Q4_0-experts-Q8_0.gguf"]
+        self.assertEqual(native_mixed.quant, "Q4_0-experts+Q8_0")
+        self.assertIn("Q4_0-experts+Q8_0", native_mixed.name)
+        self.assertAlmostEqual(native_mixed.size, 17.60, places=2)
         # El tamano del mmproj entra en memoria y descarga solo con vision activa.
         self.assertGreater(cyber.memory(8192, True) - cyber.memory(8192, False), 0.8)
         self.assertIsInstance(cyber._projection_memory(), float)
