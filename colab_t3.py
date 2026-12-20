@@ -262,9 +262,10 @@ def _upload_hf_token(colab, session, token):
     except BaseException:
         if upload_started:
             try:
-                _cleanup_remote_hf_token(colab, session, remote_path)
-            except Exception:
-                pass
+                if not _cleanup_remote_hf_token(colab, session, remote_path):
+                    warn("No se pudo confirmar el borrado del token HF temporal en la VM.")
+            except Exception as exc:
+                warn(f"No se pudo borrar el token HF temporal en la VM: {exc}")
         raise
     finally:
         try:
@@ -2951,8 +2952,11 @@ def resolve_up_options(args, previous):
         model_files = [f for f in str(raw_files).split(",") if f]
     else:
         model_files = base_files
-    architecture = getattr(args, "architecture", None) or bval("architecture")
-    model_type = getattr(args, "model_type", None) or bval("model_type") or ""
+    same_repo = repo == base.get("repo")
+    architecture = (getattr(args, "architecture", None)
+                    or (bval("architecture") if same_repo else "") or "")
+    model_type = (getattr(args, "model_type", None)
+                  or (bval("model_type") if same_repo else "") or "")
     if model_type and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(model_type)):
         raise ToolError(f"--model-type no valido: {model_type!r}")
     fmt = getattr(args, "format", None) or bval("format") or (

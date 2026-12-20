@@ -151,6 +151,12 @@ def _catalog_reasoning_family(blob):
 
 
 def _reasoning_family(arch, kind, blob):
+    # Tokens de variante 3.5/Cascade 3 en repo/nombre prevalecen sobre una
+    # arquitectura/model_type Qwen3 generica para no heredar parser qwen3.
+    if _REASONING_QWEN35_TOKEN_RE.search(blob):
+        return "qwen3_5"
+    if _CASCADE3_RE.search(blob):
+        return "nemotron"
     if arch or kind:
         if arch in _REASONING_QWEN35_ARCHS or kind in _REASONING_QWEN35_TYPES:
             return "qwen3_5"

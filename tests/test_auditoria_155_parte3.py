@@ -227,6 +227,29 @@ class ValidationExactnessTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.agent.action_bootstrap(params)
 
+    def test_vllm_requested_parser_without_metadata_rejected_before_gpu_or_download(self):
+        params = {"format": "safetensors", "backend": "vllm", "repo": "org/manual",
+                  "model_file": "a.safetensors", "model_files": ["a.safetensors"],
+                  "mmproj_file": "", "alias": "m", "context": 4096, "output": 1024,
+                  "port": 8090, "reasoning": True, "reasoning_parser": "qwen3"}
+        with mock.patch.object(self.agent, "detect_gpu",
+                               side_effect=AssertionError("no gpu")), \
+                mock.patch.object(self.agent, "ensure_vllm",
+                                  side_effect=AssertionError("no instalar")):
+            with self.assertRaisesRegex(RuntimeError, "Parser"):
+                self.agent.action_bootstrap(params)
+        fork = dict(params, backend="vllm-mistral-fork", repo="org/native",
+                    architecture="MistralNative", reasoning_parser="mistral")
+        self.agent.validate_bootstrap_params(fork)
+        with self.assertRaises(RuntimeError):
+            self.agent.validate_bootstrap_params(dict(fork, reasoning_parser="qwen3"))
+        self.assertEqual(self.agent.reasoning_parser_for(
+            "vllm-mistral-fork", "MistralNative", "", "mistral", "org/native"),
+            "mistral")
+        with self.assertRaises(RuntimeError):
+            self.agent.reasoning_parser_for(
+                "vllm-mistral-fork", "MistralNative", "", "qwen3", "org/native")
+
     def test_missing_or_empty_port_is_normalized_before_expected_config(self):
         for raw in (None, ""):
             params = {k: v for k, v in self._valid().items() if k != "port"}
@@ -357,6 +380,20 @@ class ParserExactnessTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.agent.reasoning_parser_for(
                 "vllm", "Gemma3ForCausalLM", "gemma3", "qwen3", "org/Qwen3-Thinking")
+        # NB2: tokens Qwen3.5/Cascade 3 en repo prevalecen sobre Qwen3 metadata.
+        for repo in ("org/Qwen3.5-Thinking", "org/cascade-3-qwen3-thinking"):
+            with self.subTest(repo=repo):
+                self.assertEqual(models._reasoning_profile(
+                    repo, repo.split("/")[1], "General",
+                    "Qwen3ForCausalLM", "qwen3", "vllm"), (True, ""))
+                self.assertEqual(self.agent.reasoning_parser_for(
+                    "vllm", "Qwen3ForCausalLM", "qwen3", "", repo), "")
+                with self.assertRaises(RuntimeError):
+                    self.agent.reasoning_parser_for(
+                        "vllm", "Qwen3ForCausalLM", "qwen3", "qwen3", repo)
+                with self.assertRaises(RuntimeError):
+                    validate(dict(base, repo=repo, architecture="Qwen3ForCausalLM",
+                                  model_type="qwen3"))
         with self.assertRaises(RuntimeError):
             self.agent.serve_command(
                 "vllm", "/m", "m", 8090, "k", 8192,
@@ -382,6 +419,29 @@ class ParserExactnessTests(unittest.TestCase):
 
 
 class GatedCliTests(unittest.TestCase):
+    def test_architecture_and_model_type_not_inherited_when_repo_changes(self):
+        previous = {
+            "session": cli.DEFAULT_SESSION, "repo": "org/old",
+            "architecture": "Qwen3ForCausalLM", "model_type": "qwen3",
+            "format": "safetensors", "backend": "vllm",
+            "model_files": ["a.safetensors"],
+        }
+        common = ["up", "--format", "safetensors", "--backend", "vllm",
+                  "--model-files", "a.safetensors"]
+        same = cli.resolve_up_options(cli.build_parser().parse_args(
+            common + ["--repo", "org/old"]), previous)
+        self.assertEqual(same["architecture"], "Qwen3ForCausalLM")
+        self.assertEqual(same["model_type"], "qwen3")
+        changed = cli.resolve_up_options(cli.build_parser().parse_args(
+            common + ["--repo", "org/new"]), previous)
+        self.assertEqual(changed["architecture"], "")
+        self.assertEqual(changed["model_type"], "")
+        explicit = cli.resolve_up_options(cli.build_parser().parse_args(
+            common + ["--repo", "org/new", "--architecture", "LlamaForCausalLM",
+                      "--model-type", "llama"]), previous)
+        self.assertEqual(explicit["architecture"], "LlamaForCausalLM")
+        self.assertEqual(explicit["model_type"], "llama")
+
     def test_gated_inferred_from_catalog_blocks_without_token(self):
         gated = models.Model("G", "org/gated-GGUF", "g.gguf", "General", 1, 48,
                              8192, gated=True)
@@ -693,6 +753,26 @@ class TokenSecurityFlowTests(unittest.TestCase):
             with self.subTest(path=bad), self.assertRaises(RuntimeError):
                 agent.action_secure_hf_token({"hf_token_file": bad})
 
+    def test_partial_upload_failure_warns_if_cleanup_unconfirmed(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        for cleanup_side_effect, expected in (
+                (mock.Mock(return_value=False), "No se pudo confirmar el borrado"),
+                (mock.Mock(side_effect=RuntimeError("boom")),
+                 "No se pudo borrar el token HF temporal")):
+            with self.subTest(expected=expected):
+                out = io.StringIO()
+                with mock.patch.object(cli, "run_capture",
+                                       return_value=mock.Mock(returncode=1)), \
+                        mock.patch.object(cli, "_cleanup_remote_hf_token",
+                                          side_effect=cleanup_side_effect), \
+                        contextlib.redirect_stdout(out):
+                    with self.assertRaises(cli.ToolError):
+                        cli._upload_hf_token(Path("colab.exe"), "sess", "hf_secret_123")
+                self.assertIn(expected, out.getvalue())
+
     def test_secure_and_cleanup_actions_run_under_action_lock(self):
         agent = load_agent()
         events = []
@@ -766,6 +846,71 @@ class UpStateTests(unittest.TestCase):
         self.last_tmp = tmp
         return state
 
+
+    def _run_model_args(self, model, context=8192, extra_args=()):
+        cfg = Path(self.enterContext(tempfile.TemporaryDirectory())) / "opencode.jsonc"
+        cfg.write_text("{}", encoding="utf-8")
+        args = cli.build_parser().parse_args(
+            model.args(context, False)
+            + ["--opencode-config", str(cfg), "--no-configure", *extra_args])
+        state = self._run_up(lambda *a, **_k: (True, "0.2s"), parse_args=args)
+        return state, self.remote_calls[0]
+
+    def test_nemochonk_full_flow_model_args_resolve_validate(self):
+        model = next(m for m in models.catalog("Q4_K_M")
+                     if m.format == "safetensors")
+        state, params = self._run_model_args(model, context=524288)
+        self.assertEqual(params["backend"], "vllm-mistral-fork")
+        self.assertEqual(params["architecture"], "Mistral5NemoChonk")
+        self.assertEqual(params["reasoning_parser"], "mistral")
+        self.assertEqual(state["architecture"], "Mistral5NemoChonk")
+        agent = load_agent()
+        agent.validate_bootstrap_params(dict(params))
+        self.assertEqual(agent.reasoning_parser_for(
+            "vllm-mistral-fork", "Mistral5NemoChonk", "", "mistral",
+            params["repo"]), "mistral")
+
+    def test_mistral_native_external_full_flow_model_args_resolve_validate(self):
+        data = {"siblings": [
+            {"rfilename": "consolidated-00001-of-00001.safetensors",
+             "size": 10 * 2**30},
+            {"rfilename": "params.json", "size": 3908},
+            {"rfilename": "tekken.json", "size": 33528416},
+        ]}
+        with mock.patch.object(models, "hf_json", return_value=data):
+            model = models.search("mistralai/otro-nativo")[0]
+        self.assertEqual(model.architecture, "MistralNative")
+        state, params = self._run_model_args(model)
+        self.assertEqual(params["backend"], "vllm-mistral-fork")
+        self.assertEqual(params["architecture"], "MistralNative")
+        self.assertEqual(params["reasoning_parser"], "mistral")
+        self.assertEqual(state["architecture"], "MistralNative")
+        agent = load_agent()
+        agent.validate_bootstrap_params(dict(params))
+
+    def test_qwen35_and_cascade_repo_override_full_flow(self):
+        agent = load_agent()
+        for repo in ("org/Qwen3.5-Thinking", "org/cascade-3-qwen3-thinking"):
+            with self.subTest(repo=repo):
+                data = {
+                    "siblings": [
+                        {"rfilename": "model.safetensors", "size": 8 * 2**30},
+                        {"rfilename": "config.json", "size": 1000},
+                        {"rfilename": "tokenizer.json", "size": 2000},
+                    ],
+                    "config": {"architectures": ["Qwen3ForCausalLM"],
+                               "model_type": "qwen3"},
+                }
+                with mock.patch.object(models, "hf_json", return_value=data), \
+                        mock.patch.object(models, "hf_file_json", return_value={}):
+                    model = models.search(repo)[0]
+                self.assertTrue(model.reasoning)
+                self.assertEqual(model.reasoning_parser, "")
+                state, params = self._run_model_args(model)
+                self.assertEqual(params["architecture"], "Qwen3ForCausalLM")
+                self.assertEqual(params["model_type"], "qwen3")
+                self.assertEqual(params["reasoning_parser"], "")
+                agent.validate_bootstrap_params(dict(params))
 
     def test_model_type_only_safetensors_reaches_params_state_and_expected_config(self):
         data = {

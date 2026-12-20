@@ -2330,26 +2330,36 @@ _GLM_ARCHITECTURES = frozenset({"glm4forcausallm"})
 _GLM_MODEL_TYPES = frozenset({"glm4"})
 _GPTOSS_ARCHITECTURES = frozenset({"gptossforcausallm"})
 _GPTOSS_MODEL_TYPES = frozenset({"gpt_oss"})
+_CASCADE_REPO_RE = re.compile(
+    r"(?:^|[/\s_-])(?:nemotron[-_ ]labs[-_ ])?cascade[-_ ]?3(?:[/\s_.-]|$)")
 
 
 def _family(arch, kind, architectures, model_types):
     return arch in architectures or kind in model_types
 
 
-def _reasoning_parsers_allowed(arch, kind, repo_text):
+def _repo_marks_qwen35_or_cascade(repo_text):
+    return (any(tag in repo_text for tag in ("qwen3.5", "qwen3_5"))
+            or bool(_CASCADE_REPO_RE.search(repo_text)))
+
+
+def _reasoning_parsers_allowed(arch, kind, repo_text, backend=""):
     """Parsers de razonamiento verificados para la familia exacta del modelo."""
     allowed = set()
+    if backend == "vllm-mistral-fork":
+        return {"mistral"}
+    if _repo_marks_qwen35_or_cascade(repo_text):
+        return allowed  # Qwen3.5/Cascade 3 no tienen parser verificado
     if _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES):
-        return allowed  # Qwen3.5 aun no tiene parser verificado
+        return allowed
     if _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES):
-        return allowed  # Cascade 3 aun no tiene parser verificado
+        return allowed
     if _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES):
         allowed.update({"deepseek_r1", "deepseek_v3"})
     if _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES):
-        if not any(tag in repo_text for tag in ("qwen3.5", "qwen3_5")):
-            if _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES):
-                allowed.add("qwen3")
-            allowed.add("deepseek_r1")
+        if _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES):
+            allowed.add("qwen3")
+        allowed.add("deepseek_r1")
     if _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES):
         allowed.add("deepseek_r1")
     if _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES):
@@ -2362,18 +2372,28 @@ def _reasoning_parsers_allowed(arch, kind, repo_text):
 
 
 def reasoning_parser_for(backend, architecture="", model_type="", requested="", repo=""):
-    if backend == "vllm-mistral-fork":
-        return "mistral"
     # La arquitectura/model_type exactos deciden la familia; el repo solo
     # desempata la variante de razonamiento (R1, Thinking, Magistral...).
     arch = str(architecture or "").strip().lower()
     kind = str(model_type or "").strip().lower()
     repo_text = str(repo or "").lower()
-    qwen35 = _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES)
-    nemotron = _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES)
+    if backend == "vllm-mistral-fork":
+        if requested:
+            parser = str(requested)
+            if parser not in REASONING_PARSERS:
+                raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
+            if parser != "mistral":
+                raise RuntimeError(
+                    f"Parser de razonamiento no permitido para este modelo: {parser!r}.")
+        return "mistral"
+    repo_override = _repo_marks_qwen35_or_cascade(repo_text)
+    qwen35 = _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES) or any(
+        tag in repo_text for tag in ("qwen3.5", "qwen3_5"))
+    nemotron = _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES) or bool(
+        _CASCADE_REPO_RE.search(repo_text))
     deepseek = _family(arch, kind, _DEEPSEEK_ARCHITECTURES, _DEEPSEEK_MODEL_TYPES)
-    qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES)
-    qwen = _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES)
+    qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES) and not repo_override
+    qwen = _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES) and not repo_override
     llama = _family(arch, kind, _LLAMA_ARCHITECTURES, _LLAMA_MODEL_TYPES)
     glm = _family(arch, kind, _GLM_ARCHITECTURES, _GLM_MODEL_TYPES)
     mistral = _family(arch, kind, _MISTRAL_ARCHITECTURES, _MISTRAL_MODEL_TYPES)
@@ -2382,7 +2402,7 @@ def reasoning_parser_for(backend, architecture="", model_type="", requested="", 
         parser = str(requested)
         if parser not in REASONING_PARSERS:
             raise RuntimeError(f"Parser de razonamiento no permitido: {parser!r}.")
-        if parser not in _reasoning_parsers_allowed(arch, kind, repo_text):
+        if parser not in _reasoning_parsers_allowed(arch, kind, repo_text, backend):
             raise RuntimeError(
                 f"Parser de razonamiento no permitido para este modelo: {parser!r}.")
         return parser
@@ -2391,8 +2411,6 @@ def reasoning_parser_for(backend, architecture="", model_type="", requested="", 
     r1_markers = ("deepseek-r1", "deepseek_r1", "deepseekr1")
     if (qwen or llama) and any(tag in repo_text for tag in r1_markers):
         return "deepseek_r1"
-    if qwen3 and any(tag in repo_text for tag in ("qwen3.5", "qwen3_5")):
-        qwen3 = False
     if qwen and "qwq" in repo_text:
         return "deepseek_r1"
     if mistral and "magistral" in repo_text:
@@ -2430,6 +2448,8 @@ def tool_call_parser_for(architecture="", model_type="", repo=""):
     if _family(arch, kind, _QWEN35_ARCHITECTURES, _QWEN35_MODEL_TYPES):
         return ""
     if _family(arch, kind, _NEMOTRON_ARCHITECTURES, _NEMOTRON_MODEL_TYPES):
+        return ""
+    if _repo_marks_qwen35_or_cascade(repo_text):
         return ""
     # DeepSeek-R1 y sus destilados Qwen/Llama no usan parser de tools.
     if any(tag in repo_text for tag in ("deepseek-r1", "deepseek_r1", "deepseekr1")):
@@ -2822,10 +2842,19 @@ def validate_bootstrap_params(params):
     if raw_parser not in (None, "") and (architecture or raw_model_type):
         allowed = _reasoning_parsers_allowed(
             architecture.strip().lower(), raw_model_type.strip().lower(),
-            str(params.get("repo") or "").lower())
+            str(params.get("repo") or "").lower(), backend)
         if raw_parser not in allowed:
             raise RuntimeError(
                 f"Parser de razonamiento no permitido para este modelo: {raw_parser!r}.")
+    elif raw_parser not in (None, ""):
+        if backend == "vllm-mistral-fork":
+            if raw_parser != "mistral":
+                raise RuntimeError(
+                    f"Parser de razonamiento no permitido para este modelo: {raw_parser!r}.")
+        elif backend == "vllm":
+            raise RuntimeError(
+                "Parser de razonamiento no permitido sin arquitectura/model_type "
+                "verificados para este modelo.")
     for key in ("size_gib", "projection_gib", "download_gib"):
         raw_value = params.get(key)
         if raw_value in (None, ""):
