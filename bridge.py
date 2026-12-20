@@ -60,14 +60,21 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def urlopen(url, timeout=12, *, allowed_hosts=GITHUB_ASSET_HOSTS):
-    """urlopen https con redirecciones limitadas a los hosts esperados."""
+def urlopen(url, timeout=12, *, allowed_hosts=GITHUB_ASSET_HOSTS, deadline=None):
+    """urlopen https con redirecciones limitadas a los hosts esperados.
+
+    La cota (deadline o timeout) cubre conexion y lectura de cabeceras.
+    """
     request = (url if isinstance(url, Request)
                else Request(str(url), headers={"User-Agent": "colab-bridge/updater"}))
     if not _host_allowed(request.full_url, allowed_hosts):
         raise ValueError("URL remota no permitida")
-    opener = build_opener(_SafeRedirectHandler(allowed_hosts))
-    return opener.open(request, timeout=timeout)
+    opener = build_opener(_SafeRedirectHandler(allowed_hosts),
+                          cli._BoundedHTTPHandler(), cli._BoundedHTTPSHandler())
+    timeout_value = max(0.05, float(timeout))
+    if deadline is None:
+        deadline = time.monotonic() + timeout_value
+    return cli._open_with_deadline(opener, request, deadline, timeout_value)
 LANGUAGES = {"en": "English", "es": "Español", "gl": "Galego"}
 
 # Limites de la actualizacion: un asset erroneo nunca debe llenar el disco ni
@@ -78,6 +85,7 @@ MAX_ZIP_ENTRIES = 20000
 MAX_UNCOMPRESSED_BYTES = 4 * 1024 ** 3
 MAX_COMPRESSION_RATIO = 200
 CATALOG_MAX_BYTES = 256000
+RELEASE_MAX_BYTES = 256 * 1024
 MANIFEST_NAME = "install-manifest.json"
 LAST_SHORTCUT_ERROR = ""
 # Primera version que debe traer manifiesto obligatorio; las anteriores se
@@ -416,7 +424,15 @@ def sync_catalog(path):
 def latest(version):
     with urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=12,
                  allowed_hosts=RELEASE_API_HOSTS) as r:
-        release = json.load(r)
+        raw = r.read(RELEASE_MAX_BYTES + 1)
+    if len(raw) > RELEASE_MAX_BYTES:
+        raise ValueError("Respuesta de version demasiado grande")
+    try:
+        release = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Respuesta de version no valida") from exc
+    if not isinstance(release, dict) or not isinstance(release.get("tag_name"), str):
+        raise ValueError("Respuesta de version no valida")
     tag = release["tag_name"]
     if re.fullmatch(r"v\d+\.\d+\.\d+", tag) and tuple(map(int, tag[1:].split("."))) > tuple(map(int, version.split("."))):
         return release
@@ -572,7 +588,8 @@ def download(release, root=None):
     deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
     total = 0
     with tempfile.TemporaryFile() as out:
-        with urlopen(url, timeout=60, allowed_hosts=GITHUB_ASSET_HOSTS) as response:
+        with urlopen(url, timeout=60, allowed_hosts=GITHUB_ASSET_HOSTS,
+                     deadline=deadline) as response:
             headers = getattr(response, "headers", None)
             length = headers.get("Content-Length") if headers is not None else None
             if length not in (None, ""):
@@ -583,8 +600,13 @@ def download(release, root=None):
                 if declared != size:
                     raise ValueError("Tamaño de paquete no válido")
             while True:
-                if time.monotonic() > deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise ValueError("Descarga de actualización agotada")
+                try:
+                    response.fp.raw._sock.settimeout(max(0.001, remaining))
+                except Exception:
+                    pass
                 chunk = response.read(1048576)
                 if not chunk:
                     break
@@ -738,15 +760,22 @@ def _previous_version(root, current):
     return max(candidates, key=lambda value: tuple(map(int, value.split("."))), default=None)
 
 
-def _recognizable_install(folder):
-    """True solo si la version contiene una instalacion reconocible de Colab Bridge."""
-    folder = Path(folder)
-    install = folder / "Colab-Bridge"
+def _recognizable_install_dir(install, version=None):
+    """True solo si la carpeta es una instalacion reconocible de Colab Bridge."""
+    install = Path(install)
     if not install.is_dir() or install.is_symlink():
         return False
     if not (install / "Colab-Bridge.exe").is_file():
         return False
-    return bool(_version_from_install(install)) and (install / "studio.py").is_file()
+    found = _version_from_install(install)
+    if not found or (version is not None and found != version):
+        return False
+    return (install / "studio.py").is_file()
+
+
+def _recognizable_install(folder):
+    """True solo si la version contiene una instalacion reconocible de Colab Bridge."""
+    return _recognizable_install_dir(Path(folder) / "Colab-Bridge")
 
 
 def _cleanup_old_installs(root, current, previous):
@@ -808,15 +837,21 @@ def _install_locked(release, root):
         shutil.copytree(extracted, staging, dirs_exist_ok=True)
         if not _valid_install(staging, version, require_manifest=True):
             raise ValueError("Installed package failed verification")
-        if destination.exists():
+        if destination.exists() or destination.is_symlink():
             # A previous interrupted copy is not a valid installation. Replace
-            # it only after the verified staging copy is ready to be renamed.
+            # it only after the verified staging copy is ready to be renamed,
+            # and only if it is ours (marked staging or recognizable install).
             if _valid_install(destination, version):
                 return executable
-            if destination.is_dir():
-                shutil.rmtree(destination)
-            else:
-                destination.unlink()
+            recognized = (destination.is_dir() and not destination.is_symlink()
+                          and (_is_marked_staging(destination)
+                               or _recognizable_install_dir(destination, version)))
+            if not recognized:
+                raise ValueError(
+                    f"La carpeta de destino {destination} ya existe y no se reconoce "
+                    "como una instalacion de Colab Bridge; no se borra. Revisala o "
+                    "muevela manualmente antes de instalar.")
+            shutil.rmtree(destination)
         staging.replace(destination)
         (destination / STAGING_MARKER).unlink(missing_ok=True)
         if not _valid_install(destination, version, require_manifest=True):

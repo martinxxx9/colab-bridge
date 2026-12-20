@@ -485,10 +485,15 @@ class TestSecureRotation(unittest.TestCase):
             captured["env"] = kwargs.get("env") or {}
             return mock.Mock(returncode=0)
 
-        with mock.patch.object(ct, "run_capture", side_effect=fake_capture):
-            ct._upload_hf_token(Path("colab.exe"), "sess", "hf_upload_secret_123")
+        with mock.patch.object(ct, "run_capture", side_effect=fake_capture), \
+                mock.patch.object(ct, "_secure_remote_hf_token", return_value=True):
+            remote_path = ct._upload_hf_token(
+                Path("colab.exe"), "sess", "hf_upload_secret_123")
         self.assertEqual(captured["content"], "hf_upload_secret_123\n")
-        self.assertEqual(captured["cmd"][-1], ct.REMOTE_HF_TOKEN_UPLOAD)
+        self.assertRegex(remote_path,
+                         r"^/content/\.colab-t3-hf-token\.[0-9a-f]{32}$")
+        self.assertEqual(captured["cmd"][-1], remote_path)
+        self.assertNotEqual(remote_path, ct.REMOTE_HF_TOKEN_UPLOAD)
         self.assertNotIn("hf_upload_secret_123", " ".join(captured["cmd"]))
         self.assertNotIn("HF_TOKEN", captured["env"])
         self.assertFalse(captured["local"].exists())
@@ -717,7 +722,7 @@ class TestRemoteCaches(unittest.TestCase):
             (child / "stage.bin").write_bytes(b"w" * 300)
             total = agent._download_progress_bytes(models, ["model.gguf"])
         self.assertEqual(baseline, 0)
-        self.assertEqual(total, 300)
+        self.assertEqual(total, 200)
 
     def test_ensure_model_progress_subtracts_baseline(self):
         agent = load_agent_module()
@@ -1025,16 +1030,18 @@ class TestAgentBootstrap(unittest.TestCase):
                 mock.patch.object(agent, "port_in_use", return_value=False), \
                 mock.patch.object(agent, "find_other_bridge_server_pids", return_value=[555]), \
                 mock.patch.object(agent, "terminate_pid", return_value=agent.TERMINATE_STOPPED) as terminate, \
-                mock.patch.object(agent.shutil, "disk_usage", side_effect=RuntimeError("fin")), \
-                mock.patch.object(agent, "ensure_llama", side_effect=AssertionError("no descargar")):
-            with self.assertRaisesRegex(RuntimeError, "fin"):
+                mock.patch.object(agent.shutil, "disk_usage",
+                                  return_value=mock.Mock(free=200 * 1024**3)), \
+                mock.patch.object(agent, "ensure_llama", side_effect=RuntimeError("fin descarga")):
+            with self.assertRaisesRegex(RuntimeError, "fin descarga"):
                 agent.action_bootstrap(params)
         terminate.assert_called_once()
         self.assertEqual(terminate.call_args.args[:2], (555, "servidor del modelo anterior"))
 
     def test_reuse_wait_has_short_budget_when_ready(self):
         agent = load_agent_module()
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        params = {"repo": "org/model", "alias": "test", "model_file": "test.gguf",
+                  "port": 8000, "api_key": "fixture"}
         old = {"pid": 1234, "ready": True,
                "config": agent.expected_config(params, 16384), "gpu": "GPU",
                "instance_id": "inst", "pid_identity": {"starttime": "1"}}
@@ -1055,7 +1062,8 @@ class TestAgentBootstrap(unittest.TestCase):
 
     def test_reuse_wait_keeps_long_budget_while_loading(self):
         agent = load_agent_module()
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        params = {"repo": "org/model", "alias": "test", "model_file": "test.gguf",
+                  "port": 8000, "api_key": "fixture"}
         old = {"pid": 1234, "ready": False,
                "config": agent.expected_config(params, 16384), "gpu": "GPU",
                "instance_id": "inst", "pid_identity": {"starttime": "1"}}
@@ -1074,18 +1082,22 @@ class TestAgentBootstrap(unittest.TestCase):
 
     def test_server_identity_requires_exact_token(self):
         agent = load_agent_module()
-        cfg = {"port": 8090, "alias": "m", "model_file": "f.gguf"}
-        tokens = ["/opt/llama-server", "-m", "/models/other-f.gguf", "--port", "8090",
-                  "--alias", "m2"]
+        cfg = {"port": 8090, "alias": "m", "model_file": "f.gguf", "repo": "org/model"}
+        tokens = ["/opt/llama-server", "-m", "/content/models/other/model/f.gguf",
+                  "--port", "8090", "--alias", "m2"]
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
             self.assertFalse(agent._looks_like_expected_server(123, cfg))
         # Mismo alias pero otro modelo: tampoco coincide.
         tokens[-1] = "m"
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
             self.assertFalse(agent._looks_like_expected_server(123, cfg))
-        tokens[2] = "/models/f.gguf"
+        tokens[2] = "/content/models/org/model/f.gguf"
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
             self.assertTrue(agent._looks_like_expected_server(123, cfg))
+        no_repo = dict(cfg)
+        no_repo.pop("repo")
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=tokens):
+            self.assertFalse(agent._looks_like_expected_server(123, no_repo))
         vllm_cfg = {"port": 8090, "alias": "m", "repo": "o/m", "backend": "vllm"}
         vllm_tokens = ["vllm", "serve", "/content/models/o/m", "--port", "8090",
                        "--served-model-name", "m"]
@@ -1095,6 +1107,9 @@ class TestAgentBootstrap(unittest.TestCase):
         other_tokens[2] = "/content/models/o/other"
         with mock.patch.object(agent, "_server_cmdline_tokens", return_value=other_tokens):
             self.assertFalse(agent._looks_like_expected_server(123, vllm_cfg))
+        vllm_no_repo = {"port": 8090, "alias": "m", "backend": "vllm"}
+        with mock.patch.object(agent, "_server_cmdline_tokens", return_value=vllm_tokens):
+            self.assertFalse(agent._looks_like_expected_server(123, vllm_no_repo))
 
     def test_status_subtimeouts_fit_caller_budget(self):
         agent = load_agent_module()

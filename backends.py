@@ -20,6 +20,9 @@ ambas copias coinciden.
 """
 from dataclasses import dataclass
 
+# Presupuesto unico de VRAM para estimaciones (vLLM se lanza con 0.92 real).
+MEMORY_UTILIZATION = 0.92
+
 # --- Fork oficial de vLLM de Mistral (NemoChonk / Mistral 5) -----------------
 MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
 # Commit de la wheel precompilada fijado por Mistral para Hopper. El clon se
@@ -196,12 +199,10 @@ def compatibility(backend_id, gpu_name="", vram_gib=0, compute_capability=None,
         return "incompatible", "vram"
     if vram and size_gib:
         needed = estimate_memory_gib(size_gib, kv_kib, context, backend_id)
-        if needed > vram:
+        if needed > vram * MEMORY_UTILIZATION:
             # Cabe bajando contexto si los pesos + runtime ya caben.
             floor = estimate_memory_gib(size_gib, kv_kib, 4096, backend_id)
-            return ("limited", "reduce-context") if floor <= vram else ("incompatible", "vram")
-        if needed > vram * .92:
-            return "limited", "tight-vram"
+            return ("limited", "reduce-context") if floor <= vram * MEMORY_UTILIZATION else ("incompatible", "vram")
     return "compatible", ""
 
 
@@ -263,10 +264,11 @@ def serve_command(backend_id, *, model, alias, port, api_key, context,
                 "--gpu-memory-utilization", str(gpu_memory_utilization),
                 "--max-model-len", str(int(context))]
     if backend_id == "vllm":
+        # Sin arquitectura/model_type no hay tool-call-parser verificado: no se
+        # anuncia auto-tool-choice. El agente usa su propio serve_command.
         return ["vllm", "serve", model,
                 "--host", "127.0.0.1", "--port", str(int(port)),
                 "--served-model-name", alias,
-                "--enable-auto-tool-choice",
                 "--gpu-memory-utilization", str(gpu_memory_utilization),
                 "--max-model-len", str(int(context))]
     raise ValueError(f"Sin comando de servidor para el motor {backend_id!r}")
@@ -279,6 +281,9 @@ def redact(text, secrets=()):
         if secret:
             out = out.replace(str(secret), "***")
     import re
+
     out = re.sub(r"hf_[A-Za-z0-9]{8,}", "***", out)
-    return re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
-                  r"\1***", out)
+    out = re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
+                 r"\1***", out)
+    return re.sub(r"https?://[a-z0-9-]+\.trycloudflare\.com(?::\d+)?(?:/[^\s\"'<>]*)?",
+                  "***", out, flags=re.I)

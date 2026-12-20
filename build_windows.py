@@ -101,10 +101,11 @@ subprocess.run([RUN / "python.exe", "-B", "-m", "colab_cli.cli", "version"], cwd
 
 shipped = list(APP_FILES) + ["Colab-Bridge.exe"] + [
     item.relative_to(OUT).as_posix() for item in runtime_members()]
-manifest = {"schema": 1, "files": {}}
+files_by_path: dict[str, dict[str, int | str]] = {}
+manifest = {"schema": 1, "files": files_by_path}
 for relative in sorted(set(shipped)):
     path = OUT / relative
-    manifest["files"][relative] = {"size": path.stat().st_size, "sha256": sha256_file(path)}
+    files_by_path[relative] = {"size": path.stat().st_size, "sha256": sha256_file(path)}
 (OUT / "install-manifest.json").write_text(
     json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 if "--prepare" in sys.argv:

@@ -188,10 +188,20 @@ class Features(unittest.TestCase):
             incomplete.mkdir(parents=True)
             (incomplete / "partial").write_bytes(b"partial")
             with patch.object(bridge, "download", return_value=extracted):
+                with self.assertRaisesRegex(ValueError, "no se reconoce"):
+                    bridge.install({"tag_name": "v2.0.0"}, root=root)
+            # Un destino sin marcador ni instalacion reconocible no se borra.
+            self.assertTrue((incomplete / "partial").is_file())
+            self.assertTrue((root / "1.0.0" / "Colab-Bridge").is_dir())
+            # Si el usuario lo retira, la instalacion continua y conserva el rollback.
+            (incomplete / "partial").unlink()
+            incomplete.rmdir()
+            extracted = write_install(home / "ColabBridge-test2" / "Colab-Bridge", "2.0.0", manifest=True)
+            bridge._mark_staging(extracted.parent)
+            with patch.object(bridge, "download", return_value=extracted):
                 executable = bridge.install({"tag_name": "v2.0.0"}, root=root)
             self.assertEqual(executable, root / "2.0.0" / "Colab-Bridge" / "Colab-Bridge.exe")
             self.assertEqual(executable.read_bytes(), b"fixture-Colab-Bridge.exe")
-            self.assertFalse((incomplete / "partial").exists())
             self.assertTrue((root / "1.5.0" / "Colab-Bridge" / "Colab-Bridge.exe").is_file())
             self.assertFalse((root / "1.0.0").exists())
             self.assertEqual(list(home.iterdir()), [])

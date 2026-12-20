@@ -156,8 +156,9 @@ class ToolParserAuditTests(unittest.TestCase):
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4-9B-Instruct"), "")
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-4.5-Air"), "glm45")
         self.assertEqual(parser("Glm4ForCausalLM", "glm4", "org/GLM-5"), "")
-        self.assertEqual(parser("GraniteForCausalLM", "granite", "org/granite"), "granite")
-        self.assertEqual(parser("GptOssForCausalLM", "gpt_oss", "org/gpt-oss-20b"), "openai")
+        # Granite/OpenAI no tienen parser verificado para la vLLM fijada.
+        self.assertEqual(parser("GraniteForCausalLM", "granite", "org/granite"), "")
+        self.assertEqual(parser("GptOssForCausalLM", "gpt_oss", "org/gpt-oss-20b"), "")
 
     def test_serve_command_omits_auto_tool_choice_without_known_parser(self):
         cmd = self.agent.serve_command(
@@ -214,7 +215,8 @@ class DownloadProgressAuditTests(unittest.TestCase):
         folder = tmp / "models" / "org" / "model"
         download = folder / ".cache" / "huggingface" / "download"
         download.mkdir(parents=True)
-        temp_file = download / "a1b2c3d4.e5f60708.incomplete"
+        short = agent._hf_short_hash("model.gguf.metadata")
+        temp_file = download / f"{short}.e5f60708.incomplete"
         temp_file.write_bytes(b"x" * 1234)
         (folder / "unrelated.incomplete").write_bytes(b"u" * 999)
         self.assertEqual(agent._download_progress_bytes(folder, ["model.gguf"]), 1234)
@@ -227,7 +229,8 @@ class DownloadProgressAuditTests(unittest.TestCase):
         folder = tmp / "models" / "org" / "model"
         download = folder / ".cache" / "huggingface" / "download"
         download.mkdir(parents=True)
-        temp_file = download / "abcdef0123.aabbccdd.incomplete"
+        short = agent._hf_short_hash("model.gguf.metadata")
+        temp_file = download / f"{short}.aabbccdd.incomplete"
         worker = (
             "import time, pathlib\n"
             f"p = pathlib.Path({str(temp_file)!r})\n"
@@ -479,7 +482,8 @@ class ContextAndKvAuditTests(unittest.TestCase):
             "--model-file", "otro-archivo-Q8_0.gguf", "--no-mmproj"])
         opts = cli.resolve_up_options(args, {})
         self.assertEqual(opts["context_limit"], 262144)
-        self.assertEqual(opts["kv_kib"], 128)
+        self.assertEqual(opts["kv_kib"], models.UNKNOWN_KV_KIB)
+        self.assertFalse(opts["kv_known"])
         self.assertEqual(opts["size_gib"], 0.0)
         self.assertEqual(opts["projection_gib"], 0.0)
 
@@ -487,9 +491,11 @@ class ContextAndKvAuditTests(unittest.TestCase):
         args = cli.build_parser().parse_args([
             "up", "--repo", "org/nuevo", "--model-file", "n.gguf", "--no-mmproj"])
         previous = {"session": cli.DEFAULT_SESSION, "repo": "org/viejo",
-                    "kv_kib": 999, "size_gib": 12.0, "projection_gib": 0.5}
+                    "kv_kib": 999, "kv_known": True, "size_gib": 12.0,
+                    "projection_gib": 0.5}
         opts = cli.resolve_up_options(args, previous)
-        self.assertEqual(opts["kv_kib"], 128)
+        self.assertEqual(opts["kv_kib"], models.UNKNOWN_KV_KIB)
+        self.assertFalse(opts["kv_known"])
         self.assertEqual(opts["size_gib"], 0.0)
         self.assertEqual(opts["projection_gib"], 0.0)
         same_args = cli.build_parser().parse_args([
@@ -541,7 +547,7 @@ class ContextAndKvAuditTests(unittest.TestCase):
     def test_bootstrap_validation_accepts_and_bounds_new_resource_params(self):
         valid = {"format": "gguf", "backend": "llamacpp", "repo": "org/model",
                  "model_file": "model.gguf", "mmproj_file": "mmproj.gguf", "alias": "model",
-                 "context": 4096, "output": 1024, "port": 8090, "llama_tag": "b13335",
+                 "context": 4096, "output": 1024, "port": 8090, "llama_tag": "b13489",
                  "size_gib": 30.63, "projection_gib": 0.84, "download_gib": 31.47,
                  "kv_kib": 80, "kv_full_kib": 2, "kv_sliding_kib": 2, "kv_window": 1024}
         self.agent.validate_bootstrap_params(valid)
