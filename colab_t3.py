@@ -1017,6 +1017,44 @@ def _lock_is_stale(path):
     return not pid_alive(pid)
 
 
+def _restore_claimed_lock(claim, path):
+    """Restaura un lock reclamado por error sin sobrescribir otro vigente."""
+    try:
+        os.link(str(claim), str(path))
+    except OSError:
+        return False
+    try:
+        Path(claim).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
+def _release_lock_file(path, token):
+    """Libera solo el token propio, aunque un breaker lo haya movido a un claim."""
+    path = Path(path)
+    try:
+        if path.read_text(encoding="ascii", errors="ignore").strip() == token:
+            path.unlink()
+    except OSError:
+        pass
+    # Un intento de romper un lock caducado pudo renombrar este lock recien
+    # creado durante la carrera; si sigue siendo nuestro token, se retira para
+    # no dejar el lock bloqueado hasta que muera el proceso.
+    for claim in path.parent.glob(path.name + ".stale.*"):
+        try:
+            if claim.read_text(encoding="ascii", errors="ignore").strip() == token:
+                claim.unlink(missing_ok=True)
+        except OSError:
+            pass
+    # Un breaker pudo restaurar el claim como hardlink mientras se borraba.
+    try:
+        if path.read_text(encoding="ascii", errors="ignore").strip() == token:
+            path.unlink()
+    except OSError:
+        pass
+
+
 def _try_break_stale_lock(path):
     snapshot = _lock_snapshot(path)
     if snapshot is None:
@@ -1036,12 +1074,8 @@ def _try_break_stale_lock(path):
         except OSError:
             return False
         if moved != raw:
-            try:
-                if not path.exists():
-                    os.rename(str(claim), str(path))
-                    claim = None
-            except OSError:
-                pass
+            # Se renombro un lock nuevo por una carrera; la restauracion ocurre
+            # en el finally sin pisar otro y su dueño tambien puede retirarlo.
             return False
         try:
             claim.unlink(missing_ok=True)
@@ -1051,12 +1085,7 @@ def _try_break_stale_lock(path):
         return True
     finally:
         if claim is not None:
-            if not path.exists():
-                try:
-                    os.rename(str(claim), str(path))
-                    claim = None
-                except OSError:
-                    pass
+            _restore_claimed_lock(claim, path)
             # Si no se pudo restaurar porque otro proceso creo un lock nuevo,
             # se conserva el claim en disco en vez de borrar el token ajeno.
 
@@ -1098,11 +1127,7 @@ def file_lock(path, timeout=15.0):
         yield
     finally:
         depths.pop(key, None)
-        try:
-            if path.read_text(encoding="ascii", errors="ignore").strip() == token:
-                path.unlink()
-        except OSError:
-            pass
+        _release_lock_file(path, token)
 
 
 def operation_lock(name="operation", timeout=2.0):

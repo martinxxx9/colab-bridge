@@ -359,6 +359,71 @@ class TestValidationAndLocks(unittest.TestCase):
                         pass
                 self.assertIn(str(held), str(ctx.exception))
 
+    def test_release_removes_own_token_moved_to_stale_claim(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = load_agent_module()
+        for client in (ct, agent):
+            with self.subTest(client=client.__name__):
+                lock = tmp / f"{client.__name__}-moved.lock"
+                claim = lock.with_name(lock.name + ".stale.123.456.abcd")
+                ctx = client.file_lock(lock, timeout=1)
+                ctx.__enter__()
+                try:
+                    os.rename(lock, claim)
+                finally:
+                    ctx.__exit__(None, None, None)
+                self.assertFalse(lock.exists())
+                self.assertFalse(claim.exists())
+
+    def test_breaker_restores_fresh_lock_renamed_by_race(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = load_agent_module()
+        for client in (ct, agent):
+            with self.subTest(client=client.__name__):
+                lock = tmp / f"{client.__name__}-race.lock"
+                lock.write_text(f"999999:1:old:{time.time():.6f}", encoding="ascii")
+                fresh = f"{os.getpid()}:1:fresh:{time.time():.6f}"
+
+                def swap_then_stale(path):
+                    path.unlink()
+                    path.write_text(fresh, encoding="ascii")
+                    return True
+
+                with mock.patch.object(client, "_lock_is_stale", side_effect=swap_then_stale):
+                    self.assertFalse(client._try_break_stale_lock(lock))
+                self.assertEqual(lock.read_text(encoding="ascii"), fresh)
+                self.assertEqual(list(tmp.glob(lock.name + ".stale.*")), [])
+
+    def test_breaker_restore_never_clobbers_another_fresh_lock(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = load_agent_module()
+        real_link = os.link
+        for client in (ct, agent):
+            with self.subTest(client=client.__name__):
+                lock = tmp / f"{client.__name__}-clobber.lock"
+                lock.write_text(f"999999:1:old:{time.time():.6f}", encoding="ascii")
+                fresh = f"{os.getpid()}:1:fresh:{time.time():.6f}"
+                competitor = f"{os.getpid()}:1:other:{time.time():.6f}"
+
+                def swap_then_stale(path):
+                    path.unlink()
+                    path.write_text(fresh, encoding="ascii")
+                    return True
+
+                def racing_link(src, dst):
+                    Path(dst).write_text(competitor, encoding="ascii")
+                    return real_link(src, dst)
+
+                with mock.patch.object(client, "_lock_is_stale", side_effect=swap_then_stale), \
+                        mock.patch("os.link", side_effect=racing_link):
+                    self.assertFalse(client._try_break_stale_lock(lock))
+                self.assertEqual(lock.read_text(encoding="ascii"), competitor)
+                claims = list(tmp.glob(lock.name + ".stale.*"))
+                self.assertEqual(len(claims), 1)
+                self.assertEqual(claims[0].read_text(encoding="ascii"), fresh)
+                for path in claims:
+                    path.unlink()
+
     def test_remote_lock_heartbeat_refreshes_mtime_only_for_own_token(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         agent = load_agent_module()

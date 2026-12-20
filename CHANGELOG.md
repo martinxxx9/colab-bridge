@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Estabilidad
+
+- Corregida una carrera al romper un lock caducado que podía renombrar un lock recién creado y dejar bloqueada la siguiente operación hasta agotar el timeout. La restauración ya no pisa otro lock vigente y cada dueño retira su propio token aunque haya sido movido a un claim temporal. Aplicado a la CLI y al agente remoto.
+
 ## 1.5.4 — 2026-12-20
 
 Catálogo con la variante mixta experimental de Nemotron Labs Cascade 3 30B A3B.
