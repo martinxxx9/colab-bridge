@@ -10,6 +10,7 @@ Los motores Safetensors (vLLM / fork Mistral) se instalan solo en esta VM y
 solo cuando el modelo elegido los necesita. Nunca trust_remote_code.
 """
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -658,40 +659,65 @@ else:
 """
 
 
+def _hf_short_hash(metadata_name):
+    """Prefijo que usa huggingface_hub en local_dir para los .incomplete."""
+    return base64.urlsafe_b64encode(
+        hashlib.sha1(metadata_name.encode("utf-8")).digest()).decode("ascii")
+
+
 def _download_progress_bytes(folder, files=None):
     """Bytes de progreso de la descarga en curso.
 
-    Con `files` solo cuentan esos destinos finales, los `.incomplete` directos
-    y los temporales `*.incomplete` bajo `.cache/huggingface/download/**`
-    (huggingface_hub los nombra `<hash>.<etag>.incomplete` y solo renombra al
-    destino al completar). Nunca recorre las caches globales HF/Xet: escrituras
-    ajenas no deben simular progreso ni competir con la descarga.
+    Con `files` solo cuentan esos destinos finales y los `.incomplete` que
+    corresponden a cada archivo esperado: por nombre (`<archivo>.incomplete`
+    o `<archivo>.*.incomplete`) o por el prefijo hash que huggingface_hub
+    deriva del `<archivo>.metadata` (`<hash>.<etag>[.<uuid>].incomplete`).
+    Los incompletos ajenos (otros archivos o descargas anteriores) se ignoran.
+    Por archivo se cuenta el mayor de destino e incompleto, nunca su suma,
+    para no inflar el progreso con restos de descargas previas. Nunca se
+    recorre la cache global HF/Xet.
     """
     root = Path(folder)
     names = [str(name) for name in (files or ()) if name]
     if names:
-        total = 0
-        for name in names:
-            for candidate in (root / name, root / (name + ".incomplete")):
+        cache_root = root / ".cache" / "huggingface" / "download"
+        scanned = {}
+
+        def cache_incompletes(directory):
+            if directory not in scanned:
+                items = []
                 try:
-                    if candidate.is_file():
-                        total += candidate.stat().st_size
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            if not entry.name.endswith(".incomplete"):
+                                continue
+                            try:
+                                if entry.is_file():
+                                    items.append((entry.name, entry.stat().st_size))
+                            except OSError:
+                                pass
                 except OSError:
                     pass
-        download_cache = root / ".cache" / "huggingface" / "download"
-        try:
-            has_cache = download_cache.is_dir()
-        except OSError:
-            has_cache = False
-        if has_cache:
-            for dirpath, _dirnames, filenames in os.walk(download_cache):
-                for filename in filenames:
-                    if not filename.endswith(".incomplete"):
-                        continue
-                    try:
-                        total += os.path.getsize(os.path.join(dirpath, filename))
-                    except OSError:
-                        pass
+                scanned[directory] = items
+            return scanned[directory]
+
+        def file_size(path):
+            try:
+                return path.stat().st_size if path.is_file() else 0
+            except OSError:
+                return 0
+
+        total = 0
+        for name in names:
+            rel = Path(name)
+            base = rel.name
+            short = _hf_short_hash(base + ".metadata")
+            best = file_size(root / name)
+            best = max(best, file_size(root / (name + ".incomplete")))
+            for filename, size in cache_incompletes(cache_root / rel.parent):
+                if filename.startswith(short + ".") or filename.startswith(base + "."):
+                    best = max(best, size)
+            total += best
         return total
     try:
         if not root.is_dir():
@@ -790,16 +816,17 @@ def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.
             except subprocess.TimeoutExpired:
                 pass
             now = time.monotonic()
-            current = last_bytes
             if now - last_sample >= sample_interval:
                 last_sample = now
-                current = bytes_fn()
-                if current != last_bytes:
-                    last_bytes = current
+                sampled = bytes_fn()
+                # Solo el crecimiento cuenta como progreso: un retroceso o una
+                # escritura ajena no resetea el stall ni hace bajar el contador.
+                if sampled > last_bytes:
+                    last_bytes = sampled
                     last_change = now
                 if progress is not None and now - last_report >= sample_interval:
                     last_report = now
-                    progress(now, current, started)
+                    progress(now, last_bytes, started)
             if now - started >= deadline_seconds:
                 failure = (f"La descarga de {label} supero el plazo maximo de "
                            f"{int(deadline_seconds)} s sin completarse.")
