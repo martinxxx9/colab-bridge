@@ -214,8 +214,10 @@ def redact(text, secrets=()):
         if secret:
             out = out.replace(str(secret), "***")
     out = re.sub(r"hf_[A-Za-z0-9]{8,}", "***", out)
-    return re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
-                  r"\1***", out)
+    out = re.sub(r"(?i)(--api-key[= ]|api[_-]?key[\"'=:\s]+|Bearer\s+)[^\s\"',}]+",
+                 r"\1***", out)
+    return re.sub(r"https?://[a-z0-9-]+\.trycloudflare\.com(?::\d+)?(?:/[^\s\"'<>]*)?",
+                  "***", out, flags=re.I)
 
 
 def log(message=""):
@@ -561,7 +563,21 @@ def tail_file(path, lines=40):
 def prepare_log(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb"):
+    backup = Path(str(path) + ".1")
+    try:
+        if path.is_file() and path.stat().st_size > 0:
+            os.replace(str(path), str(backup))
+            try:
+                os.chmod(backup, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
         pass
     return path
 
@@ -570,17 +586,26 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
     """Lee la salida del hijo y la escribe en un log acotado con rotacion propia.
 
     Al ser este hilo el unico escritor del archivo, la rotacion no compite con
-    el proceso servidor (que escribe en su pipe, no en el log).
+    el proceso servidor (que escribe en su pipe, no en el log). Los logs se
+    crean con permisos 0600.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    def open_current():
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return os.fdopen(fd, "wb")
 
     def pump():
         stream = getattr(proc, "stdout", None)
         current = None
         size = 0
         try:
-            current = open(path, "wb")
+            current = open_current()
             while stream is not None:
                 try:
                     try:
@@ -600,9 +625,13 @@ def start_log_pump(proc, path, max_bytes=LOG_MAX_BYTES):
                         backup = Path(str(path) + ".1")
                         try:
                             os.replace(str(path), str(backup))
+                            try:
+                                os.chmod(backup, 0o600)
+                            except OSError:
+                                pass
                         except OSError:
                             pass
-                        current = open(path, "wb")
+                        current = open_current()
                         size = 0
                     except OSError:
                         pass

@@ -172,7 +172,17 @@ def _localize(text):
         out = out.replace(source, target)
     return out
 
+_PUBLIC_TUNNEL_URL_RE = re.compile(
+    r"https?://[a-z0-9-]+\.trycloudflare\.com(?::\d+)?(?:/[^\s\"'<>]*)?", re.I)
+
+
+def redact_public_url(text):
+    """Enmascara URLs publicas trycloudflare como cualquier otro secreto."""
+    return _PUBLIC_TUNNEL_URL_RE.sub("***", str(text or ""))
+
+
 def _clean(text):
+    text = redact_public_url(text)
     enc = getattr(sys.stdout, "encoding", None) or "utf-8"
     return str(text).encode(enc, errors="replace").decode(enc, errors="replace")
 
@@ -713,7 +723,7 @@ def _resolve_state_dir_raw():
     return _STATE_DIR_CACHE[key]
 
 
-def _atomic_write_bytes(path, data):
+def _atomic_write_bytes(path, data, mode=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
@@ -723,8 +733,18 @@ def _atomic_write_bytes(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if mode is not None:
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
         os.replace(tmp, path)
         tmp = None
+        if mode is not None:
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
         if os.name != "nt":
             try:
                 fd = os.open(str(path.parent), os.O_RDONLY)
@@ -1490,16 +1510,47 @@ def load_opencode_doc(path):
     return data
 
 
+def _has_api_key_secret(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if (isinstance(key, str) and key.lower() in ("apikey", "api_key")
+                    and isinstance(item, str) and item):
+                return True
+            if _has_api_key_secret(item):
+                return True
+    elif isinstance(value, list):
+        return any(_has_api_key_secret(item) for item in value)
+    return False
+
+
+def _redact_api_keys(value):
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if (isinstance(key, str) and key.lower() in ("apikey", "api_key")
+                    and isinstance(item, str) and item):
+                result[key] = "[redacted]"
+            else:
+                result[key] = _redact_api_keys(item)
+        return result
+    if isinstance(value, list):
+        return [_redact_api_keys(item) for item in value]
+    return value
+
+
 def update_opencode_provider(path, provider_id, entry=None, backup_enabled=True):
     """Anade/actualiza (entry != None) o elimina (entry is None) un proveedor.
 
     Devuelve (cambiado, ruta_backup|None). Conserva el resto del archivo, pero
-    reescribe el JSON sin comentarios (hace copia de seguridad antes).
+    reescribe el JSON sin comentarios (hace copia de seguridad antes; si la
+    configuracion anterior tenia claves apiKey, la copia las redacta para no
+    conservar la clave vieja durante la sesion).
     """
     path = Path(path).expanduser()
     backup_path = path.with_name(path.name + ".colab-t3.bak")
     with file_lock(path.with_name(path.name + ".lock"), timeout=15.0):
         doc = load_opencode_doc(path)
+        original = json.loads(json.dumps(doc))
         providers = doc.get("providers")
         if providers is None:
             providers = {}
@@ -1526,7 +1577,12 @@ def update_opencode_provider(path, provider_id, entry=None, backup_enabled=True)
         if path.exists() and backup_enabled:
             backup = backup_path
             try:
-                shutil.copy2(str(path), str(backup))
+                if _has_api_key_secret(original):
+                    clean = json.dumps(_redact_api_keys(original), indent=2,
+                                       ensure_ascii=False) + "\n"
+                    _atomic_write_bytes(backup, clean.encode("utf-8"), mode=0o600)
+                else:
+                    shutil.copy2(str(path), str(backup))
                 try:
                     os.chmod(backup, 0o600)
                 except OSError:
@@ -2717,7 +2773,17 @@ def open_ssh_tunnel(state, colab, session, identity, local_port, remote_port, ap
     if os.name == "nt":
         creationflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
                          | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-    with open(log_path, "wb") as log_file:
+    try:
+        if log_path.is_file() and log_path.stat().st_size > 0:
+            os.replace(str(log_path), str(log_path) + ".1")
+    except OSError:
+        pass
+    log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.chmod(log_path, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(log_fd, "wb") as log_file:
         proc = subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,

@@ -151,5 +151,92 @@ class SupplyChainTests(unittest.TestCase):
             self.assertEqual(env.get("OTRA"), "1")
 
 
+class SecretsAndLogsTests(unittest.TestCase):
+    def test_opencode_backup_does_not_keep_old_api_key(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = tmp / "opencode.jsonc"
+        cfg.write_text(json.dumps({
+            "providers": {
+                "colab": {"settings": {"baseURL": "http://127.0.0.1:18080/v1",
+                                        "apiKey": "clave-vieja-secreta"}},
+                "otro": {"name": "otro"},
+            },
+            "model": "colab/m",
+        }, indent=2), encoding="utf-8")
+        entry = ct.build_provider_entry(
+            base_url="http://127.0.0.1:18080/v1", api_key="clave-nueva",
+            model_key="m", served_model_id="m", display_name="M",
+            context=4096, output=1024, has_vision=False)
+        changed, backup = ct.update_opencode_provider(cfg, "colab", entry)
+        self.assertTrue(changed)
+        self.assertTrue(backup and backup.exists())
+        text = backup.read_text(encoding="utf-8")
+        self.assertNotIn("clave-vieja-secreta", text)
+        self.assertIn("[redacted]", text)
+        doc = json.loads(backup.read_text(encoding="utf-8"))
+        self.assertIn("otro", doc["providers"])
+        self.assertEqual(doc["providers"]["colab"]["settings"]["baseURL"],
+                         "http://127.0.0.1:18080/v1")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        # La configuracion nueva tiene la clave nueva; el backup, ninguna vieja.
+        current = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(current["providers"]["colab"]["settings"]["apiKey"],
+                         "clave-nueva")
+
+    def test_public_tunnel_url_is_masked_in_cli_ui_and_remote_logs(self):
+        url = "https://abc-def.trycloudflare.com/v1"
+        self.assertNotIn("trycloudflare", ct._clean(f"Endpoint: {url}"))
+        self.assertIn("***", ct._clean(f"Endpoint: {url}"))
+        self.assertNotIn("trycloudflare", backends.redact(f"tunel {url}"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ct.emit(f"Tunel Cloudflare activo: {url}")
+        self.assertNotIn("trycloudflare", out.getvalue())
+        agent = load_agent()
+        self.assertNotIn("trycloudflare",
+                         agent.redact(f"cloudflared listo: {url}"))
+        # UI: mask_log delega en backends.redact y tambien oculta la URL publica.
+        import studio
+        masked = studio.Studio.mask_log(f"Tunel activo: {url}", ["api-secreta"])
+        self.assertNotIn("trycloudflare", masked)
+
+    def test_prepare_log_rotates_previous_and_logs_are_private(self):
+        agent = load_agent()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = tmp / "server.log"
+        log.write_text("diagnostico anterior\n", encoding="utf-8")
+        agent.prepare_log(log)
+        self.assertTrue(log.exists())
+        self.assertEqual(log.stat().st_size, 0)
+        rotated = tmp / "server.log.1"
+        self.assertEqual(rotated.read_text(encoding="utf-8"), "diagnostico anterior\n")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(rotated.stat().st_mode), 0o600)
+        # Un arranque que aun no escribio nada no pisa el .1 valido.
+        agent.prepare_log(log)
+        self.assertEqual(rotated.read_text(encoding="utf-8"), "diagnostico anterior\n")
+
+        class Stream:
+            def __init__(self, chunks):
+                self.chunks = list(chunks)
+
+            def read(self, size):
+                return self.chunks.pop(0) if self.chunks else b""
+
+            def close(self):
+                pass
+
+        proc = mock.Mock(stdout=Stream([b"nueva salida"]))
+        agent.start_log_pump(proc, log, max_bytes=100)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not log.read_bytes().endswith(b"nueva salida"):
+            time.sleep(0.02)
+        self.assertTrue(log.read_bytes().endswith(b"nueva salida"))
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
