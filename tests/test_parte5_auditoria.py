@@ -70,7 +70,6 @@ class CatalogCoherenceTests(unittest.TestCase):
         self.assertFalse(models.valid_safetensors_rows([rows[0], dict(rows[0])]))
 
     def test_sync_skips_bad_row_with_warning_and_keeps_good_rows(self):
-        self.addCleanup(setattr, bridge, "LAST_CATALOG_WARNINGS", bridge.LAST_CATALOG_WARNINGS)
         rows = self._gguf_rows()
         st_rows = self._st_rows()
         bad = list(rows[0])
@@ -84,14 +83,14 @@ class CatalogCoherenceTests(unittest.TestCase):
                 with self.assertWarns(RuntimeWarning):
                     count = bridge.sync_catalog(dest)
             self.assertEqual(count, len(rows))
+            self.assertIsInstance(count, bridge.CatalogSyncResult)
             written = json.loads(dest.read_text(encoding="utf-8"))
             self.assertEqual(len(written), len(rows))
             self.assertNotIn("Fila rota", [row[0] for row in written])
-            self.assertTrue(bridge.LAST_CATALOG_WARNINGS)
-            self.assertTrue(any("fila" in item for item in bridge.LAST_CATALOG_WARNINGS))
+            self.assertTrue(count.warnings)
+            self.assertTrue(any("fila" in item for item in count.warnings))
 
     def test_sync_fails_clearly_when_every_row_is_bad(self):
-        self.addCleanup(setattr, bridge, "LAST_CATALOG_WARNINGS", bridge.LAST_CATALOG_WARNINGS)
         rows = self._gguf_rows()
         bad = list(rows[0])
         bad[3] = 0

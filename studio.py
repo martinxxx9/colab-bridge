@@ -2228,8 +2228,7 @@ class Studio(QWidget):
                 if self.page == 1 and self.remote is None and not self.job:
                     self.refresh()
                 if not self.job:
-                    warnings = getattr(bridge, "LAST_CATALOG_WARNINGS", ())
-                    bridge.LAST_CATALOG_WARNINGS = ()
+                    warnings = getattr(data, "warnings", ())
                     if warnings:
                         self.error(self.t(
                             "Some catalog entries were skipped: ",
