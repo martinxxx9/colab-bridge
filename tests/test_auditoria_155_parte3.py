@@ -74,6 +74,71 @@ class LlamaTagGuardTests(unittest.TestCase):
         self.agent.validate_bootstrap_params(dict(base, mmproj_file="", llama_tag="b13335"))
 
 
+class ValidationExactnessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent = load_agent()
+
+    def _valid(self, **extra):
+        params = {"format": "gguf", "backend": "llamacpp", "repo": "org/model",
+                  "model_file": "model.gguf", "mmproj_file": "", "alias": "model",
+                  "context": 4096, "output": 1024, "port": 8090,
+                  "llama_tag": "b13489"}
+        params.update(extra)
+        return params
+
+    def test_missing_repo_and_lax_types_are_rejected_before_anything_runs(self):
+        validate = self.agent.validate_bootstrap_params
+        validate(self._valid(load_timeout=600))
+        bad = [
+            {k: v for k, v in self._valid().items() if k != "repo"},
+            self._valid(repo=""),
+            self._valid(context=True),
+            self._valid(context=4096.0),
+            self._valid(context="4096"),
+            self._valid(context_limit=False),
+            self._valid(output=True),
+            self._valid(output=1024.5),
+            self._valid(output="1024"),
+            self._valid(port=True),
+            self._valid(port=8090.0),
+            self._valid(port="8090"),
+            self._valid(load_timeout=True),
+            self._valid(load_timeout=600.0),
+            self._valid(load_timeout="600"),
+            self._valid(load_timeout=0),
+            self._valid(load_timeout=-1),
+            self._valid(load_timeout=self.agent.MAX_LOAD_TIMEOUT + 1),
+            self._valid(kv_kib=True),
+            self._valid(kv_kib="64"),
+            self._valid(kv_window=1.0),
+            self._valid(size_gib="30"),
+            self._valid(size_gib=True),
+            self._valid(alias=123),
+        ]
+        for case in bad:
+            with self.subTest(case=case), self.assertRaises(RuntimeError):
+                validate(case)
+
+    def test_bad_load_timeout_fails_before_gpu_or_download(self):
+        params = self._valid(load_timeout="900")
+        with mock.patch.object(self.agent, "detect_gpu",
+                               side_effect=AssertionError("no gpu")), \
+                mock.patch.object(self.agent, "ensure_llama",
+                                  side_effect=AssertionError("no descargar")):
+            with self.assertRaises(RuntimeError):
+                self.agent.action_bootstrap(params)
+
+    def test_missing_repo_fails_before_gpu_or_download(self):
+        params = {k: v for k, v in self._valid().items() if k != "repo"}
+        with mock.patch.object(self.agent, "detect_gpu",
+                               side_effect=AssertionError("no gpu")), \
+                mock.patch.object(self.agent, "ensure_model",
+                                  side_effect=AssertionError("no descargar")):
+            with self.assertRaises(RuntimeError):
+                self.agent.action_bootstrap(params)
+
+
 class ParserExactnessTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

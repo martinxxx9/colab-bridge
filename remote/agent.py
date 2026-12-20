@@ -98,6 +98,7 @@ SAFE_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SAFE_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 MAX_CONTEXT_TOKENS = 1048576
 MAX_OUTPUT_TOKENS = 1048576
+MAX_LOAD_TIMEOUT = 86400
 BACKEND_FORMATS = {
     "llamacpp": "gguf",
     "vllm": "safetensors",
@@ -2647,6 +2648,25 @@ def config_hash(cfg):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _strict_int_param(params, key, *, default=None, low=None, high=None, label=None):
+    name = label or key
+    raw = params.get(key)
+    if raw is None or raw == "":
+        if default is None:
+            return None
+        value = default
+    else:
+        if type(raw) is not int:
+            raise RuntimeError(f"{name} no valido.")
+        value = raw
+    if low is not None and value < low:
+        raise RuntimeError(f"{name} no puede ser negativo." if low == 0
+                           else f"{name} fuera de rango.")
+    if high is not None and value > high:
+        raise RuntimeError(f"{name} fuera de rango (0-{high}): {value}.")
+    return value
+
+
 def validate_bootstrap_params(params):
     fmt = str(params.get("format") or "gguf")
     if fmt not in ("gguf", "safetensors"):
@@ -2658,45 +2678,21 @@ def validate_bootstrap_params(params):
     if fmt != expected_format:
         raise RuntimeError(
             f"Motor {backend} incompatible con formato {fmt}; requiere {expected_format}.")
-    if params.get("repo") is not None:
-        validate_repo(params.get("repo"))
-    alias = str(params.get("alias") or "")
-    if not SAFE_ALIAS_RE.fullmatch(alias):
+    if params.get("repo") in (None, "") or not isinstance(params.get("repo"), str):
+        raise RuntimeError("Falta repo o no es valido.")
+    validate_repo(params.get("repo"))
+    alias = params.get("alias")
+    if not isinstance(alias, str) or not SAFE_ALIAS_RE.fullmatch(alias):
         raise RuntimeError(f"Alias no valido: {alias!r}.")
-    raw_port = params.get("port")
-    try:
-        port = 8090 if raw_port in (None, "") else int(raw_port)
-    except (TypeError, ValueError):
-        raise RuntimeError("Puerto no valido.")
-    if not 1 <= port <= 65535:
-        raise RuntimeError(f"Puerto fuera de rango (1-65535): {port}.")
-    try:
-        context = int(params.get("context") or 0)
-    except (TypeError, ValueError):
-        raise RuntimeError("context no valido.")
-    if context < 0:
-        raise RuntimeError("context no puede ser negativo.")
-    if context > MAX_CONTEXT_TOKENS:
-        raise RuntimeError(f"context fuera de rango (0-{MAX_CONTEXT_TOKENS}): {context}.")
-    raw_limit = params.get("context_limit")
-    if raw_limit not in (None, ""):
-        try:
-            context_limit = int(raw_limit)
-        except (TypeError, ValueError):
-            raise RuntimeError("context_limit no valido.")
-        if context_limit < 0 or context_limit > MAX_CONTEXT_TOKENS:
-            raise RuntimeError(
-                f"context_limit fuera de rango (0-{MAX_CONTEXT_TOKENS}): {context_limit}.")
-    raw_output = params.get("output")
-    if raw_output not in (None, ""):
-        try:
-            output = int(raw_output)
-        except (TypeError, ValueError):
-            raise RuntimeError("output no valido.")
-        if output < 0:
-            raise RuntimeError("output no puede ser negativo.")
-        if output > MAX_OUTPUT_TOKENS:
-            raise RuntimeError(f"output fuera de rango (0-{MAX_OUTPUT_TOKENS}): {output}.")
+    _strict_int_param(params, "port", default=8090, low=1, high=65535, label="Puerto")
+    _strict_int_param(params, "context", default=0, low=0,
+                      high=MAX_CONTEXT_TOKENS, label="context")
+    _strict_int_param(params, "context_limit", low=0,
+                      high=MAX_CONTEXT_TOKENS, label="context_limit")
+    _strict_int_param(params, "output", low=0,
+                      high=MAX_OUTPUT_TOKENS, label="output")
+    _strict_int_param(params, "load_timeout", low=1,
+                      high=MAX_LOAD_TIMEOUT, label="load_timeout")
     raw_parser = params.get("reasoning_parser")
     if raw_parser not in (None, ""):
         if not isinstance(raw_parser, str) or raw_parser not in REASONING_PARSERS:
@@ -2705,37 +2701,14 @@ def validate_bootstrap_params(params):
         raw_value = params.get(key)
         if raw_value in (None, ""):
             continue
-        if isinstance(raw_value, bool):
+        if type(raw_value) not in (int, float):
             raise RuntimeError(f"{key} no valido.")
-        try:
-            value = float(raw_value)
-        except (TypeError, ValueError):
-            raise RuntimeError(f"{key} no valido.")
+        value = float(raw_value)
         if not math.isfinite(value) or value < 0 or value > 10000:
             raise RuntimeError(f"{key} fuera de rango (0-10000): {raw_value!r}.")
     for key in ("kv_kib", "kv_full_kib", "kv_sliding_kib"):
-        raw_value = params.get(key)
-        if raw_value in (None, ""):
-            continue
-        if isinstance(raw_value, bool):
-            raise RuntimeError(f"{key} no valido.")
-        try:
-            value = int(raw_value)
-        except (TypeError, ValueError):
-            raise RuntimeError(f"{key} no valido.")
-        if value < 0 or value > 65536:
-            raise RuntimeError(f"{key} fuera de rango (0-65536): {value}.")
-    raw_window = params.get("kv_window")
-    if raw_window not in (None, ""):
-        if isinstance(raw_window, bool):
-            raise RuntimeError("kv_window no valido.")
-        try:
-            window = int(raw_window)
-        except (TypeError, ValueError):
-            raise RuntimeError("kv_window no valido.")
-        if window < 0 or window > MAX_CONTEXT_TOKENS:
-            raise RuntimeError(
-                f"kv_window fuera de rango (0-{MAX_CONTEXT_TOKENS}): {window}.")
+        _strict_int_param(params, key, low=0, high=65536)
+    _strict_int_param(params, "kv_window", low=0, high=MAX_CONTEXT_TOKENS)
     _sampling_values(params)
     if fmt == "safetensors":
         validate_model_files(params.get("model_files") or [])

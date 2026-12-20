@@ -1034,7 +1034,7 @@ class TestAgentBootstrap(unittest.TestCase):
 
     def test_reuse_wait_has_short_budget_when_ready(self):
         agent = load_agent_module()
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        params = {"repo": "o/m", "alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
         old = {"pid": 1234, "ready": True,
                "config": agent.expected_config(params, 16384), "gpu": "GPU",
                "instance_id": "inst", "pid_identity": {"starttime": "1"}}
@@ -1055,7 +1055,7 @@ class TestAgentBootstrap(unittest.TestCase):
 
     def test_reuse_wait_keeps_long_budget_while_loading(self):
         agent = load_agent_module()
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        params = {"repo": "o/m", "alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
         old = {"pid": 1234, "ready": False,
                "config": agent.expected_config(params, 16384), "gpu": "GPU",
                "instance_id": "inst", "pid_identity": {"starttime": "1"}}
