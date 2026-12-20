@@ -329,6 +329,11 @@ def _lock_run_id(raw):
     return parts[4] if len(parts) >= 5 else ""
 
 
+def _lock_owner_start(raw):
+    parts = str(raw or "").split(":")
+    return parts[5] if len(parts) >= 6 and parts[5] else None
+
+
 def _lock_snapshot(path):
     try:
         raw = Path(path).read_text(encoding="ascii", errors="ignore").strip()
@@ -360,9 +365,14 @@ def _lock_is_stale(path):
     if snapshot is None:
         return False
     raw, pid, created = snapshot
+    owner_start = _lock_owner_start(raw)
     if pid is None:
         return bool(raw) or (created is not None and time.time() - created > 5)
     if pid == os.getpid():
+        if owner_start:
+            current_start = _proc_starttime(os.getpid())
+            if current_start is not None and str(current_start) != owner_start:
+                return True
         run_id = _lock_run_id(raw)
         if run_id == LOCK_RUN_ID:
             with _ACTIVE_LOCK_GUARD:
@@ -376,7 +386,7 @@ def _lock_is_stale(path):
             return True
         # Token legado sin run_id: si nacio hace demasiado, caducado.
         return not run_id and created is not None and now - created > LOCK_HEARTBEAT_STALE
-    if pid_alive(pid):
+    if pid_alive(pid, owner_start):
         return False
     return True
 
@@ -468,8 +478,9 @@ def file_lock(path, timeout=5.0):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    owner_start = _proc_starttime(os.getpid()) or ""
     token = (f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:"
-             f"{time.time():.6f}:{LOCK_RUN_ID}")
+             f"{time.time():.6f}:{LOCK_RUN_ID}:{owner_start}")
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -1221,7 +1232,7 @@ def served_context(port, api_key, fallback, timeout=8):
     return fallback if value is None else value
 
 
-def pid_alive(pid):
+def pid_alive(pid, starttime=None):
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -1240,6 +1251,10 @@ def pid_alive(pid):
             if state_char == "Z":
                 return False
         except (OSError, IndexError):
+            return False
+    if starttime:
+        current = _proc_starttime(pid)
+        if current is not None and str(current) != str(starttime):
             return False
     return True
 
@@ -2741,8 +2756,7 @@ def validate_bootstrap_params(params):
     if fmt != expected_format:
         raise RuntimeError(
             f"Motor {backend} incompatible con formato {fmt}; requiere {expected_format}.")
-    if params.get("repo") is not None:
-        validate_repo(params.get("repo"))
+    validate_repo(params.get("repo"))
     alias = str(params.get("alias") or "")
     if not SAFE_ALIAS_RE.fullmatch(alias):
         raise RuntimeError(f"Alias no valido: {alias!r}.")
@@ -2929,40 +2943,113 @@ def wait_ready(pid, port, api_key, alias, timeout, describe=False):
     raise RuntimeError(f"El servidor no estuvo listo tras {timeout} s.\n" + redact(tail_file(SERVER_LOG, 40), [api_key]))
 
 
-def stop_server(state=None):
+def _stop_port_bridge_listener(port):
+    """Para un servidor bridge no registrado en el puerto; None si queda libre."""
+    if not port_in_use(port):
+        return None
+    listener = find_listener_pid(port)
+    identity = process_identity(listener) if listener else None
+    bridge_kind = _bridge_server_kind(listener, port) if listener and identity else None
+    if not bridge_kind:
+        return TERMINATE_FAILED
+    markers = ("llama-server",) if bridge_kind == "llamacpp" else ("vllm",)
+    result = terminate_pid(listener, "servidor del modelo", identity, markers, port=port)
+    return None if terminate_succeeded(result) else result
+
+
+def _valid_port(value):
+    """Puerto TCP valido: entero no booleano en 1..65535; None si no lo es."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 1 <= value <= 65535 else None
+
+
+def stop_server(state=None, port_hint=None):
     state = state if state is not None else read_json(STATE_PATH)
     problems = []
-    if isinstance(state, dict):
-        cfg = state.get("config") if isinstance(state.get("config"), dict) else {}
-        port = cfg.get("port")
-        try:
-            port = int(port) if port not in (None, "") else None
-        except (TypeError, ValueError):
-            port = None
-        cf_pid = state.get("cloudflared_pid")
+    state_dict = state if isinstance(state, dict) and state else None
+    state_port = None
+    if state_dict:
+        cfg = state_dict.get("config") if isinstance(state_dict.get("config"), dict) else {}
+        raw_port = cfg.get("port")
+        if raw_port not in (None, ""):
+            state_port = _valid_port(raw_port)
+    hint_present = port_hint not in (None, "")
+    hint_port = None
+    if hint_present:
+        hint_port = _valid_port(port_hint)
+        if hint_port is None:
+            problems.append(("puerto remoto", "unverified"))
+    ports = []
+    for candidate in (state_port, hint_port):
+        if candidate is not None and candidate not in ports:
+            ports.append(candidate)
+    cf_pid = None
+    terminated_port = None
+    if state_dict:
+        cf_pid = state_dict.get("cloudflared_pid")
         if cf_pid:
             result = terminate_pid(cf_pid, "cloudflared",
-                                   state.get("cloudflared_identity"),
+                                   state_dict.get("cloudflared_identity"),
                                    ("cloudflared",))
             if not terminate_succeeded(result):
                 problems.append(("cloudflared", result))
-        pid = state.get("pid")
+        pid = state_dict.get("pid")
         if pid:
-            backend = str(((state.get("config") or {}).get("backend")
+            backend = str(((state_dict.get("config") or {}).get("backend")
                            or "llamacpp"))
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
             result = terminate_pid(pid, "servidor del modelo",
-                                   state.get("pid_identity"), markers, port=port)
+                                   state_dict.get("pid_identity"), markers, port=state_port)
             if not terminate_succeeded(result):
                 problems.append(("servidor del modelo", result))
-        elif port is not None and port_in_use(port):
-            problems.append(("servidor del modelo", TERMINATE_FAILED))
+            else:
+                terminated_port = state_port
+    for port in ports:
+        if port == terminated_port:
+            continue
+        failure = _stop_port_bridge_listener(port)
+        if failure is not None:
+            problems.append(("servidor del modelo", failure))
+    seen_cf = set()
+    for port in ports:
+        # Buscar cloudflared huerfanos en los puertos conocidos aunque cloudflared_pid sea nulo.
+        for other_cf in find_cloudflared_pids_for_port(port):
+            try:
+                other_int = int(other_cf)
+                same_cf = bool(cf_pid) and other_int == int(cf_pid)
+            except (TypeError, ValueError):
+                other_int = None
+                same_cf = False
+            if same_cf or (other_int is not None and other_int in seen_cf):
+                continue
+            if other_int is not None:
+                seen_cf.add(other_int)
+            identity = process_identity(other_cf)
+            if not identity:
+                problems.append(("cloudflared", TERMINATE_NOT_OURS))
+                continue
+            result = terminate_pid(other_cf, "cloudflared",
+                                   identity, ("cloudflared",))
+            if not terminate_succeeded(result):
+                problems.append(("cloudflared", result))
+    if not ports and not any(label == "puerto remoto" for label, _ in problems):
+        problems.append(("puerto remoto", "unverified"))
     if problems:
         labels = ", ".join(label for label, _ in problems)
-        if any(result == TERMINATE_NOT_OURS for _, result in problems):
+        if any(label == "cloudflared" for label, _ in problems) and len(problems) == 1 \
+                and problems[0][1] == TERMINATE_NOT_OURS:
+            message = (
+                "El proceso de cloudflared no coincide con la identidad guardada; "
+                "no se ha detenido y se conserva el estado.")
+        elif any(result == TERMINATE_NOT_OURS for _, result in problems):
             message = (
                 f"El proceso de {labels} no coincide con la identidad guardada; "
                 "no se ha detenido y se conserva el estado.")
+        elif any(label == "puerto remoto" for label, _ in problems):
+            message = (
+                "No se pudo verificar el estado del servidor remoto (falta el puerto "
+                "o el estado es ilegible); no se declara parado y se conserva la clave.")
         else:
             message = (
                 f"No se pudo detener por completo {labels} (proceso o puerto siguen ocupados); "
@@ -3057,6 +3144,18 @@ def _flag_value(tokens, flag):
     return None
 
 
+def _model_token_matches(token, repo, model_file):
+    """True si el token del cmdline apunta a <repo>/<model_file>; sin repo no valida."""
+    if not token or not model_file:
+        return False
+    repo_clean = str(repo or "").replace("\\", "/").strip("/")
+    if not repo_clean:
+        return False
+    normalized = str(token).replace("\\", "/").rstrip("/")
+    expected = f"{repo_clean}/{model_file}"
+    return normalized == expected or normalized.endswith("/" + expected)
+
+
 def _looks_like_expected_server(pid, cfg, any_port=False):
     if not pid:
         return False
@@ -3084,16 +3183,58 @@ def _looks_like_expected_server(pid, cfg, any_port=False):
         if not alias_ok:
             return False
     if is_llama:
+        repo = str(cfg.get("repo") or "").replace("\\", "/").strip("/")
         model_file = str(cfg.get("model_file") or "")
-        if model_file and not any(Path(token).name == model_file for token in tokens):
+        if not repo or not model_file:
+            return False
+        if not any(_model_token_matches(token, repo, model_file) for token in tokens):
+            return False
+        mmproj_file = str(cfg.get("mmproj_file") or "")
+        mmproj_arg = _flag_value(tokens, "--mmproj")
+        if mmproj_file:
+            if not _model_token_matches(mmproj_arg, repo, mmproj_file):
+                return False
+        elif mmproj_arg:
             return False
     else:
         repo = str(cfg.get("repo") or "").replace("\\", "/").strip("/")
-        if repo:
-            paths = [token.replace("\\", "/").rstrip("/") for token in tokens]
-            if not any(path == repo or path.endswith("/" + repo) for path in paths):
-                return False
+        if not repo:
+            return False
+        paths = [token.replace("\\", "/").rstrip("/") for token in tokens]
+        if not any(path == repo or path.endswith("/" + repo) for path in paths):
+            return False
     return True
+
+
+def _bridge_server_kind(pid, port=None):
+    """Motor llama-server/vLLM lanzado por el bridge en ese puerto, sea cual sea su modelo."""
+    if not pid:
+        return None
+    tokens = _server_cmdline_tokens(pid)
+    if not tokens:
+        return None
+    first = Path(tokens[0]).name.lower()
+    joined = " ".join(tokens[:4]).lower()
+    is_llama = "llama-server" in first
+    is_vllm = (not is_llama) and ("vllm" in first or "vllm" in joined)
+    if not (is_llama or is_vllm):
+        return None
+    if port is not None and _flag_value(tokens, "--port") != str(int(port)):
+        return None
+    host = _flag_value(tokens, "--host")
+    if host is not None and host not in ("127.0.0.1", "localhost"):
+        return None
+    if is_llama:
+        if _flag_value(tokens, "--alias") in (None, ""):
+            return None
+        return "llamacpp"
+    if _flag_value(tokens, "--served-model-name") in (None, ""):
+        return None
+    return "vllm"
+
+
+def _looks_like_bridge_server(pid, port):
+    return _bridge_server_kind(pid, port) is not None
 
 
 def _proc_cmdline_tokens(pid):
@@ -3245,6 +3386,33 @@ def _wait_port_free(port, timeout=5.0):
     return True
 
 
+def _check_model_disk_space(params, cfg, backend, safetensors):
+    """Comprueba espacio antes de parar o descargar nada."""
+    free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
+    model_sizes = params.get("model_sizes") or []
+    model_hashes = params.get("model_hashes") or []
+    if safetensors:
+        model_cached = safetensors_cached(
+            MODELS / cfg["repo"], cfg.get("model_files") or [], model_sizes, model_hashes)
+        download = float(params.get("download_gib") or params.get("size_gib") or 0)
+        # Motor vLLM/fork: instalacion pesada (CUDA 13) solo la primera vez.
+        motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
+        needed = motor_space + (2.0 if model_cached else download + 2.0)
+    else:
+        disk_files = disk_files_for(cfg)
+        model_cached = all((MODELS / cfg["repo"] / f).is_file()
+                           and (MODELS / cfg["repo"] / f).stat().st_size > 0 for f in disk_files)
+        download = float(params.get("download_gib") or params.get("size_gib") or 34)
+        needed = 8.0 if model_cached else download + 8.0
+    if free / 1024**3 < needed:
+        raise RuntimeError(
+            f"Poco espacio en disco: {free / 1024**3:.1f} GiB libres; se necesitan "
+            f"~{needed:.0f} GiB. No se ha descargado el modelo."
+        )
+    log(f"Disco: {free / 1024**3:.1f} GiB libres; necesarios ~{needed:.0f} GiB.")
+    return model_cached
+
+
 def action_bootstrap(params):
     global MODELS
     validate_bootstrap_params(params)
@@ -3303,16 +3471,13 @@ def action_bootstrap(params):
             raise RuntimeError(
                 "El servidor remoto no coincide con la instancia esperada; "
                 "si reiniciaste la VM o el servidor, repite con --restart.")
-    if tunnel_mode != "cloudflared" and isinstance(old, dict):
+    tunnel_stop_orphans = tunnel_mode != "cloudflared"
+    if tunnel_stop_orphans and isinstance(old, dict):
         old_url = old.get("tunnel_url")
         if old.get("cloudflared_pid") or (old_url and _is_trycloudflare_url(old_url)):
             # No declarar un endpoint privado si quedo un tunel publico vivo:
             # se detiene en stop_server(old) y se rota la clave.
             rotate_key = True
-    if tunnel_mode != "cloudflared":
-        # Cualquier cloudflared vivo hacia este puerto es un resto de un estado
-        # perdido/corrupto o de un tunel anterior: no dejarlo publico.
-        stop_orphan_cloudflared(port)
     if (not params.get("restart") and not rotate_key
             and isinstance(old, dict) and isinstance(old.get("config"), dict)):
         old_cfg = dict(old["config"])
@@ -3346,6 +3511,10 @@ def action_bootstrap(params):
                     except Exception:
                         pass
                 log("Servidor reutilizado; no hace falta descargar ni reiniciar nada.")
+                if tunnel_stop_orphans:
+                    # Cualquier cloudflared vivo hacia este puerto es un resto de
+                    # un estado perdido/corrupto o de un tunel anterior: no dejarlo publico.
+                    stop_orphan_cloudflared(port)
                 return bootstrap_result(old, served, ctx_now, out_now, reused=True)
             except RuntimeError as exc:
                 log(f"El servidor existente no esta sano ({str(exc).splitlines()[0]}); se reiniciara.")
@@ -3366,6 +3535,9 @@ def action_bootstrap(params):
                           and pid_matches(old.get("pid"), old.get("pid_identity"), ()))
     old_owns_port = (old_process_ok
                      and int((old.get("config") or {}).get("port") or 0) == int(port))
+    disk_checked = False
+    orphans_stopped = False
+    model_cached = False
     if port_in_use(port) and not old_owns_port:
         adopted = None
         if not rotate_key and not params.get("restart"):
@@ -3374,15 +3546,20 @@ def action_bootstrap(params):
                 adopted = adopt_running_server(cfg_probe, context, output, gpu)
                 if adopted is not None:
                     return adopted
-        # Si no se adopta, no dejar un cloudflared viejo exponiendo el puerto.
-        stop_orphan_cloudflared(port)
         pid = find_listener_pid(port)
-        verified_old = (pid and _looks_like_expected_server(pid, cfg_base)
-                        and process_identity(pid) is not None)
+        identity = process_identity(pid) if pid else None
+        expected_old = bool(pid and _looks_like_expected_server(pid, cfg_base))
+        verified_old = expected_old and identity is not None
+        bridge_kind = (_bridge_server_kind(pid, port)
+                       if pid and identity is not None and not expected_old else None)
         if verified_old and (params.get("restart") or rotate_key):
+            model_cached = _check_model_disk_space(params, cfg_base, backend, safetensors)
+            disk_checked = True
+            # Si no se adopta, no dejar un cloudflared viejo exponiendo el puerto.
+            stop_orphan_cloudflared(port)
+            orphans_stopped = True
             log(f"Parando servidor previo verificado en el puerto {port} (PID {pid})...")
             markers = ("llama-server",) if backend == "llamacpp" else ("vllm",)
-            identity = process_identity(pid)
             result = terminate_pid(pid, "servidor del modelo anterior",
                                    identity, markers, port=port)
             if not terminate_succeeded(result):
@@ -3391,15 +3568,48 @@ def action_bootstrap(params):
                 raise RuntimeError(
                     f"El puerto remoto {port} sigue ocupado por otro proceso. Usa --remote-port."
                 )
-        elif pid and _looks_like_expected_server(pid, cfg_base) and rotate_key:
+        elif expected_old and rotate_key:
+            stop_orphan_cloudflared(port)
             raise RuntimeError(
                 f"El puerto remoto {port} esta ocupado por un servidor que no se pudo verificar; "
                 "no se rota la clave ni se descarga nada. Usa --remote-port o revisa el proceso.")
-        else:
+        elif bridge_kind and (params.get("restart") or rotate_key):
+            model_cached = _check_model_disk_space(params, cfg_base, backend, safetensors)
+            disk_checked = True
+            stop_orphan_cloudflared(port)
+            orphans_stopped = True
+            log(f"Parando servidor previo del bridge de otra configuracion en el puerto "
+                f"{port} (PID {pid})...")
+            markers = ("llama-server",) if bridge_kind == "llamacpp" else ("vllm",)
+            result = terminate_pid(pid, "servidor del modelo anterior",
+                                   identity, markers, port=port)
+            if not terminate_succeeded(result):
+                raise RuntimeError("No se pudo detener el servidor previo del bridge; se conserva el estado.")
+            if not _wait_port_free(port):
+                raise RuntimeError(
+                    f"El puerto remoto {port} sigue ocupado por otro proceso. Usa --remote-port."
+                )
+        elif bridge_kind:
+            stop_orphan_cloudflared(port)
             raise RuntimeError(
-                f"El puerto remoto {port} esta ocupado por un proceso que no coincide con "
-                "la configuracion verificada. Usa --remote-port o, si es un servidor propio, --restart."
+                f"El puerto remoto {port} esta ocupado por otro servidor del bridge "
+                "con distinta configuracion. Repite con --restart para reemplazarlo "
+                "o usa --remote-port."
             )
+        else:
+            stop_orphan_cloudflared(port)
+            raise RuntimeError(
+                f"El puerto remoto {port} esta ocupado por otro proceso que no coincide con "
+                "la configuracion verificada; no se detiene. Usa --remote-port."
+            )
+
+    if not disk_checked:
+        model_cached = _check_model_disk_space(params, cfg_base, backend, safetensors)
+    if tunnel_stop_orphans and not orphans_stopped:
+        # Cualquier cloudflared vivo hacia este puerto es un resto de un estado
+        # perdido/corrupto o de un tunel anterior: no dejarlo publico.
+        stop_orphan_cloudflared(port)
+        orphans_stopped = True
 
     # 3) Cualquier servidor anterior registrado debe liberar GPU/puerto.
     if old:
@@ -3425,31 +3635,9 @@ def action_bootstrap(params):
         validate_api_key(api_key)
     remember_secrets(api_key)
     cfg = expected_config(dict(params, api_key=api_key), context)
-
-    # 4) Espacio en disco antes de descargar nada.
-    free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
     gguf_files = gguf_files_for(cfg)
-    disk_files = disk_files_for(cfg)
     model_sizes = params.get("model_sizes") or []
     model_hashes = params.get("model_hashes") or []
-    if safetensors:
-        model_cached = safetensors_cached(
-            MODELS / cfg["repo"], cfg.get("model_files") or [], model_sizes, model_hashes)
-        download = float(params.get("download_gib") or params.get("size_gib") or 0)
-        # Motor vLLM/fork: instalacion pesada (CUDA 13) solo la primera vez.
-        motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
-        needed = motor_space + (2.0 if model_cached else download + 2.0)
-    else:
-        model_cached = all((MODELS / cfg["repo"] / f).is_file()
-                           and (MODELS / cfg["repo"] / f).stat().st_size > 0 for f in disk_files)
-        download = float(params.get("download_gib") or params.get("size_gib") or 34)
-        needed = 8.0 if model_cached else download + 8.0
-    if free / 1024**3 < needed:
-        raise RuntimeError(
-            f"Poco espacio en disco: {free / 1024**3:.1f} GiB libres; se necesitan "
-            f"~{needed:.0f} GiB. No se ha descargado el modelo."
-        )
-    log(f"Disco: {free / 1024**3:.1f} GiB libres; necesarios ~{needed:.0f} GiB.")
 
     # 4) Motor, modelo y arranque. Las dependencias Safetensors se instalan
     # solo en esta VM y solo cuando el backend se usa.
@@ -3591,8 +3779,8 @@ def _cloudflared_url():
     return match.group(0) if match else None
 
 
-def _auth_enforced(base_url, api_key, timeout=6):
-    """True solo si /v1/models rechaza sin clave y con una clave falsa (401/403)."""
+def _auth_status(base_url, api_key, timeout=6):
+    """'enforced' (401/403 sin clave y con clave falsa), 'open' (200) o 'unknown'."""
     base = base_url.rstrip("/")
     deadline = time.monotonic() + max(0.05, float(timeout))
     fake_key = "colab-t3-invalid-" + secrets.token_hex(12)
@@ -3601,12 +3789,20 @@ def _auth_enforced(base_url, api_key, timeout=6):
     for key in (None, fake_key):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
+            return "unknown"
         status, _body, _raw = http_json(base + "/models", key,
                                         timeout=max(0.05, remaining))
-        if status not in (401, 403):
-            return False
-    return True
+        if status in (401, 403):
+            continue
+        if status == 200:
+            return "open"
+        return "unknown"
+    return "enforced"
+
+
+def _auth_enforced(base_url, api_key, timeout=6):
+    """True solo si /v1/models rechaza sin clave y con una clave falsa (401/403)."""
+    return _auth_status(base_url, api_key, timeout=timeout) == "enforced"
 
 
 def _url_works(root_url, api_key, timeout=12):
@@ -3653,9 +3849,18 @@ def _local_server_ready(port, api_key, alias=""):
     if alias and alias not in ids:
         return False, f"el modelo {alias!r} no aparece en /v1/models"
     base = f"http://127.0.0.1:{int(port)}/v1"
-    if not _auth_enforced(base, api_key, timeout=STATUS_MODELS_TIMEOUT):
+    auth_state = _auth_status(base, api_key, timeout=STATUS_MODELS_TIMEOUT)
+    if auth_state == "open":
         return False, "el motor no exige la API key (responde sin clave o con clave falsa)"
+    if auth_state != "enforced":
+        return False, "no se pudo comprobar la API key (timeout o error)"
     return True, ""
+
+
+def _is_open_auth_failure(detail):
+    text = str(detail or "")
+    return ("no exige la API key" in text or text.startswith("auth abierta")
+            or "200 sin clave" in text)
 
 
 def _cloudflared_runs(path):
@@ -3752,8 +3957,24 @@ def action_cloudflared(params):
     cf_pid = state.get("cloudflared_pid")
     old_url = state.get("tunnel_url")
     cf_identity = state.get("cloudflared_identity")
-    ready, ready_detail = _local_server_ready(port, api_key, str(cfg.get("alias") or ""))
+    ready, ready_detail = False, ""
+    open_auth = False
+    for attempt in range(3):
+        ready, ready_detail = _local_server_ready(
+            port, api_key, str(cfg.get("alias") or ""))
+        if ready:
+            break
+        if _is_open_auth_failure(ready_detail):
+            open_auth = True
+            break
+        if attempt < 2:
+            time.sleep(0.5)
     if not ready:
+        if not open_auth:
+            # Un timeout o un hipo local no justifica destruir el tunel existente.
+            raise RuntimeError(
+                f"El servidor remoto no esta sano ({ready_detail}); "
+                "no se abre ni reutiliza cloudflared y se conserva el tunel existente.")
         # Si habia un cloudflared nuestro apuntando a este puerto, no dejar la
         # URL publica viva cuando el motor no valida (p. ej. sin auth).
         cleanup_error = None
@@ -4000,7 +4221,10 @@ def action_logs(params):
 
 
 def action_stop(params):
-    stop_server()
+    port_hint = params.get("port")
+    if port_hint in (None, "") and isinstance(params.get("config"), dict):
+        port_hint = params["config"].get("port")
+    stop_server(port_hint=port_hint)
     try:
         TUNNEL_STATE.unlink(missing_ok=True)
     except OSError:
