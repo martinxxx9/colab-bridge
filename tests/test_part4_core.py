@@ -103,20 +103,21 @@ class ModelContractTests(unittest.TestCase):
         self.assertEqual(profile("mistralai/NemoChonk-Nano-95B-A7B-Preview", "NemoChonk", "General",
                                  "MistralNative", "", "vllm-mistral-fork"), (True, "mistral"))
         catalog = list(models.catalog("Q4_K_M"))
-        coder = next(m for m in catalog if m.repo == "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF")
-        reasoning = next(m for m in catalog if m.repo == "unsloth/Qwen3-8B-GGUF")
-        self.assertFalse(coder.reasoning)
+        qwen = next(m for m in catalog if m.repo == "unsloth/Qwen3.5-9B-GGUF")
+        reasoning = next(m for m in catalog if m.repo == "ggml-org/Qwen3.8-Flash-Next-GGUF")
+        self.assertFalse(qwen.reasoning)
         self.assertTrue(reasoning.reasoning)
+        self.assertEqual(reasoning.reasoning_parser, "qwen3")
 
     def test_sampling_and_reasoning_metadata_per_model(self):
         catalog = list(models.catalog("Q4_K_M"))
-        coder = next(m for m in catalog if m.repo == "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF")
-        reasoning = next(m for m in catalog if m.repo == "unsloth/Qwen3-8B-GGUF")
+        qwen = next(m for m in catalog if m.repo == "unsloth/Qwen3.5-9B-GGUF")
+        reasoning = next(m for m in catalog if m.repo == "ggml-org/Qwen3.8-Flash-Next-GGUF")
         nemochonk = next(m for m in catalog if m.backend == "vllm-mistral-fork")
-        self.assertAlmostEqual(coder.temperature, 0.7)
-        self.assertAlmostEqual(coder.top_p, 0.8)
-        self.assertEqual(coder.top_k, 20)
-        self.assertFalse(coder.reasoning)
+        self.assertAlmostEqual(qwen.temperature, 0.6)
+        self.assertAlmostEqual(qwen.top_p, 0.95)
+        self.assertEqual(qwen.top_k, 20)
+        self.assertFalse(qwen.reasoning)
         self.assertAlmostEqual(reasoning.temperature, 0.6)
         self.assertAlmostEqual(reasoning.top_p, 0.95)
         self.assertTrue(reasoning.reasoning)
@@ -158,14 +159,14 @@ class ModelContractTests(unittest.TestCase):
 
     def test_model_args_carry_context_limit_sampling_and_reasoning(self):
         catalog = list(models.catalog("Q4_K_M"))
-        coder = next(m for m in catalog if m.repo == "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF")
-        opts = cli.resolve_up_options(cli.build_parser().parse_args(coder.args(32768, True)), {})
-        self.assertEqual(opts["context_limit"], 131072)
-        self.assertAlmostEqual(opts["temperature"], 0.7)
-        self.assertAlmostEqual(opts["top_p"], 0.8)
+        qwen = next(m for m in catalog if m.repo == "unsloth/Qwen3.5-9B-GGUF")
+        opts = cli.resolve_up_options(cli.build_parser().parse_args(qwen.args(32768, True)), {})
+        self.assertEqual(opts["context_limit"], 262144)
+        self.assertAlmostEqual(opts["temperature"], 0.6)
+        self.assertAlmostEqual(opts["top_p"], 0.95)
         self.assertEqual(opts["top_k"], 20)
         self.assertFalse(opts["reasoning"])
-        reasoning = next(m for m in catalog if m.repo == "unsloth/Qwen3-8B-GGUF")
+        reasoning = next(m for m in catalog if m.repo == "ggml-org/Qwen3.8-Flash-Next-GGUF")
         opts2 = cli.resolve_up_options(cli.build_parser().parse_args(reasoning.args(8192, False)), {})
         self.assertTrue(opts2["reasoning"])
         self.assertEqual(opts2["reasoning_parser"], "qwen3")
@@ -186,15 +187,15 @@ class AgentContractTests(unittest.TestCase):
         self.assertEqual(self.agent.resolve_context(dict(params, context=8192), gpu), 8192)
         # El CLI sin --context-limit toma el limite del catalogo local.
         args = cli.build_parser().parse_args([
-            "up", "--repo", "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF",
-            "--model-file", "Qwen2.5-Coder-32B-Instruct-Q4_K_M.gguf",
-            "--context", "131072"])
+            "up", "--repo", "unsloth/Qwen3.5-9B-GGUF",
+            "--model-file", "Qwen3.5-9B-Q4_K_M.gguf",
+            "--context", "524288"])
         opts = cli.resolve_up_options(args, {})
-        self.assertEqual(opts["context_limit"], 32768)
+        self.assertEqual(opts["context_limit"], 262144)
         params2 = {"format": "gguf", "model_file": opts["model_file"],
                    "size_gib": opts["size_gib"], "kv_kib": opts["kv_kib"],
                    "context": opts["context_requested"], "context_limit": opts["context_limit"]}
-        self.assertEqual(self.agent.resolve_context(params2, gpu), 32768)
+        self.assertEqual(self.agent.resolve_context(params2, gpu), 262144)
 
     def test_gguf_command_imposes_output_cap_and_sampling(self):
         cmd = self.agent.gguf_command(
@@ -712,10 +713,10 @@ class CriticalPathTests(unittest.TestCase):
 
     def test_catalog_context_limit_exact_and_fallback(self):
         self.assertEqual(cli._catalog_context_limit(
-            "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF",
-            "Qwen2.5-Coder-32B-Instruct-Q4_K_M.gguf", "Q4_K_M"), 32768)
+            "unsloth/Qwen3.5-9B-GGUF",
+            "Qwen3.5-9B-Q4_K_M.gguf", "Q4_K_M"), 262144)
         self.assertEqual(cli._catalog_context_limit(
-            "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF", "otro.gguf", "Q4_K_M"), 32768)
+            "unsloth/Qwen3.5-9B-GGUF", "otro.gguf", "Q4_K_M"), 262144)
         self.assertEqual(cli._catalog_context_limit("org/externo", "x.gguf", "Q4_K_M"), 0)
 
     def test_setup_login_doctor_commands_offline(self):

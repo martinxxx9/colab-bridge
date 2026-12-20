@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Catálogo
+
+- El catálogo mantiene solo modelos de 2026 y añade Qwen3.5 9B y Qwen3.5 4B (GGUF Q4_K_M con visión, 262 144 tokens de contexto) como opciones modernas para una T4; Qwen3.5 9B es el modelo sugerido en T4.
+- Qwen3.5 4B y Qwen3.5 9B salen de «Más modelos» al pasar al catálogo principal.
+
 ## 1.5.2 — 2026-12-19
 
 Visión y vídeo de Muse Glimmer 1.5 (mmproj en el catálogo, pin de llama.cpp actualizado a b13489).

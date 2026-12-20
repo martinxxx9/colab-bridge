@@ -141,8 +141,16 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(flash.compatibility("NVIDIA RTX PRO 6000", 95, "12.0")[0], "incompatible")
         self.assertEqual(flash.compatibility("NVIDIA RTX PRO 6000", 95, "12.0")[1], "requires-offload")
         self.assertEqual(flash.context(95), 0)
-        self.assertEqual(rows["bartowski/Llama-3.3-70B-Instruct-GGUF"].license, "llama3.3")
-        self.assertEqual(rows["unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"].kv, 96)
+        qwen9 = rows["unsloth/Qwen3.5-9B-GGUF"]
+        qwen4 = rows["unsloth/Qwen3.5-4B-GGUF"]
+        self.assertEqual((qwen9.kv, qwen9.limit, qwen4.kv, qwen4.limit),
+                         (32, 262144, 32, 262144))
+        self.assertAlmostEqual(qwen9.size, 5.29, places=2)
+        self.assertAlmostEqual(qwen9.projection_gib, 0.86, places=2)
+        self.assertEqual(qwen9.projection, "mmproj-BF16.gguf")
+        self.assertEqual(qwen9.license, "apache-2.0")
+        self.assertAlmostEqual(qwen4.size, 2.55, places=2)
+        self.assertAlmostEqual(qwen4.projection_gib, 0.63, places=2)
         # El tamano del mmproj entra en memoria y descarga solo con vision activa.
         self.assertGreater(cyber.memory(8192, True) - cyber.memory(8192, False), 0.8)
         self.assertIsInstance(cyber._projection_memory(), float)

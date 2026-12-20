@@ -42,8 +42,6 @@ EXTRA_REPOS = (
     "mradermacher/GPT-OSS-Cybersecurity-20B-Merged-advanced-abliterated-GGUF",
     "mradermacher/GPT-OSS-Cybersecurity-20B-Merged-informed-abliterated-GGUF",
     "IMPERUM/Imperum-CybersecurityLLM-v1.0-GGUF",
-    "unsloth/Qwen3.5-4B-GGUF",
-    "unsloth/Qwen3.5-9B-GGUF",
     "unsloth/Qwen3.5-27B-GGUF",
     "unsloth/gpt-oss-20b-GGUF",
     "unsloth/Qwen3-Coder-Next-GGUF",
