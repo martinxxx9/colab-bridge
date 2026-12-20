@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.5.4 — 2026-12-20
+
+Catálogo con la variante mixta experimental de Nemotron Labs Cascade 3 30B A3B.
 
 ### Catálogo
 
