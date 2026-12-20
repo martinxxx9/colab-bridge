@@ -171,6 +171,7 @@ TEXT = {
     'Categoría': 'Categoría',
     'Catálogo': 'Catálogo',
     'Catálogo actualizado': 'Catálogo actualizado',
+    'Se omitieron entradas del catálogo: ': 'Omitíronse entradas do catálogo: ',
     'Chat verificado': 'Chat verificado',
     'Conectando con Google': 'Conectando con Google',
     'Conectar ': 'Conectar ',

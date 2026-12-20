@@ -6,6 +6,7 @@ import io
 import re
 import hashlib
 import struct
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -337,8 +338,11 @@ def _safetensors_rows(source, mtime_ns, size, inode):
 
 @lru_cache(maxsize=8)
 def _safetensors_models(source, mtime_ns, size, inode):
-    rows = _safetensors_rows(source, mtime_ns, size, inode)
-    if not _strict_rows(rows, _strict_safetensors_row):
+    raw_rows = _safetensors_rows(source, mtime_ns, size, inode)
+    rows, problems = filter_safetensors_rows(raw_rows)
+    for problem in problems:
+        warnings.warn("catalogo Safetensors: " + problem, RuntimeWarning, stacklevel=2)
+    if not rows:
         return None
     models_list = []
     for row in rows:
@@ -357,7 +361,7 @@ def _safetensors_models(source, mtime_ns, size, inode):
             file_hashes = tuple(str(h or "").lower() for h in (row.get("file_hashes") or ()))
             models_list.append(Model(
                 name, repo, files[0], category,
-                float(row["size_gib"]), int(row.get("kv_kib", 128)),
+                float(row["size_gib"]), int(row["kv_kib"]),
                 int(row.get("context", 32768)),
                 format="safetensors", backend=backend,
                 architecture=architecture,
@@ -401,14 +405,20 @@ def safetensors_catalog(path=None):
     bundled = _bundled("catalog_safetensors.json")
     source = Path(path) if path is not None else bundled
     models_list = None
+    external_failed = False
     if source != bundled:
         try:
             stat = source.stat()
             models_list = _safetensors_models(
                 source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            external_failed = models_list is None
         except (OSError, ValueError, UnicodeError):
             models_list = None
+            external_failed = source.is_file()
     if models_list is None:
+        if external_failed:
+            warnings.warn("catalogo Safetensors externo no valido; se usa el empaquetado",
+                          RuntimeWarning, stacklevel=2)
         try:
             stat = bundled.stat()
             models_list = _safetensors_models(
@@ -465,8 +475,11 @@ def _gguf_model(row, quant):
 
 @lru_cache(maxsize=8)
 def _gguf_models(quant, source, mtime_ns, size, inode):
-    rows = _catalog_rows(source, mtime_ns, size, inode)
-    if not _strict_rows(rows, _strict_gguf_row):
+    raw_rows = _catalog_rows(source, mtime_ns, size, inode)
+    rows, problems = filter_gguf_rows(raw_rows)
+    for problem in problems:
+        warnings.warn("catalogo GGUF: " + problem, RuntimeWarning, stacklevel=2)
+    if not rows:
         return None
     models_list = []
     for row in rows:
@@ -483,13 +496,19 @@ def catalog(quant, path=None):
     bundled = _bundled("catalog.json")
     source = Path(path) if path else bundled
     models_list = None
+    external_failed = False
     if source != bundled:
         try:
             stat = source.stat()
             models_list = _gguf_models(quant, source, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            external_failed = models_list is None
         except (OSError, ValueError, UnicodeError):
             models_list = None
+            external_failed = source.is_file()
     if models_list is None:
+        if external_failed:
+            warnings.warn("catalogo GGUF externo no valido; se usa el empaquetado",
+                          RuntimeWarning, stacklevel=2)
         try:
             stat = bundled.stat()
             models_list = _gguf_models(quant, bundled, stat.st_mtime_ns, stat.st_size, stat.st_ino)
@@ -546,7 +565,7 @@ def valid_gguf_row(row):
             and isinstance(kind, str) and 0 < len(kind) <= 40
             and isinstance(repo, str) and ".." not in repo
             and _REPO_GGUF_RE.fullmatch(repo)
-            and _finite_number(q4, 0.0, 1024.0)
+            and _finite_number(q4, 0.0, 1024.0) and q4 > 0
             and (q6 is None or (_finite_number(q6, 0.0, 1024.0) and q6 > q4))
             and type(kv) is int and 0 < kv <= 4096
             and type(limit) is int and 4096 <= limit <= 1048576):
@@ -561,6 +580,23 @@ def valid_gguf_row(row):
                 _safe_model_filename(part) and _GGUF_FILE_RE.fullmatch(part)
                 for part in files.split(",")):
             return False
+        parts = files.split(",")
+        # Un conjunto de shards debe estar completo, ordenado y sin duplicados.
+        if len(set(parts)) != len(parts):
+            return False
+        shards = [(part, GGUF_SHARD_RE.fullmatch(part)) for part in parts]
+        if any(match is not None for _part, match in shards):
+            if not all(match is not None for _part, match in shards):
+                return False
+            prefix = shards[0][1].group("prefix")
+            total = int(shards[0][1].group("total"))
+            if total < 1 or len(shards) != total:
+                return False
+            if any(match.group("prefix") != prefix or int(match.group("total")) != total
+                   for _part, match in shards):
+                return False
+            if [int(match.group("index")) for _part, match in shards] != list(range(1, total + 1)):
+                return False
     # Un archivo explicito no puede declarar a la vez una columna q6 distinta:
     # al elegir Q6_K se ofreceria el tamano q6 con el archivo explicito.
     if q6 is not None and files not in ("", None):
@@ -583,9 +619,68 @@ def valid_gguf_row(row):
     return True
 
 
+def _gguf_row_key(row):
+    """Identidad de una fila GGUF: nombre visible y (repo, archivos)."""
+    name, repo, _kind, _q4, _q6, _kv, _limit, *extra = row
+    file_field = extra[1] if len(extra) > 1 and isinstance(extra[1], str) else ""
+    parts = tuple(part for part in file_field.split(",") if part)
+    if not parts:
+        parts = (repo.split("/")[-1].removesuffix("-GGUF") + "-Q4_K_M.gguf",)
+    return name.strip().casefold(), (repo.casefold(), parts)
+
+
+def _safetensors_row_key(row):
+    return (str(row.get("name", "")).strip().casefold(),
+            (str(row.get("repo", "")).casefold(), tuple(row.get("files") or ())))
+
+
+def _rows_coherent(rows, key):
+    names, identities = set(), set()
+    for row in rows:
+        name, identity = key(row)
+        if name in names or identity in identities:
+            return False
+        names.add(name)
+        identities.add(identity)
+    return True
+
+
 def valid_gguf_rows(rows):
     return (isinstance(rows, list) and 1 <= len(rows) <= 100
-            and all(valid_gguf_row(row) for row in rows))
+            and all(valid_gguf_row(row) for row in rows)
+            and _rows_coherent(rows, _gguf_row_key))
+
+
+def _filter_rows(rows, validator, key):
+    """-> (filas validas y sin duplicados, avisos por fila saltada)."""
+    if not isinstance(rows, list) or not rows:
+        return [], ["el catalogo no es una lista o esta vacio"]
+    if len(rows) > 100:
+        return [], [f"demasiadas filas ({len(rows)} > 100)"]
+    good, problems = [], []
+    names, identities = set(), set()
+    for index, row in enumerate(rows, 1):
+        if not validator(row):
+            problems.append(f"fila {index}: no valida o incoherente")
+            continue
+        name, identity = key(row)
+        if name in names or identity in identities:
+            problems.append(f"fila {index}: duplicada")
+            continue
+        names.add(name)
+        identities.add(identity)
+        good.append(row)
+    return good, problems
+
+
+def filter_gguf_rows(rows):
+    """Descarta filas GGUF invalidas o duplicadas y devuelve (filas, avisos)."""
+    return _filter_rows(rows, valid_gguf_row, _gguf_row_key)
+
+
+def filter_safetensors_rows(rows):
+    """Descarta filas Safetensors invalidas o duplicadas y devuelve (filas, avisos)."""
+    return _filter_rows(rows, valid_safetensors_row, _safetensors_row_key)
 
 
 _SAFE_ST_BACKENDS = frozenset(
@@ -603,11 +698,17 @@ def valid_safetensors_row(row):
             and isinstance(files, list) and 1 <= len(files) <= 200
             and all(_safe_model_filename(f) and SAFE_FILE_RE.fullmatch(f) for f in files)
             and any(f.lower().endswith(".safetensors") for f in files)
-            and _finite_number(row.get("size_gib"), 0.0, 4096.0)):
+            and _finite_number(row.get("size_gib"), 0.0, 4096.0)
+            and row.get("size_gib") > 0):
         return False
-    if "download_gib" in row and not _finite_number(row.get("download_gib"), 0.0, 10000.0):
+    if "download_gib" in row and not (
+            _finite_number(row.get("download_gib"), 0.0, 10000.0)
+            and row.get("download_gib") > 0):
         return False
-    kv = row.get("kv_kib", 128)
+    # kv_kib debe venir explicito: no se asume un 128 optimista por omision.
+    if "kv_kib" not in row:
+        return False
+    kv = row.get("kv_kib")
     context = row.get("context", 32768)
     if not (type(kv) is int and 0 < kv <= 4096
             and type(context) is int and 4096 <= context <= 2097152):
@@ -639,12 +740,21 @@ def valid_safetensors_row(row):
             if (not isinstance(values, list) or len(values) != len(files)
                     or not all(check(value) for value in values)):
                 return False
+    # El tamano de descarga debe cuadrar con la suma del manifiesto por archivo.
+    sizes = row.get("file_sizes")
+    effective_download = row.get("download_gib", row["size_gib"])
+    if float(effective_download) < float(row["size_gib"]) - 0.02:
+        return False
+    if sizes is not None:
+        if abs(sum(sizes) / 2**30 - float(effective_download)) > 0.02:
+            return False
     return True
 
 
 def valid_safetensors_rows(rows):
     return (isinstance(rows, list) and 1 <= len(rows) <= 100
-            and all(valid_safetensors_row(row) for row in rows))
+            and all(valid_safetensors_row(row) for row in rows)
+            and _rows_coherent(rows, _safetensors_row_key))
 
 
 def _strict_gguf_row(row):

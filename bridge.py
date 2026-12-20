@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -279,6 +280,8 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # Un solo validador compartido con models.py: valido al sincronizar == valido al cargar.
 _valid_gguf_rows = models.valid_gguf_rows
 _valid_safetensors_rows = models.valid_safetensors_rows
+# Avisos de la ultima sincronizacion (filas omitidas) para mostrarlos en la UI.
+LAST_CATALOG_WARNINGS = ()
 
 
 def _read_limited(url, limit=CATALOG_MAX_BYTES, allowed_hosts=RAW_CATALOG_HOSTS):
@@ -373,6 +376,8 @@ def _write_catalog_pair(path, raw_gguf, st_path, raw_st):
 
 
 def sync_catalog(path):
+    global LAST_CATALOG_WARNINGS
+    LAST_CATALOG_WARNINGS = ()
     path = Path(path)
     base = f"https://raw.githubusercontent.com/{REPO}/main/"
     raw_gguf = _read_limited(base + "catalog.json")
@@ -382,12 +387,26 @@ def sync_catalog(path):
         st_rows = json.loads(raw_st.decode("utf-8-sig"))
     except (UnicodeError, ValueError) as exc:
         raise ValueError("Catálogo no válido") from exc
-    if not _valid_gguf_rows(rows):
-        raise ValueError("Perfil no válido")
-    if not _valid_safetensors_rows(st_rows):
-        raise ValueError("Perfil Safetensors no válido")
+    good_rows, gguf_problems = models.filter_gguf_rows(rows)
+    good_st_rows, st_problems = models.filter_safetensors_rows(st_rows)
+    problems = tuple(gguf_problems + st_problems)
+    LAST_CATALOG_WARNINGS = problems
+    for problem in problems:
+        warnings.warn("catalogo: " + problem, RuntimeWarning, stacklevel=2)
+    if not good_rows:
+        detail = "; ".join(gguf_problems) or "sin filas"
+        raise ValueError(f"Catálogo GGUF sin filas válidas: {detail}")
+    if not good_st_rows:
+        detail = "; ".join(st_problems) or "sin filas"
+        raise ValueError(f"Catálogo Safetensors sin filas válidas: {detail}")
+    # Si no se omitio ninguna fila se conservan los bytes originales; si se
+    # salto una fila mala, se escribe solo lo valido (sin fallback mudo).
+    if gguf_problems:
+        raw_gguf = json.dumps(good_rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if st_problems:
+        raw_st = json.dumps(good_st_rows, ensure_ascii=False, indent=1).encode("utf-8")
     _write_catalog_pair(path, raw_gguf, path.with_name("catalog_safetensors.json"), raw_st)
-    return len(rows)
+    return len(good_rows)
 
 
 def latest(version):

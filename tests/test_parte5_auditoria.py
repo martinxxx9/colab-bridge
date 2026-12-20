@@ -1,4 +1,5 @@
 """Pruebas offline de la parte 5 de la auditoria 1.5.5 (catalogo, vision, UI y textos)."""
+import io
 import json
 import os
 import sys
@@ -11,10 +12,108 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import bridge  # noqa: E402
 import colab_t3 as ct  # noqa: E402
+import models  # noqa: E402
 
 if find_spec("PySide6"):
     import studio  # noqa: E402
+
+
+class CatalogCoherenceTests(unittest.TestCase):
+    def _gguf_rows(self):
+        return json.loads((ROOT / "catalog.json").read_text(encoding="utf-8-sig"))
+
+    def _st_rows(self):
+        return json.loads((ROOT / "catalog_safetensors.json").read_text(encoding="utf-8-sig"))
+
+    def _urlopen(self, gguf_rows, st_rows):
+        gguf = json.dumps(gguf_rows).encode("utf-8")
+        st = json.dumps(st_rows).encode("utf-8")
+        return lambda url, **kwargs: io.BytesIO(
+            st if url.endswith("catalog_safetensors.json") else gguf)
+
+    def test_bundled_catalogs_pass_coherence_validation(self):
+        self.assertTrue(models.valid_gguf_rows(self._gguf_rows()))
+        self.assertTrue(models.valid_safetensors_rows(self._st_rows()))
+
+    def test_incoherent_gguf_rows_are_rejected(self):
+        rows = self._gguf_rows()
+        zero = [list(row) for row in rows[:1]][0]
+        zero[3] = 0
+        self.assertFalse(models.valid_gguf_row(zero))
+        # Shards sin el conjunto completo o desordenados.
+        sharded = next(list(row) for row in rows if "-00001-of-" in row[8])
+        self.assertTrue(models.valid_gguf_row(sharded))
+        missing = list(sharded)
+        missing[8] = ",".join(sharded[8].split(",")[:-1])
+        self.assertFalse(models.valid_gguf_row(missing))
+        unordered = list(sharded)
+        unordered[8] = ",".join(reversed(sharded[8].split(",")))
+        self.assertFalse(models.valid_gguf_row(unordered))
+        # Duplicados por nombre o por repo+archivo.
+        self.assertFalse(models.valid_gguf_rows([rows[0], list(rows[0])]))
+        same_file = list(rows[0])
+        same_file[0] = "Otro nombre"
+        self.assertFalse(models.valid_gguf_rows([rows[0], same_file]))
+
+    def test_incoherent_safetensors_rows_are_rejected(self):
+        rows = self._st_rows()
+        self.assertTrue(models.valid_safetensors_row(rows[0]))
+        no_kv = dict(rows[0])
+        no_kv.pop("kv_kib")
+        self.assertFalse(models.valid_safetensors_row(no_kv))
+        bad_sum = dict(rows[0], download_gib=10.0)
+        self.assertFalse(models.valid_safetensors_row(bad_sum))
+        zero = dict(rows[0], size_gib=0)
+        self.assertFalse(models.valid_safetensors_row(zero))
+        self.assertFalse(models.valid_safetensors_rows([rows[0], dict(rows[0])]))
+
+    def test_sync_skips_bad_row_with_warning_and_keeps_good_rows(self):
+        rows = self._gguf_rows()
+        st_rows = self._st_rows()
+        bad = list(rows[0])
+        bad[0] = "Fila rota"
+        bad[3] = 0
+        rows_with_bad = rows + [bad]
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "catalog.json"
+            with mock.patch.object(bridge, "urlopen",
+                                   side_effect=self._urlopen(rows_with_bad, st_rows)):
+                with self.assertWarns(RuntimeWarning):
+                    count = bridge.sync_catalog(dest)
+            self.assertEqual(count, len(rows))
+            written = json.loads(dest.read_text(encoding="utf-8"))
+            self.assertEqual(len(written), len(rows))
+            self.assertNotIn("Fila rota", [row[0] for row in written])
+            self.assertTrue(bridge.LAST_CATALOG_WARNINGS)
+            self.assertTrue(any("fila" in item for item in bridge.LAST_CATALOG_WARNINGS))
+
+    def test_sync_fails_clearly_when_every_row_is_bad(self):
+        rows = self._gguf_rows()
+        bad = list(rows[0])
+        bad[3] = 0
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "catalog.json"
+            with mock.patch.object(bridge, "urlopen",
+                                   side_effect=self._urlopen([bad], self._st_rows())):
+                with self.assertWarns(RuntimeWarning):
+                    with self.assertRaises(ValueError) as error:
+                        bridge.sync_catalog(dest)
+            self.assertIn("sin filas v", str(error.exception).lower())
+            self.assertFalse(dest.exists())
+
+    def test_loader_skips_bad_row_with_warning_instead_of_silent_fallback(self):
+        rows = self._gguf_rows()
+        extra = list(rows[0])
+        extra[0] = "Duplicada"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.json"
+            path.write_text(json.dumps([rows[0], extra]), encoding="utf-8")
+            models._catalog_rows.cache_clear()
+            with self.assertWarns(RuntimeWarning):
+                loaded = [m for m in models.catalog("Q4_K_M", path) if m.format == "gguf"]
+            self.assertEqual([m.repo for m in loaded], [rows[0][1]])
 
 
 class DownStopMarkerTests(unittest.TestCase):

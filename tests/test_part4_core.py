@@ -158,7 +158,7 @@ class ModelContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "catalog_safetensors.json"
             row = {"name": "Test", "repo": "org/model", "files": ["a.safetensors"],
-                   "size_gib": 2, "category": "General", "backend": "vllm"}
+                   "size_gib": 2, "kv_kib": 128, "category": "General", "backend": "vllm"}
             path.write_text(json.dumps([row]), encoding="utf-8")
             models._safetensors_rows.cache_clear()
             with mock.patch.object(models.json, "loads", wraps=json.loads) as parse:

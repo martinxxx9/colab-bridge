@@ -239,18 +239,23 @@ class ModelTests(unittest.TestCase):
             models._catalog_rows.cache_clear()
             bundled = list(models.catalog("Q4_K_M"))
             self.assertTrue(bundled)
-            synced = list(models.catalog("Q4_K_M", bad))
+            with self.assertWarns(RuntimeWarning):
+                synced = list(models.catalog("Q4_K_M", bad))
             self.assertEqual([m.repo for m in synced], [m.repo for m in bundled])
+            # Una fila mala se salta con aviso; el resto del catalogo sincronizado
+            # se sigue usando en vez de caer en silencio al empaquetado.
             bad.write_text(json.dumps([["ok", "org/x-GGUF", "General", 1, 2, 48, 8192],
                                        ["broken"]]), encoding="utf-8")
             models._catalog_rows.cache_clear()
-            names = [m.repo for m in models.catalog("Q4_K_M", bad)]
-            self.assertNotIn("org/x-GGUF", names)
-            self.assertIn("sergiogmn/Qwen4-35B-A3B-Cyber-GGUF", names)
+            with self.assertWarns(RuntimeWarning):
+                names = [m.repo for m in models.catalog("Q4_K_M", bad)]
+            self.assertIn("org/x-GGUF", names)
+            self.assertNotIn("sergiogmn/Qwen4-35B-A3B-Cyber-GGUF", names)
             st_bad = Path(folder) / "catalog_safetensors.json"
             st_bad.write_text("[{bad", encoding="utf-8")
-            self.assertTrue(any(m.format == "safetensors"
-                                for m in models.catalog("Q4_K_M", bad)))
+            with self.assertWarns(RuntimeWarning):
+                self.assertTrue(any(m.format == "safetensors"
+                                    for m in models.catalog("Q4_K_M", bad)))
 
     def test_gguf_metadata_derives_kv_and_context(self):
         import struct

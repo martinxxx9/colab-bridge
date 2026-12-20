@@ -2228,7 +2228,13 @@ class Studio(QWidget):
                 if self.page == 1 and self.remote is None and not self.job:
                     self.refresh()
                 if not self.job:
-                    self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
+                    warnings = getattr(bridge, "LAST_CATALOG_WARNINGS", ())
+                    if warnings:
+                        self.error(self.t(
+                            "Some catalog entries were skipped: ",
+                            "Se omitieron entradas del catálogo: ") + "; ".join(warnings))
+                    else:
+                        self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
             self.check_catalog_health()
         elif kind == "catalog-health":
             report = data if isinstance(data, dict) else {"missing": [], "unverified": []}
