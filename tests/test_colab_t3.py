@@ -528,8 +528,10 @@ class TestLifecycle(unittest.TestCase):
         agent.stop_server = mock.Mock(side_effect=RuntimeError("stop requested"))
         agent.action_bootstrap(params)
         self.assertTrue(agent.bootstrap_result.call_args.kwargs["reused"])
-        with self.assertRaisesRegex(RuntimeError, "stop requested"):
-            agent.action_bootstrap(dict(params, restart=True))
+        with mock.patch.object(agent.shutil, "disk_usage",
+                               return_value=mock.Mock(free=200 * 1024**3)):
+            with self.assertRaisesRegex(RuntimeError, "stop requested"):
+                agent.action_bootstrap(dict(params, restart=True))
         agent.stop_server.assert_called_once_with(old)
 
     def test_down_cleans_local_state_for_matching_session(self):
