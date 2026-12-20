@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from importlib.util import find_spec
@@ -20,6 +21,7 @@ import colab_t3 as ct  # noqa: E402
 HAS_QT = find_spec("PySide6") is not None
 if HAS_QT:
     import studio  # noqa: E402
+    REAL_STUDIO_BACKGROUND = studio.Studio.background
 
 
 def load_agent_module():
@@ -427,6 +429,126 @@ class CloudflaredReconnectTests(unittest.TestCase):
             "no se pudo comprobar la API key (timeout o error)"))
         self.assertTrue(agent._is_open_auth_failure(
             "el motor no exige la API key (responde sin clave o con clave falsa)"))
+
+
+class LockStarttimeTests(unittest.TestCase):
+    def test_lock_token_stores_owner_starttime(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with mock.patch.object(ct, "_process_starttime", return_value="12345"):
+            lock = tmp / "client.lock"
+            with ct.file_lock(lock, timeout=1):
+                raw = lock.read_text(encoding="ascii")
+            self.assertEqual(raw.split(":")[4], "12345")
+        agent = load_agent_module()
+        with mock.patch.object(agent, "_proc_starttime", return_value="67890"):
+            lock = tmp / "agent.lock"
+            with agent.file_lock(lock, timeout=1):
+                raw = lock.read_text(encoding="ascii")
+            self.assertEqual(raw.split(":")[5], "67890")
+
+    def test_reused_pid_with_different_starttime_is_stale(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = load_agent_module()
+        cases = (
+            (ct, "100", lambda pid: f"{pid}:1:abc:123:{self.owner}"),
+            (agent, "100", lambda pid: f"{pid}:1:abc:123:{agent.LOCK_RUN_ID}:{self.owner}"),
+        )
+        for client, owner, make_token in cases:
+            with self.subTest(client=client.__name__):
+                self.owner = owner
+                lock = tmp / f"{client.__name__}-reuse.lock"
+                lock.write_text(make_token(4242), encoding="ascii")
+                with mock.patch.object(
+                        client, "pid_alive",
+                        side_effect=lambda pid, start=None: start == "200") as alive:
+                    self.assertTrue(client._lock_is_stale(lock))
+                alive.assert_called_with(4242, "100")
+                self.owner = "200"
+                lock.write_text(make_token(4242), encoding="ascii")
+                with mock.patch.object(
+                        client, "pid_alive",
+                        side_effect=lambda pid, start=None: start == "200"):
+                    self.assertFalse(client._lock_is_stale(lock))
+
+    def test_pid_alive_compares_starttime(self):
+        agent = load_agent_module()
+        with mock.patch.object(agent.os, "kill"), \
+                mock.patch.object(agent, "_proc_starttime", return_value="200"):
+            self.assertFalse(agent.pid_alive(4242, "100"))
+            self.assertTrue(agent.pid_alive(4242, "200"))
+        fake_result = mock.Mock(stdout='"4242","python.exe"\n')
+        with mock.patch.object(ct.os, "name", "nt"), \
+                mock.patch.object(ct, "run_capture", return_value=fake_result), \
+                mock.patch.object(ct, "_process_starttime", return_value="200"):
+            self.assertFalse(ct.pid_alive(4242, "100"))
+            self.assertTrue(ct.pid_alive(4242, "200"))
+
+
+@unittest.skipUnless(HAS_QT, "PySide6 no instalado")
+class EffectfulTaskExpiryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = studio.QApplication.instance() or studio.QApplication([])
+
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(
+            os.environ, COLAB_T3_HOME=home, BRIDGE_OFFLINE="1"))
+        self.enterContext(mock.patch.object(studio.Studio, "poll"))
+        self.enterContext(mock.patch.object(studio.Studio, "background"))
+        self.enterContext(mock.patch.object(studio.cli, "load_state", return_value={}))
+        self.enterContext(mock.patch.object(studio, "notification_sound"))
+
+    def _window(self):
+        w = studio.Studio()
+        w.setAttribute(studio.Qt.WA_DontShowOnScreen)
+        w.show()
+        self.addCleanup(w.hide)
+        self.addCleanup(w.timer.stop)
+        return w
+
+    def test_effectful_kind_stays_busy_while_worker_thread_is_alive(self):
+        w = self._window()
+        started = threading.Event()
+        release = threading.Event()
+
+        def work():
+            started.set()
+            release.wait(2)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        self.addCleanup(release.set)
+        self.assertTrue(started.wait(1))
+        w.tasks = {"download"}
+        w.task_generations = {"download": 1}
+        w.task_started = {"download": time.monotonic() - studio.task_deadline("download") - 1}
+        w.task_finished = {}
+        w.task_threads = {"download": thread}
+        self.assertFalse(w._expire_task("download"))
+        self.assertIn("download", w.tasks)
+        self.assertEqual(w.task_generations["download"], 1)
+        self.assertFalse(REAL_STUDIO_BACKGROUND(w, "download", lambda: None))
+        release.set()
+        thread.join(1)
+        w._task_completed("download", 1, ("resultado", 1.0))
+        self.assertNotIn("download", w.tasks)
+        self.assertEqual(w.task_generations["download"], 2)
+
+    def test_non_effectful_kind_can_expire_with_thread_alive(self):
+        w = self._window()
+        release = threading.Event()
+        thread = threading.Thread(target=release.wait, args=(2,), daemon=True)
+        thread.start()
+        self.addCleanup(release.set)
+        w.tasks = {"catalog"}
+        w.task_generations = {"catalog": 1}
+        w.task_started = {"catalog": time.monotonic() - studio.task_deadline("catalog") - 1}
+        w.task_finished = {}
+        w.task_threads = {"catalog": thread}
+        self.assertTrue(w._expire_task("catalog"))
+        self.assertNotIn("catalog", w.tasks)
+        self.assertEqual(w.task_generations["catalog"], 2)
 
 
 if __name__ == "__main__":

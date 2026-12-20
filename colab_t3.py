@@ -433,7 +433,29 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
     return rc, output
 
 
-def pid_alive(pid):
+def _starttime_key(value):
+    if value in (None, ""):
+        return ""
+    return urllib.parse.quote(str(value), safe="")
+
+
+def _process_starttime(pid):
+    """Inicio del proceso como token comparable (sin ':' para el lock)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if os.name == "nt":
+        info = _windows_process_info(pid)
+        return (info or {}).get("starttime") or None
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return stat_text.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def pid_alive(pid, starttime=None):
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -445,19 +467,25 @@ def pid_alive(pid):
             res = run_capture(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], timeout=15)
         except Exception:
             return False
-        return f'"{pid}"' in (res.stdout or "")
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    stat_path = Path(f"/proc/{pid}/stat")
-    if stat_path.exists():
+        if f'"{pid}"' not in (res.stdout or ""):
+            return False
+    else:
         try:
-            stat = stat_path.read_text(encoding="utf-8", errors="replace")
-            if stat.rsplit(")", 1)[1].split()[0] == "Z":
-                return False
-        except (OSError, IndexError):
-            pass
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.exists():
+            try:
+                stat = stat_path.read_text(encoding="utf-8", errors="replace")
+                if stat.rsplit(")", 1)[1].split()[0] == "Z":
+                    return False
+            except (OSError, IndexError):
+                pass
+    if starttime:
+        current = _process_starttime(pid)
+        if current is not None and _starttime_key(current) != str(starttime):
+            return False
     return True
 
 
@@ -1004,6 +1032,11 @@ def _lock_snapshot(path):
     return raw, pid, created
 
 
+def _lock_owner_start(raw):
+    parts = str(raw or "").split(":")
+    return parts[4] if len(parts) >= 5 and parts[4] else None
+
+
 def _lock_is_stale(path):
     snapshot = _lock_snapshot(path)
     if snapshot is None:
@@ -1011,10 +1044,16 @@ def _lock_is_stale(path):
     raw, pid, created = snapshot
     if pid is None:
         return bool(raw) or (created is not None and time.time() - created > 5)
+    owner_start = _lock_owner_start(raw)
     if pid == os.getpid():
+        if owner_start:
+            current = _process_starttime(os.getpid())
+            if current is not None and _starttime_key(current) != owner_start:
+                return True
         return False
-    # Un dueño vivo nunca pierde el lock por antiguedad; solo un PID muerto.
-    return not pid_alive(pid)
+    # Un dueño vivo nunca pierde el lock por antiguedad; solo un PID muerto
+    # o reutilizado por otro proceso (starttime distinto).
+    return not pid_alive(pid, owner_start)
 
 
 def _restore_claimed_lock(claim, path):
@@ -1104,7 +1143,9 @@ def file_lock(path, timeout=15.0):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    token = f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:{time.time():.6f}"
+    owner_start = _starttime_key(_process_starttime(os.getpid()) or "")
+    token = (f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:"
+             f"{time.time():.6f}:{owner_start}")
     deadline = time.monotonic() + timeout
     while True:
         try:

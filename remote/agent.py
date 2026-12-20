@@ -321,6 +321,11 @@ def _lock_run_id(raw):
     return parts[4] if len(parts) >= 5 else ""
 
 
+def _lock_owner_start(raw):
+    parts = str(raw or "").split(":")
+    return parts[5] if len(parts) >= 6 and parts[5] else None
+
+
 def _lock_snapshot(path):
     try:
         raw = Path(path).read_text(encoding="ascii", errors="ignore").strip()
@@ -368,7 +373,7 @@ def _lock_is_stale(path):
             return True
         # Token legado sin run_id: si nacio hace demasiado, caducado.
         return not run_id and created is not None and now - created > LOCK_HEARTBEAT_STALE
-    if pid_alive(pid):
+    if pid_alive(pid, _lock_owner_start(raw)):
         return False
     return True
 
@@ -460,8 +465,9 @@ def file_lock(path, timeout=5.0):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    owner_start = _proc_starttime(os.getpid()) or ""
     token = (f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:"
-             f"{time.time():.6f}:{LOCK_RUN_ID}")
+             f"{time.time():.6f}:{LOCK_RUN_ID}:{owner_start}")
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -1113,7 +1119,7 @@ def served_context(port, api_key, fallback, timeout=8):
     return fallback if value is None else value
 
 
-def pid_alive(pid):
+def pid_alive(pid, starttime=None):
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -1132,6 +1138,10 @@ def pid_alive(pid):
             if state_char == "Z":
                 return False
         except (OSError, IndexError):
+            return False
+    if starttime:
+        current = _proc_starttime(pid)
+        if current is not None and str(current) != str(starttime):
             return False
     return True
 
