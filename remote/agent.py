@@ -373,6 +373,44 @@ def _lock_is_stale(path):
     return True
 
 
+def _restore_claimed_lock(claim, path):
+    """Restaura un lock reclamado por error sin sobrescribir otro vigente."""
+    try:
+        os.link(str(claim), str(path))
+    except OSError:
+        return False
+    try:
+        Path(claim).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
+def _release_lock_file(path, token):
+    """Libera solo el token propio, aunque un breaker lo haya movido a un claim."""
+    path = Path(path)
+    try:
+        if path.read_text(encoding="ascii", errors="ignore").strip() == token:
+            path.unlink()
+    except OSError:
+        pass
+    # Un intento de romper un lock caducado pudo renombrar este lock recien
+    # creado durante la carrera; si sigue siendo nuestro token, se retira para
+    # no dejar el lock bloqueado hasta que muera el proceso.
+    for claim in path.parent.glob(path.name + ".stale.*"):
+        try:
+            if claim.read_text(encoding="ascii", errors="ignore").strip() == token:
+                claim.unlink(missing_ok=True)
+        except OSError:
+            pass
+    # Un breaker pudo restaurar el claim como hardlink mientras se borraba.
+    try:
+        if path.read_text(encoding="ascii", errors="ignore").strip() == token:
+            path.unlink()
+    except OSError:
+        pass
+
+
 def _try_break_stale_lock(path):
     snapshot = _lock_snapshot(path)
     if snapshot is None:
@@ -392,13 +430,8 @@ def _try_break_stale_lock(path):
         except OSError:
             return False
         if moved != raw:
-            # Se renombro un lock nuevo por una carrera; restaurarlo sin pisar otro.
-            try:
-                if not path.exists():
-                    os.rename(str(claim), str(path))
-                    claim = None
-            except OSError:
-                pass
+            # Se renombro un lock nuevo por una carrera; la restauracion ocurre
+            # en el finally sin pisar otro y su dueño tambien puede retirarlo.
             return False
         try:
             claim.unlink(missing_ok=True)
@@ -408,14 +441,9 @@ def _try_break_stale_lock(path):
         return True
     finally:
         if claim is not None:
-            if not path.exists():
-                try:
-                    os.rename(str(claim), str(path))
-                    claim = None
-                except OSError:
-                    pass
-            # Si no se pudo restaurar, se deja el claim en disco; borrarlo
-            # destruiria el token de otro proceso.
+            _restore_claimed_lock(claim, path)
+            # Si no se pudo restaurar porque otro proceso creo un lock nuevo,
+            # se conserva el claim en disco en vez de borrar el token ajeno.
 
 
 @contextlib.contextmanager
@@ -442,6 +470,10 @@ def file_lock(path, timeout=5.0):
                 os.write(fd, token.encode("ascii"))
             finally:
                 os.close(fd)
+            # Registrar el token antes de exponer el lock permite que un
+            # breaker concurrente lo reconozca como vivo de este proceso.
+            with _ACTIVE_LOCK_GUARD:
+                _ACTIVE_LOCK_TOKENS.add(token)
             break
         except FileExistsError:
             if _try_break_stale_lock(path):
@@ -451,8 +483,6 @@ def file_lock(path, timeout=5.0):
                     "Otra operacion remota en curso; reintenta cuando termine. "
                     f"Bloqueo: {path}")
             time.sleep(0.05)
-    with _ACTIVE_LOCK_GUARD:
-        _ACTIVE_LOCK_TOKENS.add(token)
     depths[key] = 1
     stop_beat = threading.Event()
 
@@ -472,13 +502,9 @@ def file_lock(path, timeout=5.0):
         stop_beat.set()
         beat_thread.join(timeout=1)
         depths.pop(key, None)
+        _release_lock_file(path, token)
         with _ACTIVE_LOCK_GUARD:
             _ACTIVE_LOCK_TOKENS.discard(token)
-        try:
-            if path.read_text(encoding="ascii", errors="ignore").strip() == token:
-                path.unlink()
-        except OSError:
-            pass
 
 
 def action_lock():
