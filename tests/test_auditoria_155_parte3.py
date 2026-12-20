@@ -232,6 +232,11 @@ class ParserExactnessTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 self.assertEqual(parser(arch, kind, repo), "")
                 self.assertEqual(reasoning("vllm", arch, kind, "", repo), "")
+        # Incluso si el config declarase arquitectura Qwen3, el repo 3.5 no hereda.
+        self.assertEqual(parser("Qwen3ForCausalLM", "qwen3",
+                                "unsloth/Qwen3.5-9B-GGUF"), "")
+        self.assertEqual(reasoning("vllm", "Qwen3ForCausalLM", "qwen3", "",
+                                   "org/Qwen3.5-8B-Thinking"), "")
         cmd = self.agent.serve_command(
             "vllm", "/m", "m", 8090, "k", 8192,
             architecture="Qwen3_5ForCausalLM", model_type="qwen3_5",

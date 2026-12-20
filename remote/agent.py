@@ -2303,7 +2303,7 @@ def reasoning_parser_for(backend, architecture="", model_type="", requested="", 
             "deepseek-r1", "deepseek_r1", "-r1", "_r1", " r1", "reasoner")):
         return "deepseek_r1"
     if "thinking" in repo_text:
-        if qwen3:
+        if qwen3 and not any(tag in repo_text for tag in ("qwen3.5", "qwen3_5")):
             return "qwen3"
         if glm:
             return "glm45"
@@ -2344,8 +2344,11 @@ def tool_call_parser_for(architecture="", model_type="", repo=""):
             return "deepseek_v31"
         return "deepseek_v3"
     # Qwen2/Qwen2.5/Qwen3 usan hermes; solo Qwen3-Coder usa qwen3_coder.
-    # Qwen original y Qwen3.5 (qwen3_5 / qwen3.5) no estan en los conjuntos.
+    # Qwen original y Qwen3.5 (qwen3_5 / qwen3.5) no estan en los conjuntos
+    # y tampoco heredan parser si el repo los delata como variante 3.5.
     if _family(arch, kind, _QWEN_ARCHITECTURES, _QWEN_MODEL_TYPES):
+        if any(tag in repo_text for tag in ("qwen3.5", "qwen3_5")):
+            return ""
         is_qwen3 = _family(arch, kind, _QWEN3_ARCHITECTURES, _QWEN3_MODEL_TYPES)
         if is_qwen3 and ("qwen3-coder" in repo_text or "qwen3_coder" in repo_text
                          or "qwen3 coder" in repo_text):

@@ -3576,7 +3576,7 @@ def _cmd_up_locked(args):
         return 0
 
     token_uploaded = False
-    bootstrap_started = False
+    bootstrap_succeeded = False
     try:
         if needs_hf_token and hf_token:
             step("Enviando el token de Hugging Face a la VM para la descarga...")
@@ -3716,10 +3716,10 @@ def _cmd_up_locked(args):
                      opts.get("backend"), "modelo")
         step(f"Preparando la VM de Colab ({motor})...")
         step("Esto puede tardar varios minutos la primera vez.")
-        bootstrap_started = True
         rc, out, res = run_remote(REMOTE_AGENT, session, params, colab, timeout=0, echo=True)
+        bootstrap_succeeded = isinstance(res, dict) and bool(res.get("ok"))
     finally:
-        if token_uploaded and not bootstrap_started:
+        if token_uploaded and not bootstrap_succeeded:
             try:
                 if not _cleanup_remote_hf_token(colab, session):
                     warn("No se pudo confirmar el borrado del token HF temporal en la VM.")
