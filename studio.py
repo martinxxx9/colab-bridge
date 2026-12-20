@@ -2229,6 +2229,7 @@ class Studio(QWidget):
                     self.refresh()
                 if not self.job:
                     warnings = getattr(bridge, "LAST_CATALOG_WARNINGS", ())
+                    bridge.LAST_CATALOG_WARNINGS = ()
                     if warnings:
                         self.error(self.t(
                             "Some catalog entries were skipped: ",
@@ -3067,10 +3068,11 @@ class Studio(QWidget):
         l.addWidget(self.gauge)
         self.elapsed = label("")
         l.addWidget(self.elapsed)
+        details = bridge.connection_details(st, self.lang)
         chat_status = self.t("Chat verified", "Chat verificado") if st.get("chat_ok") else self.t("Chat not checked yet", "Chat por comprobar")
-        tools_status = self.t("verified", "verificadas") if "TOOLS=ok" in self.buffer else self.t("not confirmed", "sin confirmar")
-        l.addWidget(label(f"{self.t('Context', 'Contexto')}  {st.get('context', '—')} tokens     ·     {chat_status}     ·     " +
-                          self.t("Tools ", "Herramientas ") + tools_status, "small", True))
+        self.connection_details_label = label(details["text"], "small", True)
+        l.addWidget(self.connection_details_label)
+        l.addWidget(label(chat_status, "small", True))
         if self.api_only:
             self.action.setText(self.t("Copy API URL", "Copiar URL de la API"))
         else:

@@ -70,6 +70,7 @@ class CatalogCoherenceTests(unittest.TestCase):
         self.assertFalse(models.valid_safetensors_rows([rows[0], dict(rows[0])]))
 
     def test_sync_skips_bad_row_with_warning_and_keeps_good_rows(self):
+        self.addCleanup(setattr, bridge, "LAST_CATALOG_WARNINGS", bridge.LAST_CATALOG_WARNINGS)
         rows = self._gguf_rows()
         st_rows = self._st_rows()
         bad = list(rows[0])
@@ -90,6 +91,7 @@ class CatalogCoherenceTests(unittest.TestCase):
             self.assertTrue(any("fila" in item for item in bridge.LAST_CATALOG_WARNINGS))
 
     def test_sync_fails_clearly_when_every_row_is_bad(self):
+        self.addCleanup(setattr, bridge, "LAST_CATALOG_WARNINGS", bridge.LAST_CATALOG_WARNINGS)
         rows = self._gguf_rows()
         bad = list(rows[0])
         bad[3] = 0
@@ -283,6 +285,21 @@ class ServerDownOnlineTests(unittest.TestCase):
         self.assertFalse(w._server_down_notified)
         self.assertTrue(w.alert.isHidden())
         self.assertIn("connected", w.server_label.text().lower())
+
+    def test_connection_screen_uses_connection_details_with_output_and_vision(self):
+        self.state.update(context=32768, output=8192, vision_ok=True, tools_ok=True)
+        w = self.window()
+        w.show_page(2)
+        details = bridge.connection_details(self.state, w.lang)
+        text = w.connection_details_label.text()
+        self.assertEqual(text, details["text"])
+        self.assertTrue(details["vision"])
+        self.assertEqual(details["output"], 8192)
+        self.assertIn("8192", text.replace(",", ""))
+        label_out = {"es": "Salida máxima", "gl": "Saída máxima"}.get(w.lang, "Max output")
+        label_vision = {"es": "Visión", "gl": "Visión"}.get(w.lang, "Vision")
+        self.assertIn(label_out, text)
+        self.assertIn(label_vision, text)
 
 
 if __name__ == "__main__":
