@@ -1,5 +1,23 @@
 # Changelog
 
+## Sin publicar
+
+Cambios posteriores a la publicación de 1.5.5 (auditoría 1.5.5). Comportamiento previsto para la próxima versión; pendiente de verificación en VM.
+
+### Visión y rendimiento
+
+- Los modelos con proyector `mmproj` (Glimmer) quedan ligados a llama.cpp b13489 en el cliente y el agente, de modo que un tag anterior heredado no se usa con ellos (parte 3).
+- La detección de visión exige `vision_config`/`vision_tower` no vacíos y reconoce Mistral3 y Llama4 por arquitectura/model_type; un GGUF con `--vision` sin `mmproj` no lanza smoke de imagen (parte 5).
+- El parser de tools se decide por arquitectura/model_type exactos verificados (el repositorio solo desempata versiones), sin heredar parser por substring (parte 3).
+- El presupuesto de VRAM del 0.92 se aplica de forma coherente en estimaciones, compatibilidad y arranque de vLLM (parte 4).
+- El muestreo de descargas HF se limita al progreso de destino e incompletos del archivo esperado, con crecimiento monótono; el posible falso stall si `hf_xet` escribe fuera de esas rutas queda pendiente de verificar en VM (parte 2).
+
+### Catálogo e interfaz
+
+- El catálogo valida coherencia (duplicados, shards completos, tamaños, `kv_kib`) y una fila mala se omite con aviso en vez de tumbar el sync o caer en silencio al catálogo empaquetado; la KV de Nemotron Cascade 3 queda documentada desde la config pública (6 KiB/token), pendiente de medir en VM (parte 5).
+- `down` solo da una sesión por desaparecida con el marcador explícito de `colab sessions`; `reconnect` re-guarda OpenCode aunque la URL no cambie; la alerta de servidor detenido no salta con el endpoint online (parte 5).
+- La pantalla de conexión muestra salida máxima y si la visión está activa usando `connection_details` (parte 5).
+
 ## 1.5.5 — 2026-12-20
 
 Corrección de concurrencia al romper locks caducados.
@@ -28,11 +46,11 @@ Catálogo de 2026 con Qwen3.5 9B/4B para T4 y Nemotron Labs Cascade 3.
 
 ## 1.5.2 — 2026-12-19
 
-Visión y vídeo de Muse Glimmer 1.5 (mmproj en el catálogo, pin de llama.cpp actualizado a b13489).
+Visión de Muse Glimmer 1.5 (mmproj en el catálogo, pin de llama.cpp actualizado a b13489).
 
 ### Visión
 
-- La entrada «Muse Glimmer 1.5 30B (Meta INT4)» del catálogo ahora incluye el proyector `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (1.55 GiB), habilitando visión y vídeo con llama.cpp ≥ b13489 (PR ggml-org/llama.cpp#35153).
+- La entrada «Muse Glimmer 1.5 30B (Meta INT4)» del catálogo ahora incluye el proyector `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (1.55 GiB), habilitando visión de imágenes con llama.cpp b13489 (PR ggml-org/llama.cpp#35153); el puente no ofrece ruta de vídeo.
 - El pin de llama.cpp se actualiza de b13335 a b13489, con SHA-256 verificados de los assets CUDA 12.8 x64.
 - El smoke de visión funciona para Glimmer con el checkbox «Visión» marcado, degradando a texto con aviso si falla.
 
@@ -53,15 +71,15 @@ Resumen de la auditoría 1.5.0 integrada en las PR #27 (parte 1), #28 (parte 2) 
 - No se reenvían el token HF ni el catálogo en redirects no confiables (cabeceras no redirigidas y opener que solo admite https en hosts esperados); el HEAD del catálogo sigue redirects controlados y codifica rutas UTF-8.
 - Las fichas muestran licencia y acceso gated; el token se redacta en salidas/logs y no se hereda en subprocesos (run_stream/run_capture, túnel SSH, taskkill, cloudflared).
 - Limpiezas protegidas (staging propio marcado, solo se borra lo marcado o reconocible) y mutex en `install()`; locks locales y remotos que no rompen locks con dueño vivo, con heartbeat remoto y deadlines por kind y del HEAD del catálogo.
-- Pins exactos de huggingface_hub/hf-xet, vLLM, fork Mistral y google-colab-cli; llama.cpp se re-extrae desde archivos verificados por SHA-256 y vLLM valida el árbol del paquete antes de reutilizarlo.
+- Pins exactos solo de las dependencias directas (huggingface_hub/hf-xet, vLLM, fork Mistral y google-colab-cli); llama.cpp se re-extrae desde archivos verificados por SHA-256 y vLLM valida el árbol del paquete antes de reutilizarlo.
 
 ### API, visión y rendimiento
 
-- La visión se respeta en Safetensors y degenera a texto con aviso honesto ante fallo, sin anunciar visión que no funciona.
-- El parser de tools solo se activa por arquitectura verificada.
-- Las descargas HF muuestrean cada 2-5 s solo en destino e incompletos (sin falso stall), con heartbeat en hash/extracción/login y sin hash duplicado.
+- La visión se respeta en Safetensors y degrada a texto con aviso honesto ante fallo, sin anunciar visión que no funciona.
+- El parser de tools se elige por coincidencia de arquitectura, model_type y repositorio.
+- Las descargas HF muestrean cada 2-5 s el destino y los archivos incompletos, con heartbeat durante hash/extracción; se verifica el hash tras la descarga y de nuevo en cada `up`.
 - Login con timeouts generosos (900 s) e idle watchdog (600 s).
-- Presupuesto único de VRAM (0.92) y derivación de contexto/KV para GGUF y vLLM.
+- Presupuesto de VRAM del 0.92 en las estimaciones de contexto y derivación de contexto/KV para GGUF y vLLM.
 
 ## 1.5.0 — 2026-12-19
 

@@ -2255,7 +2255,13 @@ class Studio(QWidget):
                 if self.page == 1 and self.remote is None and not self.job:
                     self.refresh()
                 if not self.job:
-                    self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
+                    warnings = getattr(data, "warnings", ())
+                    if warnings:
+                        self.error(self.t(
+                            "Some catalog entries were skipped: ",
+                            "Se omitieron entradas del catálogo: ") + "; ".join(warnings))
+                    else:
+                        self.hint.setText(self.t("Catalog updated", "Catálogo actualizado") + f" · {data} " + self.t("profiles.", "perfiles."))
             self.check_catalog_health()
         elif kind == "catalog-health":
             report = data if isinstance(data, dict) else {"missing": [], "unverified": []}
@@ -3090,10 +3096,11 @@ class Studio(QWidget):
         l.addWidget(self.gauge)
         self.elapsed = label("")
         l.addWidget(self.elapsed)
+        details = bridge.connection_details(st, self.lang)
         chat_status = self.t("Chat verified", "Chat verificado") if st.get("chat_ok") else self.t("Chat not checked yet", "Chat por comprobar")
-        tools_status = self.t("verified", "verificadas") if "TOOLS=ok" in self.buffer else self.t("not confirmed", "sin confirmar")
-        l.addWidget(label(f"{self.t('Context', 'Contexto')}  {st.get('context', '—')} tokens     ·     {chat_status}     ·     " +
-                          self.t("Tools ", "Herramientas ") + tools_status, "small", True))
+        self.connection_details_label = label(details["text"], "small", True)
+        l.addWidget(self.connection_details_label)
+        l.addWidget(label(chat_status, "small", True))
         if self.api_only:
             self.action.setText(self.t("Copy API URL", "Copiar URL de la API"))
         else:
@@ -3266,13 +3273,18 @@ class Studio(QWidget):
                 self.cost.setText(usage + " · " + self.t("account estimate", "estimación de la cuenta"))
             else:
                 self.cost.setText(self.t("Usage unavailable", "Consumo no disponible"))
-            if status_ok is True:
-                if info.get("server_running") is False:
+            online = data.get("online")
+            # El endpoint respondiendo manda aunque el status falle o diga lo
+            # contrario: limpia cualquier alerta previa de servidor detenido.
+            if online is True:
+                self._clear_server_down_state()
+            if status_ok is True and online is not True:
+                if info.get("server_running") is True:
+                    self._clear_server_down_state()
+                elif info.get("server_running") is False:
                     self.server_down_streak += 1
                     if self.server_down_streak >= STATUS_FAILURE_THRESHOLD:
                         self._show_server_down(info)
-                elif info.get("server_running") is True:
-                    self._clear_server_down_state()
                 else:
                     self.server_down_streak = 0
             if "online" in data:

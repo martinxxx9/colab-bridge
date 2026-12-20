@@ -64,19 +64,28 @@ class ModelContractTests(unittest.TestCase):
             from_config = models.search("org/qwen-vl")[0]
         self.assertTrue(from_config.vision)
 
-        # Mistral3 puede declarar vision_config solo en config.json.
+        # Mistral3 se declara por model_type/arquitectura exactos aunque el config de la API sea parcial.
         data["config"] = {"architectures": ["Mistral3ForCausalLM"], "model_type": "mistral3"}
-        with mock.patch.object(models, "hf_json", return_value=data), \
-                mock.patch.object(models, "hf_file_json", return_value={
-                    "architectures": ["Mistral3ForCausalLM"], "model_type": "mistral3",
-                    "vision_config": {"depth": 24}}) as fetch:
+        with mock.patch.object(models, "hf_json", return_value=data):
             mistral3 = models.search("org/mistral3")[0]
         self.assertTrue(mistral3.vision)
-        fetch.assert_called_once_with("org/mistral3", "config.json")
+        # Otra arquitectura VL nueva sin vision_config en la API completa config.json.
+        data["config"] = {"architectures": ["NuevaVLForConditionalGeneration"], "model_type": "custom"}
+        with mock.patch.object(models, "hf_json", return_value=data), \
+                mock.patch.object(models, "hf_file_json", return_value={
+                    "architectures": ["NuevaVLForConditionalGeneration"], "model_type": "custom",
+                    "vision_config": {"depth": 24}}) as fetch:
+            hinted = models.search("org/vl-nueva")[0]
+        self.assertTrue(hinted.vision)
+        fetch.assert_called_once_with("org/vl-nueva", "config.json")
 
     def test_vision_helper_flags_nested_vision_config(self):
-        self.assertTrue(models.config_vision({"text_config": {"vision_config": {}}}, "Mistral3ForCausalLM"))
+        self.assertTrue(models.config_vision(
+            {"text_config": {"vision_config": {"depth": 4}}}, "Mistral3ForCausalLM"))
+        self.assertFalse(models.config_vision(
+            {"text_config": {"vision_config": {}}}, "Mistral3ForCausalLM"))
         self.assertTrue(models.config_vision({"vision_config": {"hidden_size": 1024}}, "Custom"))
+        self.assertFalse(models.config_vision({"vision_config": {}}, "Custom"))
         self.assertFalse(models.config_vision({"model_type": "qwen3"}, "Qwen3ForCausalLM"))
 
     def test_reasoning_profile_by_variant_not_bare_architecture(self):
@@ -149,7 +158,7 @@ class ModelContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "catalog_safetensors.json"
             row = {"name": "Test", "repo": "org/model", "files": ["a.safetensors"],
-                   "size_gib": 2, "category": "General", "backend": "vllm"}
+                   "size_gib": 2, "kv_kib": 128, "category": "General", "backend": "vllm"}
             path.write_text(json.dumps([row]), encoding="utf-8")
             models._safetensors_rows.cache_clear()
             with mock.patch.object(models.json, "loads", wraps=json.loads) as parse:

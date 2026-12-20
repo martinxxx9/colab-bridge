@@ -110,6 +110,8 @@ SESSION_RE = re.compile(
     r"\|\s+Shape:\s*(?P<shape>[^|]+?)\s+\|\s+Variant:\s*(?P<variant>[^|]+?)"
     r"(?:\s+\|\s+Status:\s*(?P<status>.*?))?\s*$"
 )
+# `colab sessions` avisa explicitamente cuando no quedan asignaciones activas.
+NO_SESSIONS_RE = re.compile(r"^\[colab\]\s+No active sessions found on server\.?\s*$", re.I)
 RESULT_RE = re.compile(r"COLAT3_RESULT=(\{.*\})\s*$")
 SESSION_TIMEOUT = 60
 BOOTSTRAP_IDLE_TIMEOUT = 300
@@ -2978,8 +2980,8 @@ def ensure_ssh_identity(explicit=None):
 # Colab CLI: sesiones, colab-grab, ejecucion remota
 # ---------------------------------------------------------------------------
 
-def get_sessions(colab, echo=True, timeout=None):
-    """Lista sesiones activas. Si no hay sesion OAuth, `colab` pide el codigo."""
+def get_sessions_with_output(colab, echo=True, timeout=None):
+    """Lista sesiones activas y devuelve tambien la salida cruda de `colab sessions`."""
     budget = (SESSION_TIMEOUT if timeout is None
               else min(SESSION_TIMEOUT, max(0.05, float(timeout))))
     rc, out = run_stream(colab_command(colab, "sessions"), env=colab_env(), echo=echo,
@@ -2989,7 +2991,20 @@ def get_sessions(colab, echo=True, timeout=None):
             "No se pudo consultar Colab (`colab sessions`). "
             "Comprueba tu conexion/inicio de sesion y reintenta.\n" + _tail(out, 6)
         )
-    return parse_sessions(out)
+    return parse_sessions(out), out
+
+
+def get_sessions(colab, echo=True, timeout=None):
+    """Lista sesiones activas. Si no hay sesion OAuth, `colab` pide el codigo."""
+    return get_sessions_with_output(colab, echo=echo, timeout=timeout)[0]
+
+
+def sessions_confirm_empty(output):
+    """True solo si la salida trae el aviso explicito de que no hay sesiones."""
+    for line in ANSI_RE.sub("", str(output or "")).splitlines():
+        if NO_SESSIONS_RE.match(line.strip()):
+            return True
+    return False
 
 
 def parse_sessions(output):
@@ -4622,7 +4637,12 @@ def _cmd_up_locked(args):
             f"(health={check['health_status']}, models={check['models_status']}): {check['detail']}"
         )
     ok(f"Endpoint operativo: {base_url}  |  modelos: {', '.join(check['models'])}")
-    has_vision_contract = bool(state.get("mmproj_file") or state.get("vision"))
+    # En GGUF la vision exige proyector mmproj: un --vision manual sin mmproj
+    # no debe lanzar un smoke de imagen condenado a fallar. En Safetensors el
+    # motor declara vision por arquitectura/config sin mmproj.
+    has_vision_contract = bool(
+        state.get("mmproj_file")
+        or (state.get("vision") and state.get("format") != "gguf"))
     if opts["smoke"]:
         step("Probando una peticion de chat minima (smoke test)...")
         vision_report = {}
@@ -4811,7 +4831,7 @@ def cmd_logs(args):
 
 
 def _refresh_opencode_after_reconnect(state, base_url):
-    """Re-guarda OpenCode tras reconnect si cambio la URL del tunel."""
+    """Re-guarda OpenCode tras reconnect, aunque la URL del tunel no cambie."""
     configured = state.get("configured")
     if configured is False:
         return
@@ -4847,15 +4867,14 @@ def cmd_reconnect(args):
         if session not in get_sessions(colab):
             raise ToolError("La VM ya no está disponible.")
         model_id = state.get("resolved_model_id") or state.get("alias")
-        old_url = state.get("tunnel_url")
         if mode == "ssh":
             identity = ensure_ssh_identity(state.get("identity") or None)
             url, pid = open_ssh_tunnel(state, colab, session, Path(identity),
                 state["local_port"], state["remote_port"], state["api_key"], model_id)
             # Refrescar OpenCode antes de persistir la URL nueva: si falla, el
             # estado conserva old_url y un reconnect posterior lo reintenta.
-            if old_url != url:
-                _refresh_opencode_after_reconnect(state, url)
+            # Se repite aunque la URL no cambie para curar configuraciones rotas.
+            _refresh_opencode_after_reconnect(state, url)
             state.update(tunnel_url=url, tunnel_mode="ssh", tunnel_pid=pid, updated_at=_utc_now())
             save_state(state)
             ok("Túnel SSH comprobado.")
@@ -4882,8 +4901,8 @@ def cmd_reconnect(args):
         if not check["ok"]:
             raise ToolError(
                 f"El túnel Cloudflare no respondió correctamente ({check['detail'] or check['models_status']}).")
-        if old_url != base_url:
-            _refresh_opencode_after_reconnect(state, base_url)
+        # Re-guardar siempre: tambien si la URL no cambio, para reparar OpenCode.
+        _refresh_opencode_after_reconnect(state, base_url)
         state.update(tunnel_url=base_url, tunnel_mode="cloudflared", tunnel_pid=None,
                      updated_at=_utc_now())
         state.pop("tunnel_identity", None)
@@ -4900,9 +4919,9 @@ STOP_UNCONFIRMED = "unconfirmed"
 def _classify_colab_stop(colab, session):
     """Devuelve (estado, detalle) tras intentar `colab stop`.
 
-    confirmed: rc 0. already-gone: fallo/timeout pero `colab sessions` confirma
-    que la sesion ya no existe. unconfirmed: fallo/timeout y la sesion sigue
-    activa o no se pudo verificar.
+    confirmed: rc 0. already-gone: fallo/timeout y `colab sessions` avisa
+    explicitamente de que no quedan sesiones activas. unconfirmed: fallo/timeout
+    y la sesion sigue activa o no se pudo verificar con un marcador explicito.
     """
     if not colab.exists():
         return STOP_UNCONFIRMED, "Sin cliente de Colab; no se pudo confirmar la parada."
@@ -4916,7 +4935,7 @@ def _classify_colab_stop(colab, session):
     timed_out = rc == 124 or "Tiempo de espera agotado" in str(out or "")
     motivo = ("agoto el tiempo" if timed_out else "fallo")
     try:
-        sessions = get_sessions(colab, echo=False)
+        sessions, sessions_out = get_sessions_with_output(colab, echo=False)
     except Exception as exc:
         return STOP_UNCONFIRMED, (
             f"`colab stop` {motivo} y no se pudo consultar `colab sessions` "
@@ -4924,6 +4943,10 @@ def _classify_colab_stop(colab, session):
     if session in sessions:
         return STOP_UNCONFIRMED, (
             f"`colab stop` {motivo} y la sesion '{session}' sigue activa en Colab.")
+    if not sessions_confirm_empty(sessions_out):
+        return STOP_UNCONFIRMED, (
+            f"`colab stop` {motivo} y `colab sessions` no confirmo explicitamente "
+            f"que la sesion '{session}' ya no exista; se conserva la recuperacion.")
     return STOP_ALREADY_GONE, ""
 
 

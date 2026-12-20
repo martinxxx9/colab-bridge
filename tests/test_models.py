@@ -157,6 +157,10 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(nemotron_rows), 2)
         nemotron = next(m for m in nemotron_rows if m.file == "cascade-3-Q4_K_M.gguf")
         self.assertAlmostEqual(nemotron.size, 22.83, places=2)
+        # Fuente: nvidia/Nemotron-Labs-Cascade-3-30B-A3B config.json
+        # (hybrid_override_pattern con 6 capas de atencion '*', num_key_value_heads=2,
+        # head_dim=128, KV F16): 6 x 2 x 128 x 2 (K+V) x 2 B / 1024 = 6 KiB/token.
+        # Las 23 capas Mamba no pagan KV por token.
         self.assertEqual((nemotron.kv, nemotron.kv_known, nemotron.limit),
                          (6, True, 1048576))
         self.assertEqual(nemotron.license, "openmdw-1.1")
@@ -180,6 +184,8 @@ class ModelTests(unittest.TestCase):
         mixed = next(m for m in nemotron_rows
                      if m.file == "cascade-3-Q4_0-experts-Q8_0.gguf")
         self.assertAlmostEqual(mixed.size, 17.60, places=2)
+        # Misma arquitectura que la variante Q4_K_M: 6 capas de atencion x 2 KV
+        # x 128 x (K+V) x 2 B = 6 KiB/token (config publica de nvidia/Nemotron-Labs-Cascade-3-30B-A3B).
         self.assertEqual((mixed.kv, mixed.kv_known, mixed.limit), (6, True, 1048576))
         self.assertEqual(mixed.license, "openmdw-1.1")
         self.assertEqual(mixed.category, "Reasoning")
@@ -233,18 +239,23 @@ class ModelTests(unittest.TestCase):
             models._catalog_rows.cache_clear()
             bundled = list(models.catalog("Q4_K_M"))
             self.assertTrue(bundled)
-            synced = list(models.catalog("Q4_K_M", bad))
+            with self.assertWarns(RuntimeWarning):
+                synced = list(models.catalog("Q4_K_M", bad))
             self.assertEqual([m.repo for m in synced], [m.repo for m in bundled])
+            # Una fila mala se salta con aviso; el resto del catalogo sincronizado
+            # se sigue usando en vez de caer en silencio al empaquetado.
             bad.write_text(json.dumps([["ok", "org/x-GGUF", "General", 1, 2, 48, 8192],
                                        ["broken"]]), encoding="utf-8")
             models._catalog_rows.cache_clear()
-            names = [m.repo for m in models.catalog("Q4_K_M", bad)]
-            self.assertNotIn("org/x-GGUF", names)
-            self.assertIn("sergiogmn/Qwen4-35B-A3B-Cyber-GGUF", names)
+            with self.assertWarns(RuntimeWarning):
+                names = [m.repo for m in models.catalog("Q4_K_M", bad)]
+            self.assertIn("org/x-GGUF", names)
+            self.assertNotIn("sergiogmn/Qwen4-35B-A3B-Cyber-GGUF", names)
             st_bad = Path(folder) / "catalog_safetensors.json"
             st_bad.write_text("[{bad", encoding="utf-8")
-            self.assertTrue(any(m.format == "safetensors"
-                                for m in models.catalog("Q4_K_M", bad)))
+            with self.assertWarns(RuntimeWarning):
+                self.assertTrue(any(m.format == "safetensors"
+                                    for m in models.catalog("Q4_K_M", bad)))
 
     def test_gguf_metadata_derives_kv_and_context(self):
         import struct
