@@ -896,8 +896,8 @@ class TestRemoteAgentHardening(unittest.TestCase):
             self.assertTrue(self.agent.pid_matches(123, identity, ("llama-server",)))
 
     def test_bootstrap_old_public_tunnel_forces_restart_without_flag(self):
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000,
-                  "api_key": "fixture", "tunnel_mode": "ssh"}
+        params = {"repo": "org/model", "alias": "test", "model_file": "test.gguf",
+                  "port": 8000, "api_key": "fixture", "tunnel_mode": "ssh"}
         cfg = self.agent.expected_config(params, 16384)
         old = {"pid": 1234, "config": cfg, "instance_id": "inst",
                "config_hash": self.agent.config_hash(cfg),
@@ -910,13 +910,15 @@ class TestRemoteAgentHardening(unittest.TestCase):
         self.agent.pid_alive = lambda *_: True
         self.agent.pid_matches = lambda *_, **__: True
         self.agent.stop_server = mock.Mock(side_effect=RuntimeError("stop requested"))
-        with self.assertRaisesRegex(RuntimeError, "stop requested"):
-            self.agent.action_bootstrap(params)
+        with mock.patch.object(self.agent.shutil, "disk_usage",
+                               return_value=mock.Mock(free=200 * 1024**3)):
+            with self.assertRaisesRegex(RuntimeError, "stop requested"):
+                self.agent.action_bootstrap(params)
         self.agent.stop_server.assert_called_once_with(old)
 
     def test_bootstrap_rejects_expected_instance_mismatch(self):
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000,
-                  "api_key": "fixture", "_expected_instance_id": "expected"}
+        params = {"repo": "org/model", "alias": "test", "model_file": "test.gguf",
+                  "port": 8000, "api_key": "fixture", "_expected_instance_id": "expected"}
         cfg = self.agent.expected_config(params, 16384)
         old = {"pid": 1234, "config": cfg, "instance_id": "other",
                "config_hash": self.agent.config_hash(cfg),
@@ -988,15 +990,15 @@ class TestRemoteAgentHardening(unittest.TestCase):
         state_path.write_text(json.dumps({"pid": 123, "config": {"backend": "llamacpp"}}), encoding="utf-8")
         self.agent.terminate_pid = lambda *a, **k: self.agent.TERMINATE_NOT_OURS
         with self.assertRaises(RuntimeError):
-            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
+            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp", "port": 8090}})
         self.assertTrue(state_path.exists())
         self.assertTrue(self.agent.API_KEY_FILE.exists())
         self.agent.terminate_pid = lambda *a, **k: self.agent.TERMINATE_FAILED
         with self.assertRaises(RuntimeError):
-            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
+            self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp", "port": 8090}})
         self.assertTrue(state_path.exists())
         self.agent.terminate_pid = lambda *a, **k: self.agent.TERMINATE_STOPPED
-        self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp"}})
+        self.agent.stop_server({"pid": 123, "config": {"backend": "llamacpp", "port": 8090}})
         self.assertFalse(state_path.exists())
         self.assertFalse(self.agent.API_KEY_FILE.exists())
 
@@ -1037,7 +1039,8 @@ class TestRemoteAgentHardening(unittest.TestCase):
         self.assertFalse(self.agent.CLOUDFLARED_BIN.exists())
 
     def test_bootstrap_rejects_state_without_instance_id(self):
-        params = {"alias": "test", "model_file": "test.gguf", "port": 8000, "api_key": "fixture"}
+        params = {"repo": "org/model", "alias": "test", "model_file": "test.gguf",
+                  "port": 8000, "api_key": "fixture"}
         old = {"pid": 1234, "config": self.agent.expected_config(params, 16384)}
         self.agent.WORK = mock.Mock()
         self.agent.detect_gpu = lambda: {"name": "GPU", "driver": "test", "vram_mib": 20000}
@@ -1046,8 +1049,10 @@ class TestRemoteAgentHardening(unittest.TestCase):
         self.agent.pid_alive = lambda *_: True
         self.agent.pid_matches = lambda *_, **__: True
         self.agent.stop_server = mock.Mock(side_effect=RuntimeError("stop requested"))
-        with self.assertRaisesRegex(RuntimeError, "stop requested"):
-            self.agent.action_bootstrap(params)
+        with mock.patch.object(self.agent.shutil, "disk_usage",
+                               return_value=mock.Mock(free=200 * 1024**3)):
+            with self.assertRaisesRegex(RuntimeError, "stop requested"):
+                self.agent.action_bootstrap(params)
         self.agent.stop_server.assert_called_once_with(old)
 
     def test_bootstrap_result_exposes_instance_and_key_to_orchestrator(self):

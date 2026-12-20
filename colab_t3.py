@@ -433,7 +433,57 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
     return rc, output
 
 
-def pid_alive(pid):
+def _starttime_key(value):
+    if value in (None, ""):
+        return ""
+    return urllib.parse.quote(str(value), safe="")
+
+
+def _ps_starttime(pid):
+    """Inicio estable via ps (macOS/POSIX sin /proc); se normaliza sin ':'."""
+    try:
+        out = run_capture(["ps", "-p", str(int(pid)), "-o", "lstart="], timeout=5).stdout or ""
+    except Exception:
+        return None
+    value = " ".join(out.split())
+    return value or None
+
+
+def _process_starttime(pid):
+    """Inicio del proceso como token comparable (sin ':' para el lock)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if os.name == "nt":
+        info = _windows_process_info(pid)
+        return (info or {}).get("starttime") or None
+    if sys.platform == "darwin":
+        return _ps_starttime(pid)
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return stat_text.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
+        if not Path("/proc").is_dir():
+            return _ps_starttime(pid)
+        return None
+
+
+_OWN_START_CACHE = (None, "")
+
+
+def _own_starttime_key():
+    """Starttime del proceso propio cacheado (evita PowerShell repetido en Windows)."""
+    global _OWN_START_CACHE
+    func = _process_starttime
+    if _OWN_START_CACHE[0] is func:
+        return _OWN_START_CACHE[1]
+    value = _starttime_key(func(os.getpid()) or "")
+    _OWN_START_CACHE = (func, value)
+    return value
+
+
+def pid_alive(pid, starttime=None):
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -445,19 +495,25 @@ def pid_alive(pid):
             res = run_capture(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], timeout=15)
         except Exception:
             return False
-        return f'"{pid}"' in (res.stdout or "")
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    stat_path = Path(f"/proc/{pid}/stat")
-    if stat_path.exists():
+        if f'"{pid}"' not in (res.stdout or ""):
+            return False
+    else:
         try:
-            stat = stat_path.read_text(encoding="utf-8", errors="replace")
-            if stat.rsplit(")", 1)[1].split()[0] == "Z":
-                return False
-        except (OSError, IndexError):
-            pass
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.exists():
+            try:
+                stat = stat_path.read_text(encoding="utf-8", errors="replace")
+                if stat.rsplit(")", 1)[1].split()[0] == "Z":
+                    return False
+            except (OSError, IndexError):
+                pass
+    if starttime:
+        current = _process_starttime(pid)
+        if current is not None and _starttime_key(current) != str(starttime):
+            return False
     return True
 
 
@@ -1004,6 +1060,11 @@ def _lock_snapshot(path):
     return raw, pid, created
 
 
+def _lock_owner_start(raw):
+    parts = str(raw or "").split(":")
+    return parts[4] if len(parts) >= 5 and parts[4] else None
+
+
 def _lock_is_stale(path):
     snapshot = _lock_snapshot(path)
     if snapshot is None:
@@ -1011,10 +1072,16 @@ def _lock_is_stale(path):
     raw, pid, created = snapshot
     if pid is None:
         return bool(raw) or (created is not None and time.time() - created > 5)
+    owner_start = _lock_owner_start(raw)
     if pid == os.getpid():
+        if owner_start:
+            current = _own_starttime_key()
+            if current and current != owner_start:
+                return True
         return False
-    # Un dueño vivo nunca pierde el lock por antiguedad; solo un PID muerto.
-    return not pid_alive(pid)
+    # Un dueño vivo nunca pierde el lock por antiguedad; solo un PID muerto
+    # o reutilizado por otro proceso (starttime distinto).
+    return not pid_alive(pid, owner_start)
 
 
 def _restore_claimed_lock(claim, path):
@@ -1104,7 +1171,9 @@ def file_lock(path, timeout=15.0):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    token = f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:{time.time():.6f}"
+    owner_start = _own_starttime_key()
+    token = (f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:"
+             f"{time.time():.6f}:{owner_start}")
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -2266,10 +2335,12 @@ def ensure_ssh_identity(explicit=None):
 # Colab CLI: sesiones, colab-grab, ejecucion remota
 # ---------------------------------------------------------------------------
 
-def get_sessions(colab, echo=True):
+def get_sessions(colab, echo=True, timeout=None):
     """Lista sesiones activas. Si no hay sesion OAuth, `colab` pide el codigo."""
+    budget = (SESSION_TIMEOUT if timeout is None
+              else min(SESSION_TIMEOUT, max(0.05, float(timeout))))
     rc, out = run_stream(colab_command(colab, "sessions"), env=colab_env(), echo=echo,
-                         timeout=SESSION_TIMEOUT)
+                         timeout=budget)
     if rc != 0:
         raise ToolError(
             "No se pudo consultar Colab (`colab sessions`). "
@@ -2354,13 +2425,15 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
     fail_streak = 0
     while candidates:
         for gpu in candidates.copy():
-            if now >= deadline:
+            remaining = deadline - now
+            if remaining <= 0:
                 break
             step(f"Solicitando {gpu}...")
             cmd = colab_command(colab_exe(), "new", "-s", session, "--gpu", gpu)
             if high_mem:
                 cmd.append("--high-mem")
-            rc, out = run_stream(cmd, env=env, echo=False, timeout=GRAB_COMMAND_TIMEOUT)
+            rc, out = run_stream(cmd, env=env, echo=False,
+                                 timeout=min(GRAB_COMMAND_TIMEOUT, remaining))
             if rc == 0:
                 return gpu
             local_timeout = rc == 124 or "Tiempo de espera agotado" in str(out or "")
@@ -2380,10 +2453,21 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
             if ambiguous:
                 # La peticion pudo completarse en servidor aunque el cliente
                 # agotase el timeout: consultar antes de pedir otra GPU.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ToolError(
+                        f"El fallo ambiguo de `colab new` agoto el tiempo de --max-wait; "
+                        f"no se pudo confirmar si la sesion '{session}' existe y no se pide "
+                        "otra GPU. Revisa `colab sessions` y reintenta."
+                    )
                 try:
-                    sessions = get_sessions(colab_exe(), echo=False)
-                except Exception:
-                    sessions = {}
+                    sessions = get_sessions(colab_exe(), echo=False, timeout=remaining)
+                except Exception as exc:
+                    raise ToolError(
+                        f"No se pudo confirmar si la sesion '{session}' se creo tras un "
+                        f"fallo ambiguo de `colab new` ({exc}); no se pide otra GPU para "
+                        "evitar una doble sesion facturando. Revisa `colab sessions` y reintenta."
+                    ) from exc
                 if session in sessions:
                     step(f"{gpu} asignada tras un timeout; se adopta la sesion existente.")
                     return gpu
