@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.3 — 2026-12-21
+
+- El actualizador vuelve a cambiar los accesos directos a la versión nueva cuando hay más de uno en el escritorio o el menú Inicio. Antes fallaba sin avisar y el acceso seguía abriendo la versión anterior.
+
 ## 1.6.2 — 2026-12-21
 
 Correcciones tras auditar 1.6.1: reservas sin confirmar, liberación por inactividad, estimación de VRAM, reintentos y caché de modelos.
