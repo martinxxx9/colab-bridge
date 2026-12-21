@@ -16,6 +16,9 @@ TEXT = {
     'Mensaje para la VM de Colab': 'Mensaxe para a VM de Colab',
     'Instalar solo el modelo sugerido': 'Instalar só o modelo suxerido',
     'Cabe en VRAM': 'Cabe na VRAM',
+    'VRAM desconocida': 'VRAM descoñecida',
+    'No se pudo leer la GPU. La lista se actualizará cuando responda.':
+        'Non se puido ler a GPU. A lista actualizarase cando responda.',
     'Selecciona un modelo que quepa en la GPU.': 'Escolle un modelo que caiba na GPU.',
     'Ficha del modelo': 'Ficha do modelo',
     'Chat por comprobar': 'Chat pendente de comprobar',

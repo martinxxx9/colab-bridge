@@ -42,17 +42,17 @@ jobs:
           python -m pip install -r requirements-win.txt
           python -m pip install ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1 coverage==7.18.0
       - name: Compile all Python files
-        run: python -m compileall -q studio.py colab_t3.py bridge.py models.py backends.py galician.py remote examples tests
+        run: python -m compileall -q studio.py colab_t3.py bridge.py models.py backends.py galician.py win32_proc.py ui_theme.py ui_widgets.py build_windows.py remote examples tests
       - name: Lint (ruff)
         run: python -m ruff check --select E9,F,W,B --ignore B008,B017,B023,B904,B905 .
       - name: Type check (mypy)
-        run: python -m mypy --ignore-missing-imports --explicit-package-bases bridge.py models.py backends.py colab_t3.py remote/agent.py studio.py galician.py build_windows.py examples/chat.py
+        run: python -m mypy --ignore-missing-imports --explicit-package-bases bridge.py models.py backends.py colab_t3.py remote/agent.py studio.py galician.py win32_proc.py ui_theme.py ui_widgets.py build_windows.py examples/chat.py
       - name: Audit pinned dependencies
         run: python -m pip_audit -r requirements-win.txt
       - name: Run offline test suite
         env:
           COLAB_T3_HOME: ${{ runner.temp }}/colab-bridge-test
-        run: python -m coverage run --include="studio.py,bridge.py,models.py,backends.py,colab_t3.py,galician.py,remote/agent.py" -m unittest discover -s tests -v
+        run: python -m coverage run --include="studio.py,bridge.py,models.py,backends.py,colab_t3.py,galician.py,win32_proc.py,ui_theme.py,ui_widgets.py,remote/agent.py" -m unittest discover -s tests -v
       - name: Report coverage
         run: python -m coverage report --show-missing --fail-under=70
   build:

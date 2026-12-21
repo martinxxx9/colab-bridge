@@ -174,6 +174,12 @@ def gpu_compute_capability(gpu_name="", compute_capability=None):
     return None
 
 
+def supports_fp8_kv(gpu_name="", compute_capability=None):
+    """vLLM solo aplica KV FP8 con CC >= 8.9; CC desconocida = no."""
+    cc = gpu_compute_capability(gpu_name, compute_capability)
+    return cc is not None and cc >= (8, 9)
+
+
 def estimate_memory_gib(size_gib, kv_kib, context, backend_id="llamacpp", vision=False,
                         projection_gib=0.0, kv_cache="f16"):
     """Pesos (parametros TOTALES tambien en MoE) + KV + runtime/margen."""

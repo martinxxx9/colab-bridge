@@ -719,6 +719,89 @@ class Desktop(unittest.TestCase):
             run.assert_called_once_with(["reconnect"])
             self.assertTrue(w.release.isEnabled())
 
+    _RECOVERED = {"client": "OpenCode", "display_name": "Prueba", "repo": "a/b",
+                  "model_file": "a.gguf", "context": 8192}
+    _NO_GPU = {"ok": True, "gpu_name": None, "vram_gib": None, "free_gib": None,
+               "compute_capability": "", "gpu_error": "nvidia-smi timeout"}
+
+    def test_change_model_when_gpu_detection_fails(self):
+        w = self.w
+        for running in (True, False):
+            for lang, text in (("en", "VRAM unknown"), ("es", "VRAM desconocida"), ("gl", "VRAM descoñecida")):
+                with self.subTest(server_running=running, lang=lang):
+                    w.info = None
+                    w.show_page(0)
+                    w.set_language(lang)
+                    w.result("recover", (dict(self._RECOVERED), dict(self._NO_GPU, server_running=running), running))
+                    w.change_model()
+                    self.assertIn(text, w.subtitle.text())
+                    self.assertNotIn("None", w.subtitle.text())
+                    self.assertTrue(w.tiles)
+                    self.assertTrue(all(t.badge.startswith(text) for t in w.tiles), [t.badge for t in w.tiles])
+                    self.assertFalse(w.action.isEnabled())
+                    model = w.tiles[0].model_ctx[0]
+                    values = [v for _, v in w.model_detail_fields(model, 0)]
+                    self.assertEqual(values.count(text), 3)
+                    w.fits_only.setChecked(True)
+                    self.assertTrue(w.tiles)
+                    w.fits_only.setChecked(False)
+        w.set_language("en")
+
+    def test_known_gpu_survives_failed_detection(self):
+        w = self.w
+        for running in (True, False):
+            with self.subTest(source="state", server_running=running):
+                w.info = None
+                w.show_page(0)
+                st = dict(self._RECOVERED, gpu_name="Tesla T4", vram_gib=15.0)
+                w.result("recover", (st, dict(self._NO_GPU, server_running=running), running))
+                w.change_model()
+                self.assertIn("Tesla T4   ·   15.0 GiB", w.subtitle.text())
+                self.assertIsNotNone(w.selected)
+        # Con el servidor vivo casi no queda VRAM libre: ese dato no sirve al caer.
+        w.info = {"gpu_name": "Tesla T4", "vram_gib": 15.0, "free_gib": 0.4, "server_running": True}
+        w.show_page(2)
+        w._show_server_down(dict(self._NO_GPU, server_running=False))
+        w.change_model()
+        self.assertIn("Tesla T4   ·   15.0 GiB", w.subtitle.text())
+        self.assertIsNotNone(w.selected)
+
+    def test_model_page_recovers_when_gpu_responds(self):
+        w = self.w
+        good = {"status_ok": True, "info": {
+            "ok": True, "gpu_name": "Tesla T4", "vram_gib": 15.0, "free_gib": 14.5, "server_running": False}}
+        w.result("recover", (dict(self._RECOVERED), dict(self._NO_GPU, server_running=False), False))
+        w.change_model()
+        w.query.setText("qwen")
+        w.metrics({"status_ok": True, "info": dict(self._NO_GPU, server_running=False)})
+        self.assertIn("VRAM unknown", w.subtitle.text())
+        w.metrics(good)
+        self.assertIn("Tesla T4   ·   14.5 GiB", w.subtitle.text())
+        self.assertIsNotNone(w.selected)
+        self.assertEqual(w.query.text(), "qwen")
+
+        # Seleccion hecha con la VRAM guardada: se conserva al llegar la lectura real.
+        w.info = {"gpu_name": "Tesla T4", "vram_gib": 15.0, "free_gib": None, "server_running": False}
+        w.show_page(1)
+        tile = [t for t in w.tiles if t.isEnabled()][1]
+        tile.click()
+        w.metrics(good)
+        self.assertEqual(w.info["free_gib"], 14.5)
+        self.assertEqual((w.selected[0].repo, w.selected[0].file), tile.model_ref)
+
+        # Busqueda en curso: ni se cancela ni vuelve al catalogo.
+        w.info = dict(self._NO_GPU, server_running=False)
+        w.show_page(1)
+        w.query.setText("qwen")
+        with patch.object(studio.threading, "Thread"):
+            w.lookup()
+        serial, note = w.serial, w.note.text()
+        w.metrics(good)
+        self.assertEqual((w.serial, w.remote, w.note.text(), w.query.text()), (serial, [], note, "qwen"))
+        found = models.Model("Externo", "org/externo", "externo.gguf", "General", 4, 48, 8192)
+        w.results(serial, [found])
+        self.assertEqual([t.model_ref for t in w.tiles], [("org/externo", "externo.gguf")])
+
     def test_auto_down(self):
         self.w.info = {"gpu_name": "T4"}
         self.w.preference("auto_down", True)

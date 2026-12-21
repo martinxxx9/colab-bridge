@@ -57,6 +57,22 @@ class MultimotorDesktop(unittest.TestCase):
         self.assertIn("NemoChonk", w.tiles[0].title)
         self.assertFalse(w.quant.isEnabled())
 
+    def test_fp8_kv_only_counts_on_supported_gpu(self):
+        w = self.w
+        w.info = {"gpu_name": "NVIDIA L4", "vram_gib": 22.5,
+                  "free_gib": 22.5, "compute_capability": "8.9"}
+        w.show_page(1)
+        w.kv_cache.setCurrentIndex(w.kv_cache.findData("fp8"))
+        model = Mock(format="safetensors")
+        for name, cc, expected in (
+                ("NVIDIA A100-SXM4-40GB", "8.0", "f16"), ("Tesla T4", "7.5", "f16"),
+                ("", None, "f16"), ("NVIDIA L4", "8.9", "fp8"), ("NVIDIA H100", None, "fp8")):
+            with self.subTest(gpu=name):
+                w.info = {"gpu_name": name, "compute_capability": cc}
+                self.assertEqual(w._effective_kv_cache(model), expected)
+        w.info = {}
+        self.assertEqual(w._effective_kv_cache(model), "f16")
+
 
 if __name__ == "__main__":
     unittest.main()

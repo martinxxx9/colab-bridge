@@ -67,6 +67,8 @@ DEFAULT_GPU = "A100,H100,G4"
 MIN_EVERY = 60
 DEFAULT_EVERY = 60
 LEGACY_DEFAULT_EVERY = 90
+# Tope de la base del backoff, antes del jitter: la espera real llega a 1,5 veces
+# la base (120-180 s). Un --every mayor que este valor pasa a ser la base.
 MAX_GRAB_BACKOFF = 120
 VALID_GPUS = ("T4", "L4", "G4", "H100", "A100")
 # Aceleradores de forma unica en Colab (google-colab-cli 0.8.1 solo omite
@@ -650,8 +652,6 @@ from win32_proc import (  # noqa: F401
     _WIN32_STILL_ACTIVE,
     _WIN32_ERROR_ACCESS_DENIED,
     _WIN32_EPOCH_OFFSET_100NS,
-    _WIN32_KERNEL32,
-    _WIN32_FILETIME_CLS,
     _win32_kernel32,
     _win32_pid_alive,
     _win32_process_starttime,
