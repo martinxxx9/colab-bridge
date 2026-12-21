@@ -16,6 +16,8 @@ import galician
 if find_spec("PySide6"):
     import studio
 
+    REAL_POLL = studio.Studio.poll  # setUp lo sustituye por un mock
+
 
 class FakeKeyring:
     def __init__(self):
@@ -386,6 +388,7 @@ class StudioBlock3Tests(unittest.TestCase):
             w.tasks.discard("chat")
             run_mock.assert_not_called()
             # Triggers once past threshold.
+            w.gpu_read_at = base + 31 * 60
             self.assertTrue(w._check_idle_shutdown(base + 31 * 60))
             run_mock.assert_called_once_with(["down", "--session", w.session])
             # Does not re-trigger until activity resets it.
@@ -412,6 +415,134 @@ class StudioBlock3Tests(unittest.TestCase):
                      "temperature": 60, "utilization": 42},
         })
         self.assertGreater(w.last_activity_at, old_ts)
+
+    def idle_window(self, page=2):
+        """Studio con autoliberacion a 30 min, reloj simulado y `run` sin proceso."""
+        w = self.window(active=True)
+        w.timer.stop()
+        w.show_page(page)
+        clock = [time.monotonic()]
+        fake = patch.object(studio.time, "monotonic", side_effect=lambda: clock[0])
+        fake.start()
+        self.addCleanup(fake.stop)
+        w.set_idle_shutdown(30)
+        w.next_poll = 0
+        w.status = {"utilization": 0}
+        w.started_jobs = []
+        w.poll = types.MethodType(REAL_POLL, w)
+
+        def fake_run(args):
+            w.started_jobs.append(args[0])
+            w.job = args[0]
+
+        class InlineThread:
+            def __init__(self, target=None, **_kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        def remote(*_args, **_kwargs):
+            if w.status is None:
+                raise cli.ToolError("status timeout")
+            return 0, "", {"ok": True, "server_running": True, "gpu_name": "T4", **w.status}
+
+        exe = types.SimpleNamespace(exists=lambda: True)
+        captured = types.SimpleNamespace(returncode=1, stdout="")
+        for patcher in (patch.object(w, "run", side_effect=fake_run),
+                        patch.object(studio.threading, "Thread", InlineThread),
+                        patch.object(cli, "colab_exe", return_value=exe),
+                        patch.object(cli, "colab_command", return_value=["colab"]),
+                        patch.object(cli, "colab_env", return_value={}),
+                        patch.object(cli, "run_capture", return_value=captured),
+                        patch.object(cli, "check_endpoint", return_value={"ok": True}),
+                        patch.object(cli, "run_remote", side_effect=remote)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def advance(minutes):
+            for _ in range(int(minutes * 6)):
+                clock[0] += 10
+                w.tick()
+
+        w.advance = advance
+        return w
+
+    def test_idle_counts_external_use_on_every_page(self):
+        for page in (0, 1, 2):
+            with self.subTest(page=page):
+                w = self.idle_window(page)
+                w.status = {"utilization": "80"}
+                w.advance(90)
+                self.assertEqual(w.started_jobs, [])
+                w.status = {"utilization": "0"}
+                w.advance(33)
+                self.assertEqual(w.started_jobs, ["down"])
+                self.doCleanups()
+                self.setUp()
+
+    def test_idle_failed_release_is_retried_after_a_delay(self):
+        w = self.idle_window()
+        w.advance(31)
+        self.assertEqual(w.started_jobs, ["down"])
+        w.done(1)
+        w.advance(4)
+        self.assertEqual(w.started_jobs, ["down"])
+        w.advance(2)
+        self.assertEqual(w.started_jobs, ["down", "down"])
+        # Si vuelve el uso externo durante la espera, ya no se reintenta.
+        w.status = {"utilization": 90}
+        w.done(1)
+        w.advance(60)
+        self.assertEqual(w.started_jobs, ["down", "down"])
+
+    def test_idle_cancelled_release_restarts_the_full_wait(self):
+        w = self.idle_window()
+        w.advance(31)
+        w.cancelled = True
+        w.done(1)
+        w.cancelled = False
+        w.advance(29)
+        self.assertEqual(w.started_jobs, ["down"])
+        w.advance(3)
+        self.assertEqual(w.started_jobs, ["down", "down"])
+
+    def test_idle_without_readings_waits_but_not_forever(self):
+        for status in (None, {"utilization": None}, {"utilization": "[N/A]"}, {"utilization": "nan"}):
+            with self.subTest(status=status):
+                w = self.idle_window()
+                w.status = status
+                w.advance(44)
+                self.assertEqual(w.started_jobs, [])
+                w.advance(2)
+                self.assertEqual(w.started_jobs, ["down"])
+                self.doCleanups()
+                self.setUp()
+
+    def test_idle_recovered_reading_prevents_blind_release(self):
+        w = self.idle_window()
+        w.status = None
+        w.advance(35)
+        w.status = {"utilization": 70}
+        w.advance(60)
+        self.assertEqual(w.started_jobs, [])
+
+    def test_idle_wait_starts_when_a_long_job_ends(self):
+        w = self.idle_window()
+        w.job = "up"
+        w.advance(40)
+        with patch.object(cli, "load_state", return_value=self.state.return_value):
+            w.done(0)
+        w.advance(5)
+        self.assertEqual(w.started_jobs, [])
+        w.advance(28)
+        self.assertEqual(w.started_jobs, ["down"])
+
+    def test_page_zero_only_polls_the_vm_when_auto_release_is_on(self):
+        w = self.idle_window(0)
+        w.set_idle_shutdown(0)
+        w.advance(5)
+        cli.run_remote.assert_not_called()
 
     def test_has_hf_token_uses_keyring_fallback(self):
         w = self.window()

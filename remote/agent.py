@@ -647,6 +647,8 @@ def _read_verified_sidecar(folder):
 def _sidecar_entry_matches(entry, st, expected_hash):
     if not isinstance(entry, dict) or not expected_hash:
         return False
+    # Optimizacion, no control de seguridad: no detecta cambios de contenido que
+    # conserven size y mtime_ns. Borrar .colab-t3-verified.json fuerza el re-hash.
     return (entry.get("size") == st.st_size
             and entry.get("mtime_ns") == st.st_mtime_ns
             and str(entry.get("sha256") or "").lower() == expected_hash.lower())
@@ -2006,6 +2008,27 @@ def incompatible_message(params, gpu, reason):
     return (f"{name} no puede ejecutar este modelo con el motor {backend} "
             f"({reason}). No se ha descargado el modelo.")
 
+
+
+def effective_kv_cache(params, gpu):
+    """KV cache que el motor aplicara de verdad; lo demas se estima y lanza en auto."""
+    kv = str(params.get("kv_cache") or "auto").strip().lower()
+    if kv in ("auto", "f16"):
+        return kv
+    if str(params.get("format") or "gguf") != "safetensors":
+        if kv in ("q8_0", "q4_0"):
+            return kv
+        log(f"Aviso: KV cache {kv} no se aplica a GGUF; se usa auto.")
+        return "auto"
+    if kv != "fp8":
+        log(f"Aviso: KV cache {kv} no se aplica a Safetensors; se usa auto.")
+        return "auto"
+    cc = parse_compute_capability(gpu.get("compute_capability"), gpu.get("name"))
+    if cc is not None and cc >= (8, 9):
+        return kv
+    found = f"{cc[0]}.{cc[1]}" if cc else "desconocida"
+    log(f"Aviso: KV cache fp8 requiere GPU CC >= 8.9 (detectada {found}); se usa auto.")
+    return "auto"
 
 
 def resolve_context(params, gpu):
@@ -4218,6 +4241,8 @@ def action_bootstrap(params):
         f"| CC {gpu.get('compute_capability') or '?'}")
     backend = str(params.get("backend") or "llamacpp")
     safetensors = str(params.get("format") or "gguf") == "safetensors"
+    # Estimar solo lo que se va a aplicar: si no, el contexto no cabria en F16.
+    params["kv_cache"] = effective_kv_cache(params, gpu)
     context = resolve_context(params, gpu)  # gating GPU antes de descargar
     if safetensors:
         check_backend_env(backend)
@@ -4466,7 +4491,13 @@ def action_bootstrap(params):
         cpu_offload = bool(params.get("cpu_offload"))
         n_cpu_moe = 0
         if cpu_offload:
-            free_vram_gib = (int(gpu.get("vram_free_mib") or gpu.get("vram_mib") or 0)) / 1024.0
+            # La medida inicial incluye la VRAM del servidor anterior, ya parado.
+            try:
+                free_vram_mib = detect_gpu().get("vram_free_mib")
+            except Exception as exc:
+                log(f"No se pudo volver a medir la VRAM libre ({exc}); se usa la total.")
+                free_vram_mib = None
+            free_vram_gib = int(free_vram_mib or gpu.get("vram_mib") or 0) / 1024.0
             needed_gib = _estimate_for_params(params, context, "llamacpp")
             overflow = needed_gib - free_vram_gib * MEMORY_UTILIZATION
             if overflow > 0:

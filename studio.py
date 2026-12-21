@@ -2,6 +2,7 @@
 import codecs
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -30,7 +31,6 @@ import ui_theme
 import ui_widgets
 from ui_theme import (  # noqa: F401
     PALETTES,
-    _DARK,
     _QSS,
     _reduce_motion_registry,
     build_style,
@@ -86,6 +86,11 @@ TASK_DEADLINE_SCALE = {
 # Kinds con efectos externos: no se liberan mientras su hilo siga vivo.
 EFFECTFUL_TASKS = frozenset({"chat", "benchmark", "download"})
 IDLE_SHUTDOWN_OPTIONS = (0, 30, 60, 120)
+# La autoliberacion exige una lectura reciente de la GPU en reposo; si no llega
+# ninguna se espera un margen y se libera igual, para no facturar sin limite.
+IDLE_READING_MAX_AGE = 180
+IDLE_BLIND_GRACE = 900
+IDLE_RETRY_DELAY = 300
 BENCHMARK_PROMPT = "Count from 1 to 20 separated by spaces. Output only the numbers."
 
 
@@ -856,8 +861,8 @@ class Studio(QWidget):
         except (TypeError, ValueError):
             saved_idle = 0
         self.idle_shutdown_min = saved_idle if saved_idle in IDLE_SHUTDOWN_OPTIONS else 0
-        self.last_activity_at = time.monotonic()
-        self._idle_shutdown_triggered = False
+        self.gpu_read_at = None
+        self.mark_activity()
         self._last_benchmark = None
         self.retry_at = 0
         self.transcript = []
@@ -1442,9 +1447,7 @@ class Studio(QWidget):
         self.save_preference("geometry", self.saveGeometry())
 
     def apply_theme(self, dark):
-        global _DARK
         self.dark = bool(dark)
-        _DARK = self.dark
         ui_theme.set_dark(self.dark)
         self.setProperty("dark", self.dark)
         app = QApplication.instance()
@@ -1611,20 +1614,44 @@ class Studio(QWidget):
     def mark_activity(self):
         self.last_activity_at = time.monotonic()
         self._idle_shutdown_triggered = False
+        self._idle_retry_at = 0.0
+        self._idle_blind_since = None
+
+    def _idle_watch(self):
+        return self.idle_shutdown_min > 0 and self.has_gpu()
+
+    def _note_gpu_reading(self, info):
+        """Anota una lectura valida de uso; es la unica senal del uso externo."""
+        try:
+            value = float(info.get("utilization"))
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(value):
+            return
+        self.gpu_read_at = time.monotonic()
+        if value > 5.0:
+            self.mark_activity()
 
     def _check_idle_shutdown(self, now=None):
         minutes = getattr(self, "idle_shutdown_min", 0)
         if minutes <= 0 or getattr(self, "_idle_shutdown_triggered", False):
             return False
-        if not self.has_gpu() or self.job:
+        if not self.has_gpu() or self.job or not getattr(self, "_state_loaded", True):
             return False
         if "chat" in self.tasks or "benchmark" in self.tasks:
             return False
         if now is None:
             now = time.monotonic()
         last = getattr(self, "last_activity_at", now)
-        if now - last < minutes * 60:
+        if now - last < minutes * 60 or now < self._idle_retry_at:
             return False
+        if self.gpu_read_at is not None and now - self.gpu_read_at <= IDLE_READING_MAX_AGE:
+            self._idle_blind_since = None
+        else:
+            if self._idle_blind_since is None:
+                self._idle_blind_since = now
+            if now - self._idle_blind_since < IDLE_BLIND_GRACE:
+                return False
         self._idle_shutdown_triggered = True
         msg = self.t(
             f"Idle for {minutes} min; releasing GPU automatically.",
@@ -2067,7 +2094,8 @@ class Studio(QWidget):
             self.error(str(data))
             return
         if kind == "recover":
-            st, self.info, online = data
+            st, info, online = data
+            self.info = self._with_known_gpu(info, self.info, st)
             self.client = st.get("client", "T3 Code")
             if self.client not in bridge.CLIENTS:
                 self.client = "T3 Code"
@@ -2146,10 +2174,25 @@ class Studio(QWidget):
             self.pending_restart = Path(data)
             self.restart(self.pending_restart)
 
+    @staticmethod
+    def _with_known_gpu(info, *sources):
+        """Completa un status sin GPU (nvidia-smi fallo) con lo ultimo que se sabia de ella.
+
+        `free_gib` no se hereda: cambia al arrancar o parar el servidor.
+        """
+        if not isinstance(info, dict) or info.get("vram_gib") is not None:
+            return info
+        merged = dict(info)
+        for source in sources:
+            for key in ("gpu_name", "vram_gib", "compute_capability"):
+                if isinstance(source, dict) and not merged.get(key) and source.get(key):
+                    merged[key] = source[key]
+        return merged
+
     def _show_server_down(self, info=None):
         """Fallo recuperable: la VM sigue activa pero el servidor del modelo no corre."""
         if isinstance(info, dict) and info:
-            self.info = info
+            self.info = self._with_known_gpu(info, self.info)
         self.pending = True
         self.server_down_streak = max(self.server_down_streak, STATUS_FAILURE_THRESHOLD)
         if hasattr(self, "server_label"):
@@ -2553,8 +2596,7 @@ class Studio(QWidget):
     def model_page(self):
         self.selected = None
         self.remote = None
-        self.subtitle.setText(f"{self.info['gpu_name']}   ·   {self.available():.1f} GiB " +
-                              self.t("estimated", "estimados"))
+        self.show_gpu_subtitle()
         saved_quant = str(self.prefs.value("quant", "Q4_K_M") or "Q4_K_M")
         if saved_quant not in ("Q4_K_M", "Q6_K"):
             saved_quant = "Q4_K_M"
@@ -2652,17 +2694,25 @@ class Studio(QWidget):
         self.fits_only.toggled.connect(lambda checked: self._on_bool_filter("fits_only", checked))
         self.refresh()
 
+    def vram_known(self):
+        return self.info.get("vram_gib") is not None or self.info.get("free_gib") is not None
+
+    def vram_unknown_text(self):
+        return self.t("VRAM unknown", "VRAM desconocida")
+
+    def show_gpu_subtitle(self):
+        vram = (f"{self.available():.1f} GiB " + self.t("estimated", "estimados")
+                if self.vram_known() else self.vram_unknown_text())
+        self.subtitle.setText(f"{self.info.get('gpu_name') or 'GPU'}   ·   {vram}")
+
     def available(self):
-        return self.info["vram_gib"] if self.info.get("server_running") else self.info.get("free_gib") or 0
+        free = self.info.get("free_gib")
+        # Sin lectura de VRAM libre se estima con la total conocida.
+        return (self.info.get("vram_gib") if self.info.get("server_running") or free is None else free) or 0
 
     def available_ram(self):
         if not isinstance(self.info, dict):
             return 0.0
-        if self.info.get("ram_gib") is not None:
-            try:
-                return max(0.0, float(self.info["ram_gib"]))
-            except (TypeError, ValueError):
-                pass
         try:
             total = float(self.info["ram_total"])
             used = float(self.info.get("ram_used") or 0)
@@ -2678,7 +2728,8 @@ class Studio(QWidget):
         raw = str(self.kv_cache.currentData() or "auto").lower() if hasattr(self, "kv_cache") else "auto"
         if model.format == "gguf" and raw in ("q8_0", "q4_0"):
             return raw
-        if model.format == "safetensors" and raw == "fp8":
+        if model.format == "safetensors" and raw == "fp8" and backends.supports_fp8_kv(
+                self.info.get("gpu_name", ""), self.info.get("compute_capability")):
             return raw
         return "f16"
 
@@ -2769,7 +2820,7 @@ class Studio(QWidget):
         else:
             items = self.remote or list(models.catalog(self.quant.currentText(), self.catalog_path))
             # Perfil sugerido en T4 entre los modelos de 2026 del catalogo.
-            if not self.remote and "T4" in self.info["gpu_name"].split() and self.quant.currentText() == "Q4_K_M":
+            if not self.remote and "T4" in (self.info.get("gpu_name") or "").split() and self.quant.currentText() == "Q4_K_M":
                 items.sort(key=lambda m: m.repo != "unsloth/Qwen3.5-9B-GGUF")
             if not self.remote:
                 # Categorias nuevas del catalogo remoto: clave canonica + opcion filtrable.
@@ -2802,9 +2853,12 @@ class Studio(QWidget):
                     state, reason = "incompatible", "unknown-architecture"
                 if state == "incompatible":
                     ctx = 0
-                if not ctx and self.fits_only.isChecked():
+                unknown = self._fit_unknown(state, reason)
+                if not ctx and self.fits_only.isChecked() and not unknown:
                     continue
-                if state == "incompatible" and reason in ("gpu-architecture", "gpu-unverified",
+                if unknown:
+                    badge = self.vram_unknown_text()
+                elif state == "incompatible" and reason in ("gpu-architecture", "gpu-unverified",
                                                            "unknown-architecture", "backend-unavailable"):
                     badge = self.t("Incompatible with this GPU", "Incompatible con esta GPU")
                 elif not ctx:
@@ -2845,12 +2899,21 @@ class Studio(QWidget):
                 self.choose(*chosen)
             elif first:
                 self.choose(*first)
-            if not any(tile.isEnabled() for tile in self.tiles):
+            if not self.vram_known():
+                self.hint.setText(self.t(
+                    "Could not read the GPU. The list will update when it responds.",
+                    "No se pudo leer la GPU. La lista se actualizará cuando responda."))
+            elif not any(tile.isEnabled() for tile in self.tiles):
                 self.hint.setText(self.t(
                     "No model fits. Try Auto context, a smaller model or another category.",
                     "Ningún modelo cabe. Prueba Auto, un modelo menor u otra categoría.",
                     "Ningún modelo cabe. Proba Auto, un modelo máis pequeno ou outra categoría."))
         self.reflow()
+
+    def _fit_unknown(self, state, reason):
+        """Sin VRAM no se juzga si cabe; si no hay motor o la GPU no sirve, si se sabe."""
+        return not self.vram_known() and not (state == "incompatible" and reason in (
+            "gpu-architecture", "unknown-architecture", "unknown-backend", "backend-unavailable"))
 
     def model_detail_fields(self, model, ctx):
         vision = bool((model.projection or model.vision) and self.vision.isChecked())
@@ -2867,9 +2930,11 @@ class Studio(QWidget):
              self.t("Public", "Público", "Público")),
             (self.t("Weights", "Pesos"), f"{model.size:.2f} GiB"),
             (self.t("Profile context limit", "Límite de contexto del perfil"), f"{model.limit:,} tokens"),
-            (self.t("Available VRAM", "VRAM disponible"), f"{self.available():.1f} GiB"),
+            (self.t("Available VRAM", "VRAM disponible"),
+             f"{self.available():.1f} GiB" if self.vram_known() else self.vram_unknown_text()),
             (self.t("Estimated VRAM", "VRAM estimada"),
              f"{model.memory(ctx, vision, kv_cache=kv):.1f} GiB · {ctx:,} tokens" if ctx else
+             self.vram_unknown_text() if not self.vram_known() else
              self.t("Does not fit or exceeds context", "No cabe o supera el contexto")),
         ]
         fields += [
@@ -2896,6 +2961,8 @@ class Studio(QWidget):
         compat = {"compatible": self.t("Compatible", "Compatible"),
                   "limited": self.t("Compatible with limitations", "Compatible con limitaciones"),
                   "incompatible": self.t("Incompatible with this GPU", "Incompatible con esta GPU")}[state]
+        if self._fit_unknown(state, reason):
+            compat, reason = self.vram_unknown_text(), ""
         fields.append((self.t("Compatibility", "Compatibilidad"),
                        compat + (f" ({self.reason_label(reason)})" if reason else "")))
         if model.files:
@@ -3001,7 +3068,7 @@ class Studio(QWidget):
         top.addStretch()
         l.addLayout(top)
         l.addWidget(label(st.get("tunnel_url", ""), "small", True))
-        self.usage = label(self.info["gpu_name"] if self.info else self.t("GPU", "GPU"), "section", True)
+        self.usage = label((self.info or {}).get("gpu_name") or self.t("GPU", "GPU"), "section", True)
         l.addWidget(self.usage)
         self.gauge = QProgressBar()
         self.gauge.setRange(0, 100)
@@ -3143,6 +3210,7 @@ class Studio(QWidget):
         serial = self.poll_serial
         self.poll_started = time.monotonic()
         page, generation, session = self.page, self.poll_generation, self.session
+        read_status = page in (1, 2) or self._idle_watch()
         def read():
             data = {"generation": generation, "page": page, "poll_serial": serial}
             try:
@@ -3152,7 +3220,7 @@ class Studio(QWidget):
                     data["usage_raw"] = usage.stdout
                 except (OSError, subprocess.SubprocessError, cli.ToolError, ValueError):
                     data["usage_unavailable"] = True
-                if page in (1, 2):
+                if read_status:
                     status_ok = False
                     try:
                         exe = cli.colab_exe()
@@ -3213,8 +3281,11 @@ class Studio(QWidget):
                 self.polling = False
             if not isinstance(data, dict):
                 return
-            if (data.get("generation", self.poll_generation) != self.poll_generation
-                    or data.get("page", self.page) != self.page):
+            same_generation = data.get("generation", self.poll_generation) == self.poll_generation
+            if same_generation and data.get("status_ok") is not False and isinstance(data.get("info"), dict):
+                # Vale en cualquier pagina, aunque se haya cambiado durante el sondeo.
+                self._note_gpu_reading(data["info"])
+            if not same_generation or data.get("page", self.page) != self.page:
                 self.next_poll = 0
                 return
             self.usage_raw = data.get("usage_raw", "")
@@ -3222,11 +3293,18 @@ class Studio(QWidget):
             page = self.page
             info = data.get("info") if isinstance(data.get("info"), dict) else {}
             status_ok = data.get("status_ok")
-            if page in (1, 2) and not self.job:
+            if not self.job:
                 if status_ok:
                     self.status_failures = 0
                     if self.has_gpu() and info:
                         self.update_vm(info)
+                        # Solo si la lista se pinto sin lectura real: repintar en
+                        # cada sondeo podria quitar la seleccion por un fallo puntual.
+                        if (page == 1 and (self.info or {}).get("free_gib") is None
+                                and info.get("vram_gib") and info.get("free_gib") is not None):
+                            self.info = info
+                            self.show_gpu_subtitle()
+                            self.refresh()
                 elif "status_ok" in data:
                     # Solo una ausencia confirmada por `colab sessions` demuestra
                     # que la VM se perdio; un fallo de red/status no la mata.
@@ -3287,12 +3365,6 @@ class Studio(QWidget):
                 self.offline_streak = 0
                 self.run(["reconnect"])
             if status_ok is not False:
-                if info.get("utilization") is not None:
-                    try:
-                        if float(info["utilization"]) > 5.0:
-                            self.mark_activity()
-                    except (TypeError, ValueError):
-                        pass
                 if info.get("temperature") is not None:
                     self.hardware.setText(f"{self.t('Temperature', 'Temperatura')}  {info['temperature']} °C     ·     GPU  {info['utilization']} %")
                 if info.get("vram_gib") and info.get("free_gib") is not None:
@@ -3355,7 +3427,7 @@ class Studio(QWidget):
             if secs >= SESSION_WARNING_SECONDS:
                 text += "    ·    " + self.t("Near Colab session limit", "Cerca del límite de sesión de Colab")
             self.elapsed.setText(text)
-        if self.page in (1, 2) and now >= self.next_poll:
+        if (self.page in (1, 2) or self._idle_watch()) and now >= self.next_poll:
             self.poll()
         self._check_idle_shutdown(now)
         if now >= self.next_catalog_check:
@@ -3758,6 +3830,12 @@ class Studio(QWidget):
             self.starting = False
             self._cancel_requested = False
         clear_job_pid()
+        if job in ("reserve", "up") or (job == "down" and self.cancelled):
+            # Buscar o instalar puede durar mas que el limite: el reposo empieza ahora.
+            self.mark_activity()
+        elif job == "down" and self._idle_shutdown_triggered:
+            self._idle_shutdown_triggered = False
+            self._idle_retry_at = time.monotonic() + IDLE_RETRY_DELAY
         self.searching_gpu = None
         if hasattr(self, "mark_searching_tiles"):
             self.mark_searching_tiles()
