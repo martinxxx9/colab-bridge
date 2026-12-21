@@ -244,7 +244,7 @@ class Tile(QPushButton):
         self.setAccessibleDescription(" · ".join(part for part in (title, detail, badge) if part))
         self.setToolTip(title + "\n" + detail + (("\n" + badge) if badge else ""))
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.height_ = 126 if bars else 104
+        self.height_ = 126 if bars else 124
         self.setFixedHeight(self.height_)
         self.setStyleSheet(f"min-height:{self.height_}px;max-height:{self.height_}px;")
         self.title, self.detail, self.bars, self.badge = title, detail, bars, badge
@@ -284,15 +284,39 @@ class Tile(QPushButton):
         if searching:
             badge_text = self.search_label or "…"
             badge_c = c["tile_checked_border"]
-        for text, y, size, tint, bold in [(self.title, 31, 16, title_c, True),
-                                           (self.detail, 59, 13, detail_c, False),
-                                           (badge_text, 85, 12, badge_c, True)]:
+        if self.bars:
+            for text, y, size, tint, bold in [(self.title, 31, 16, title_c, True),
+                                               (self.detail, 59, 13, detail_c, False),
+                                               (badge_text, 85, 12, badge_c, True)]:
+                font = p.font()
+                font.setPointSizeF(size * 0.75)
+                font.setBold(bold)
+                p.setFont(font)
+                p.setPen(QColor(tint))
+                p.drawText(18, y, p.fontMetrics().elidedText(text, Qt.ElideRight, self.width() - (58 if y == 31 else 34)))
+        else:
             font = p.font()
-            font.setPointSizeF(size * 0.75)
-            font.setBold(bold)
+            font.setPointSizeF(15 * 0.75)
+            font.setBold(True)
             p.setFont(font)
-            p.setPen(QColor(tint))
-            p.drawText(18, y, p.fontMetrics().elidedText(text, Qt.ElideRight, self.width() - (58 if y == 31 else 34)))
+            p.setPen(QColor(title_c))
+            p.drawText(18, 30, p.fontMetrics().elidedText(self.title, Qt.ElideRight, max(20, self.width() - 58)))
+
+            text_w = max(40, self.width() - 36)
+            font.setPointSizeF(12.5 * 0.75)
+            font.setBold(False)
+            p.setFont(font)
+            p.setPen(QColor(detail_c))
+            detail_rect = QRectF(18, 42, text_w, 38)
+            p.drawText(detail_rect, int(Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap), self.detail)
+
+            if badge_text:
+                font.setPointSizeF(12 * 0.75)
+                font.setBold(True)
+                p.setFont(font)
+                p.setPen(QColor(badge_c))
+                badge_rect = QRectF(18, 82, text_w, 34)
+                p.drawText(badge_rect, int(Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap), badge_text)
         if self.bars:
             p.setPen(Qt.NoPen)
             width = (self.width() - 36) / 12
