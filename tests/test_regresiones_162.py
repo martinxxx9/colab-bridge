@@ -423,7 +423,8 @@ class AccesosDirectosTests(unittest.TestCase):
             for link, exe in targets.items()))
         broken = tmp / "roto.lnk"
         broken.write_bytes(b"no es un acceso directo")
-        updated = bridge.update_shortcuts(new, links=[broken, *targets])
+        with mock.patch.object(Path, "is_file", side_effect=PermissionError):
+            updated = bridge.update_shortcuts(new, links=[broken, *targets])
         self.assertEqual((updated, bridge.LAST_SHORTCUT_ERROR), (2, ""))
         found = self.shell("".join(
             f"$w.CreateShortcut({bridge._ps_quote(link)}).TargetPath; " for link in targets))

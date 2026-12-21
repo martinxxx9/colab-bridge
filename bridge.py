@@ -1050,9 +1050,9 @@ def update_shortcuts(executable, links=None, root=None):
         links = _shortcut_candidates(desktop, start)
     existing = []
     for link in links:
-        link = Path(link)
-        if link.is_file():
-            existing.append(link)
+        # Path.is_file lanza PermissionError si no se pueden leer los atributos.
+        if os.path.isfile(link):
+            existing.append(Path(link))
     if not existing:
         return 0
     if root is None:
