@@ -23,7 +23,6 @@ import argparse
 import base64
 import codecs
 import contextlib
-import datetime
 import http.client
 import json
 import math
@@ -634,7 +633,7 @@ def _ps_starttime(pid):
     return value or None
 
 
-from win32_proc import (
+from win32_proc import (  # noqa: F401
     _WIN32_PROCESS_QUERY_LIMITED_INFORMATION,
     _WIN32_STILL_ACTIVE,
     _WIN32_ERROR_ACCESS_DENIED,

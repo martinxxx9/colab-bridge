@@ -15,11 +15,11 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile, QProcess
-from PySide6.QtGui import (QColor, QDesktopServices, QPainter, QPen, QPolygonF, QTextCursor, QIcon,
-                           QImage, QPixmap, QTextCharFormat, QActionGroup, QAccessible, QAccessibleEvent)
+from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPoint, QLockFile, QProcess
+from PySide6.QtGui import (QColor, QDesktopServices, QTextCursor, QIcon,
+                           QPixmap, QTextCharFormat, QActionGroup, QAccessible, QAccessibleEvent)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFrame, QGridLayout,
-    QVBoxLayout, QHBoxLayout, QComboBox, QCheckBox, QLineEdit, QPlainTextEdit, QTextEdit, QProgressBar,
+    QVBoxLayout, QHBoxLayout, QCheckBox, QLineEdit, QPlainTextEdit, QTextEdit, QProgressBar,
     QScrollArea, QMessageBox, QFileDialog, QSizePolicy, QDialog, QTextBrowser, QMenu, QWidgetAction)
 import colab_t3 as cli
 import models
@@ -28,7 +28,7 @@ import galician
 import backends
 import ui_theme
 import ui_widgets
-from ui_theme import (
+from ui_theme import (  # noqa: F401
     PALETTES,
     _DARK,
     _QSS,
@@ -38,7 +38,7 @@ from ui_theme import (
     colors,
     reduce_motion_enabled,
 )
-from ui_widgets import (
+from ui_widgets import (  # noqa: F401
     WAIT_OPTIONS,
     ActivityBar,
     Chip,
@@ -378,9 +378,9 @@ def catalog_head_check(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
     checks = []
     def split_files(value):
         return [part.strip() for part in str(value or "").split(",") if part.strip()]
-    for row in rows if isinstance(rows, list) else []:
+    for entry in rows if isinstance(rows, list) else []:
         try:
-            _name, repo, _kind, _q4, _q6, _kv, _limit, *extras = row
+            _name, repo, _kind, _q4, _q6, _kv, _limit, *extras = entry
             projection = extras[0] if extras and extras[0] else ""
             model_file = (extras[1] if len(extras) > 1 and extras[1]
                           else repo.split("/")[1].removesuffix("-GGUF") + "-Q4_K_M.gguf")

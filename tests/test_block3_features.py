@@ -7,7 +7,7 @@ import time
 import types
 import unittest
 from importlib.util import find_spec
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import bridge
 import colab_t3 as cli
