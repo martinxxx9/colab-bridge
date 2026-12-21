@@ -3716,6 +3716,9 @@ class Studio(QWidget):
             self.recovery_superseded = True
             self._recheck_at = 0.0
             self._late_assignment = False
+            # Una consulta lanzada antes de este trabajo ya no dice como queda la VM.
+            self._expire_task("probe")
+            self._probe_reason = ""
         if self.job in ("reserve", "up"):
             # Queda guardado antes de lanzar el CLI: si la UI muere, se comprueba al abrir.
             self.save_preference("reserved", True)

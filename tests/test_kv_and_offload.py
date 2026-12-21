@@ -130,6 +130,7 @@ class ModelArgsAndOffloadTests(unittest.TestCase):
         for kv in ("f16", "q8_0"):
             st_args = st.args(8192, False, kv_cache=kv)
             self.assertEqual(st_args[st_args.index("--kv-cache") + 1], "auto")
+            self.assertIn("--no-cpu-offload", st_args)
         fp8_args = st.args(8192, False, kv_cache="fp8")
         self.assertEqual(fp8_args[fp8_args.index("--kv-cache") + 1], "fp8")
 

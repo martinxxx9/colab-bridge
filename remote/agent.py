@@ -4271,19 +4271,19 @@ def _wait_port_free(port, timeout=5.0):
     return True
 
 
-def _completed_model_gib(folder, files, sizes):
-    """GiB de los archivos esperados que ya estan completos en disco."""
+def _completed_model_files(folder, files, sizes):
+    """{archivo: bytes} de los archivos esperados que ya estan completos en disco."""
     sizes = sizes if isinstance(sizes, list) and len(sizes) == len(files) else []
-    total = 0
+    done = {}
     for index, name in enumerate(files):
         try:
             size = (Path(folder) / name).stat().st_size
         except OSError:
             continue
         # Un archivo de otro tamano se vuelve a bajar entero junto al viejo.
-        if not sizes or size == sizes[index]:
-            total += size
-    return total / 1024**3
+        if size > 0 and (not sizes or size == sizes[index]):
+            done[name] = size
+    return done
 
 
 def _check_model_disk_space(params, cfg, backend, safetensors):
@@ -4297,18 +4297,18 @@ def _check_model_disk_space(params, cfg, backend, safetensors):
     if safetensors:
         model_cached = safetensors_cached(folder, disk_files, model_sizes, model_hashes)
         download = float(params.get("download_gib") or params.get("size_gib") or 0)
-        download = max(0.0, download - _completed_model_gib(folder, disk_files, model_sizes))
+        done = _completed_model_files(folder, disk_files, model_sizes)
+        download = max(0.0, download - sum(done.values()) / 1024**3)
         # Motor vLLM/fork: instalacion pesada (CUDA 13) solo la primera vez.
         motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
         needed = motor_space + (2.0 if model_cached else download + 2.0)
     else:
-        model_cached = all((folder / f).is_file()
-                           and (folder / f).stat().st_size > 0 for f in disk_files)
         download = float(params.get("download_gib") or params.get("size_gib") or 34)
         weights = gguf_files_for(cfg)
-        done = _completed_model_gib(folder, weights, model_sizes)
-        done += _completed_model_gib(folder, [f for f in disk_files if f not in weights], [])
-        download = max(0.0, download - done)
+        done = _completed_model_files(folder, weights, model_sizes)
+        done.update(_completed_model_files(folder, [f for f in disk_files if f not in weights], []))
+        model_cached = all(f in done for f in disk_files)
+        download = max(0.0, download - sum(done.values()) / 1024**3)
         needed = 8.0 if model_cached else download + 8.0
     if free / 1024**3 < needed:
         raise RuntimeError(

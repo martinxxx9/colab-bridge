@@ -143,6 +143,20 @@ class ReservaSinConfirmarTests(StudioCase):
         w.job = None
 
 
+    def test_new_job_discards_a_probe_already_running(self):
+        w = self.window()
+        w.save_preference("reserved", True)
+        w.tasks.add("probe")
+        generation = w.task_generations["probe"] = 7
+        with mock.patch.object(studio.threading, "Thread"):
+            w.run(["reserve"])
+        self.failed(w, "reserve")
+        w._task_completed("probe", generation, {})
+        self.assertTrue(self.reserved(w))
+        self.assertFalse(w.alert.isHidden())
+        self.assertNotIn("probe", w.tasks)
+
+
 class ReintentoUiTests(StudioCase):
     def test_server_down_retry_keeps_session_options(self):
         w = self.window()
@@ -316,6 +330,10 @@ class CacheRemotaTests(unittest.TestCase):
             # Un shard de otro tamano se descarga entero otra vez.
             with self.assertRaises(RuntimeError):
                 self.disk(30, files, [21 * GIB, 20 * GIB], 40)
+            # Estar todos presentes no basta si uno esta truncado.
+            with self.assertRaises(RuntimeError):
+                self.disk(20, files[:1], [40 * GIB], 40)
+            self.assertTrue(self.disk(9, files[:1], [20 * GIB], 20))
 
     def test_only_abandoned_temporaries_are_removed(self):
         cache = self.folder / ".cache" / "huggingface" / "download"

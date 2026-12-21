@@ -531,6 +531,7 @@ class Model:
                  "--context-limit", str(self.limit),
                  "--download-gib", str(self.download_gib or self.size),
                  *sampling, *reasoning,
+                 "--no-cpu-offload",
                  "--vision" if vision and self.vision else "--no-vision", "--no-mmproj"]
         if self.file_sizes:
             extra += ["--model-sizes", ",".join(str(int(n)) for n in self.file_sizes)]
