@@ -305,4 +305,6 @@ TEXT = {
     'prefill': 'prefill',
     'Modelo gated: define HF_TOKEN o guárdalo en Opciones → Token de Hugging Face…': 'Modelo gated: define HF_TOKEN ou gárdao en Opcións → Token de Hugging Face…',
     'Modelo gated (token HF configurado)': 'Modelo gated (token HF configurado)',
+    'Solo se envía a GPUs compatibles (A100, T4). Se omite en G4/H100/L4 y vuelve a RAM estándar si no hay cupo.': 'Só se envía a GPUs compatibles (A100, T4). Omítese en G4/H100/L4 e volve a RAM estándar se non hai cupo.',
+    'Respaldo GPU si no hay stock': 'Respaldo GPU se non hai stock',
 }

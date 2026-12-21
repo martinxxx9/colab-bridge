@@ -836,6 +836,7 @@ class Studio(QWidget):
         saved_wait = str(self.prefs.value("wait", "3h") or "3h")
         self.last_wait = saved_wait if saved_wait in WAIT_OPTIONS else "3h"
         self.last_ram = pref_bool(self.prefs, "ram", False)
+        self.last_fallback = pref_bool(self.prefs, "gpu_fallback", True)
         self.use_drive = pref_bool(self.prefs, "drive", False)
         self.install_auto = pref_bool(self.prefs, "automatic", False)
         self.page, self.tiles = 0, []
@@ -1466,6 +1467,8 @@ class Studio(QWidget):
                                    (self.t("Release GPU on close", "Liberar GPU al cerrar"), "auto_down", False),
                                    (self.t("Notify when GPU is found", "Avisar al encontrar GPU",
                                            "Avisar ao atopar GPU"), "notify_gpu", True),
+                                   (self.t("GPU fallback if unavailable", "Respaldo GPU si no hay stock",
+                                           "Respaldo GPU se non hai stock"), "gpu_fallback", True),
                                    (self.t("Reconnect SSH", "Reconectar SSH"), "reconnect", True),
                                    (self.t("Check for updates on launch", "Buscar versiones al abrir"), "updates", True),
                                    (self.t("Refresh catalog on launch", "Actualizar catálogo al abrir"), "catalog", True)]:
@@ -2458,6 +2461,10 @@ class Studio(QWidget):
         self.ram = QCheckBox(self.t("Extended RAM", "RAM ampliada"))
         self.ram.setChecked(bool(getattr(self, "last_ram", False)))
         self.ram.setEnabled(True)
+        self.ram.setToolTip(self.t(
+            "Only sent to GPUs that support it (A100, T4). Omitted on G4/H100/L4; falls back to standard RAM if unavailable.",
+            "Solo se envía a GPUs compatibles (A100, T4). Se omite en G4/H100/L4 y vuelve a RAM estándar si no hay cupo.",
+            "Só se envía a GPUs compatibles (A100, T4). Omítese en G4/H100/L4 e volve a RAM estándar se non hai cupo."))
         self.ram.toggled.connect(lambda checked: self._persist_bool("last_ram", "ram", checked))
         wr = QHBoxLayout()
         wr.setSpacing(12)
@@ -3371,6 +3378,7 @@ class Studio(QWidget):
                                   "Activa Cliente OpenSSH en las características opcionales de Windows antes de reservar."))
                 return
             self.last_wait, self.last_ram = self.wait.currentText(), self.ram.isChecked()
+            self.last_fallback = pref_bool(self.prefs, "gpu_fallback", True)
             self.install_auto = self.automatic.isChecked()
             self.choose_client(self.destination.currentText())
             self.use_drive = self.drive.isChecked()
@@ -3382,9 +3390,11 @@ class Studio(QWidget):
             self.save_preference("gpu", GPU_OPTIONS[self.gpu][3])
             self.save_preference("wait", self.last_wait)
             self.save_preference("ram", self.last_ram)
+            self.save_preference("gpu_fallback", self.last_fallback)
             self.set_reserved(True)
             self.run(["reserve", "--gpu", GPU_OPTIONS[self.gpu][3], "--max-wait", self.last_wait,
-                      *(["--high-mem"] if self.last_ram else [])])
+                      *(["--high-mem"] if self.last_ram else []),
+                      *(["--fallback"] if self.last_fallback else [])])
         elif self.page == 1 and self.selected:
             m, ctx = self.selected
             requested = 0 if not self.context.currentIndex() else int(self.context.currentText())

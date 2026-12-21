@@ -100,6 +100,61 @@ class Logic(unittest.TestCase):
             self.assertEqual([call.args[0] for call in time_mock.sleep.call_args_list], [75, 120])
             self.assertEqual([call.args[0] for call in secrets_mock.randbelow.call_args_list], [31, 61])
 
+    def test_portable_skips_high_mem_on_single_shape_gpus(self):
+        cmds = []
+        def fake_run(cmd, **_kw):
+            cmds.append(list(cmd))
+            return (0, "ok") if "G4" in cmd else (1, "HTTP 503")
+        with patch.object(cli, "emit"), \
+             patch.object(cli, "colab_exe", return_value=Path("colab.exe")), \
+             patch.object(cli, "colab_command", side_effect=lambda exe, *a: [str(exe), *a]), \
+             patch.object(cli, "run_stream", side_effect=fake_run), \
+             patch.object(cli, "time") as time_mock:
+            time_mock.monotonic.return_value = 0
+            self.assertEqual(cli.portable_grab("test", "H100,G4", 60, "3h", True), "G4")
+            self.assertEqual(len(cmds), 2)
+            for cmd in cmds:
+                self.assertNotIn("--high-mem", cmd)
+
+    def test_portable_high_mem_falls_back_to_standard_on_400_and_503(self):
+        cmds = []
+        def fake_run(cmd, **_kw):
+            cmds.append(list(cmd))
+            if "--high-mem" in cmd:
+                return (1, "HTTP 400 Backend rejected accelerator")
+            return (0, "ok")
+        with patch.object(cli, "emit"), \
+             patch.object(cli, "colab_exe", return_value=Path("colab.exe")), \
+             patch.object(cli, "colab_command", side_effect=lambda exe, *a: [str(exe), *a]), \
+             patch.object(cli, "run_stream", side_effect=fake_run), \
+             patch.object(cli, "time") as time_mock:
+            time_mock.monotonic.return_value = 0
+            self.assertEqual(cli.portable_grab("test", "A100", 60, "3h", True), "A100")
+            self.assertEqual(len(cmds), 2)
+            self.assertIn("--high-mem", cmds[0])
+            self.assertNotIn("--high-mem", cmds[1])
+
+    def test_portable_backoff_capped_at_max_grab_backoff(self):
+        with patch.object(cli, "emit"), \
+             patch.object(cli, "colab_exe", return_value=Path("colab.exe")), \
+             patch.object(cli, "colab_command", return_value=["colab"]), \
+             patch.object(cli, "run_stream", side_effect=[
+                 (1, "HTTP 503"), (1, "HTTP 503"), (1, "HTTP 503"), (0, "ok")]), \
+             patch.object(cli, "secrets") as secrets_mock, patch.object(cli, "time") as time_mock:
+            time_mock.monotonic.side_effect = [0, 0, 100, 200, 400, 500, 700]
+            secrets_mock.randbelow.return_value = 0
+            self.assertEqual(cli.portable_grab("test", "A100", 60, "3h", False), "A100")
+            self.assertEqual([call.args[0] for call in time_mock.sleep.call_args_list], [60, 120, 120])
+
+    def test_expand_gpu_fallback_and_failure_detail(self):
+        self.assertEqual(cli.expand_gpu_fallback("G4"), "G4,A100,H100")
+        self.assertEqual(cli.expand_gpu_fallback("H100"), "H100,A100,G4")
+        self.assertEqual(cli.expand_gpu_fallback("A100"), "A100,H100,G4")
+        self.assertEqual(cli.expand_gpu_fallback("L4"), "L4,T4")
+        self.assertEqual(cli.expand_gpu_fallback("T4"), "T4")
+        self.assertEqual(cli._gpu_failure_detail("HTTP 503 Service Unavailable", used_high_mem=True), "HTTP 503, --high-mem")
+        self.assertEqual(cli._gpu_failure_detail("Backend rejected accelerator 'G4'"), "HTTP 400")
+
     def test_fit(self):
         q = next(models.catalog("Q4_K_M"))
         # Presupuesto real 0.92: en 39 GiB caben 8192 con vision u 16384 sin ella.
