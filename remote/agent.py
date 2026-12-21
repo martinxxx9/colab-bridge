@@ -72,6 +72,20 @@ CONTEXT_OPTIONS = (1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4
 KNOWN_SECRETS: set[str] = set()
 
 # --- Multimotor (espejo de backends.py; test de paridad) ---------------------
+KV_CACHE_FACTORS = {
+    "auto": 1.0,
+    "f16": 1.0,
+    "q8_0": 0.52,
+    "fp8": 0.52,
+    "q4_0": 0.28,
+}
+VALID_KV_CACHE = frozenset(KV_CACHE_FACTORS)
+
+
+def kv_cache_factor(kv_cache="f16"):
+    return KV_CACHE_FACTORS.get(str(kv_cache or "f16").strip().lower(), 1.0)
+
+
 MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
 MISTRAL_FORK_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
 # vLLM 0.35.0: ultima version de PyPI que declara torch==2.14.0 y
@@ -1862,6 +1876,11 @@ def detect_gpu(timeout=30):
 
 
 def parse_compute_capability(value, gpu_name=""):
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        try:
+            return int(value[0]), int(value[1])
+        except (TypeError, ValueError):
+            return None
     text = str(value or "").strip().lower().removeprefix("sm")
     if "." in text:
         major, _, minor = text.partition(".")
@@ -1877,7 +1896,7 @@ def parse_compute_capability(value, gpu_name=""):
 
 
 def estimate_memory_gib(size_gib, kv_kib, context, backend="llamacpp", projection_gib=0.0,
-                        kv_full_kib=0, kv_sliding_kib=0, kv_window=0):
+                        kv_full_kib=0, kv_sliding_kib=0, kv_window=0, kv_cache="f16"):
     size = float(size_gib or 0)
     overhead = (max(2.4, size * .12) if backend == "llamacpp" else
                 max(4.0, size * .07) if backend == "vllm-mistral-fork" else
@@ -1891,7 +1910,31 @@ def estimate_memory_gib(size_gib, kv_kib, context, backend="llamacpp", projectio
         kv = kv_total_kib / 1048576
     else:
         kv = ctx * max(0, float(kv_kib or 0)) / 1048576
+    kv *= kv_cache_factor(kv_cache)
     return size + overhead + kv + max(0.0, float(projection_gib or 0))
+
+
+def available_ram_gib():
+    """Lee MemAvailable de /proc/meminfo en GiB (0.0 si no esta disponible)."""
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                kib = int(line.split()[1])
+                return max(0.0, kib / 1048576.0)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def estimate_n_cpu_moe(needed_gib, free_vram_gib, size_gib, block_count=0):
+    """Estima --n-cpu-moe conservador a partir del exceso sobre la VRAM libre."""
+    overflow = float(needed_gib or 0) - float(free_vram_gib or 0) * MEMORY_UTILIZATION
+    if overflow <= 0:
+        return 0
+    size = max(float(size_gib or 0), 0.1)
+    fraction = min(1.0, max(0.0, overflow / size))
+    layers = int(block_count) if block_count and int(block_count) > 0 else 48
+    return max(1, min(layers, math.ceil(fraction * layers * 1.1)))
 
 
 def _estimate_for_params(params, context, backend=None, projection=None):
@@ -1902,7 +1945,7 @@ def _estimate_for_params(params, context, backend=None, projection=None):
     return estimate_memory_gib(
         params.get("size_gib"), _known_kv_kib(params), context, backend, projection,
         params.get("kv_full_kib") or 0, params.get("kv_sliding_kib") or 0,
-        params.get("kv_window") or 0)
+        params.get("kv_window") or 0, kv_cache=params.get("kv_cache") or "f16")
 
 
 def _known_kv_kib(params):
@@ -2014,6 +2057,10 @@ def resolve_context(params, gpu):
     if size_gib > 0 and vram_mib > 0:
         # GGUF con la misma reserva 0.92 que el motor: peso + runtime + KV + mmproj.
         budget = vram_mib / 1024 * MEMORY_UTILIZATION
+        if params.get("cpu_offload"):
+            ram_avail = available_ram_gib()
+            if ram_avail > 0:
+                budget += ram_avail * 0.75
         options = ([requested] + [n for n in CONTEXT_OPTIONS if n < requested]
                    if requested > 0 else list(CONTEXT_OPTIONS))
         floor = _estimate_for_params(params, 4096, "llamacpp", projection)
@@ -3205,7 +3252,8 @@ def _sampling_values(values):
 
 def serve_command(backend, model, alias, port, api_key, context, *,
                   output=None, architecture="", model_type="", repo="",
-                  reasoning_parser="", sampling=None):
+                  reasoning_parser="", sampling=None, kv_cache="auto",
+                  compute_capability=None):
     """Servidor OpenAI-compatible. Sin trust_remote_code en ningun caso.
 
     La API key no va en argv: vLLM la lee de VLLM_API_KEY en el entorno.
@@ -3220,6 +3268,17 @@ def serve_command(backend, model, alias, port, api_key, context, *,
             "--served-model-name", alias,
             "--gpu-memory-utilization", str(MEMORY_UTILIZATION),
             "--max-model-len", str(int(context))]
+    kv = str(kv_cache or "auto").strip().lower()
+    if kv == "fp8":
+        if compute_capability in (None, ""):
+            base += ["--kv-cache-dtype", "fp8"]
+        else:
+            cc = parse_compute_capability(compute_capability)
+            if cc is not None and cc >= (8, 9):
+                base += ["--kv-cache-dtype", "fp8"]
+            else:
+                log(f"Aviso: KV cache fp8 requiere GPU CC >= 8.9 "
+                    f"(detectada {compute_capability}); se usa auto.")
     if backend == "vllm-mistral-fork":
         # El fork fijado no se ha probado en VM con --override-generation-config:
         # no se arriesga el arranque de NemoChonk. El sampling va en options de
@@ -3260,7 +3319,8 @@ def serve_command(backend, model, alias, port, api_key, context, *,
 # ---------------------------------------------------------------------------
 
 def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias,
-                 *, output=None, sampling=None, reasoning=False, api_key_file=None):
+                 *, output=None, sampling=None, reasoning=False, api_key_file=None,
+                 kv_cache="auto", cpu_offload=False, n_cpu_moe=0):
     if not 1 <= int(port) <= 65535:
         raise RuntimeError(f"Puerto fuera de rango (1-65535): {port}.")
     if int(context) <= 0:
@@ -3293,6 +3353,11 @@ def gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias
         "--top-k", str(int(top_k)),
         "--min-p", f"{min_p:g}",
     ]
+    kv = str(kv_cache or "auto").strip().lower()
+    if kv in ("q8_0", "q4_0"):
+        extra += ["-ctk", kv, "-ctv", kv, "-fa", "on"]
+    if int(n_cpu_moe or 0) > 0:
+        extra += ["--n-cpu-moe", str(int(n_cpu_moe))]
     if output and int(output) > 0:
         extra += ["-n", str(int(output))]
     if reasoning:
@@ -3344,6 +3409,11 @@ def expected_config(params, context):
         value = params.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             cfg[key] = kind(value)
+    kv_cache = str(params.get("kv_cache") or "auto").strip().lower()
+    if kv_cache not in ("auto", "f16"):
+        cfg["kv_cache"] = kv_cache
+    if params.get("cpu_offload"):
+        cfg["cpu_offload"] = True
     return cfg
 
 
@@ -3534,6 +3604,14 @@ def validate_bootstrap_params(params):
     for key in ("kv_kib", "kv_full_kib", "kv_sliding_kib"):
         _strict_int_param(params, key, low=0, high=65536)
     _strict_int_param(params, "kv_window", low=0, high=MAX_CONTEXT_TOKENS)
+    raw_kv_cache = params.get("kv_cache")
+    if raw_kv_cache not in (None, ""):
+        if not isinstance(raw_kv_cache, str) or raw_kv_cache.strip().lower() not in VALID_KV_CACHE:
+            raise RuntimeError(f"kv_cache no valido: {raw_kv_cache!r}.")
+        params["kv_cache"] = raw_kv_cache.strip().lower()
+    raw_offload = params.get("cpu_offload")
+    if raw_offload is not None and not isinstance(raw_offload, bool):
+        raise RuntimeError("cpu_offload no valido.")
     _sampling_values(params)
     if fmt == "safetensors":
         validate_model_files(params.get("model_files") or [])
@@ -4356,12 +4434,15 @@ def action_bootstrap(params):
                                         verified=model_cached, cache_checked=True)
         tag_dir, env = WORK, engine_env()
         env["VLLM_API_KEY"] = api_key
+        cc = parse_compute_capability(gpu.get("compute_capability"), gpu.get("name"))
         cmd = serve_command(backend, model_path, alias, port, api_key, context,
                             output=output, architecture=cfg.get("architecture", ""),
                             model_type=str(cfg.get("model_type", "")),
                             repo=str(params.get("repo") or ""),
                             reasoning_parser=str(params.get("reasoning_parser") or ""),
-                            sampling=sampling)
+                            sampling=sampling,
+                            kv_cache=str(params.get("kv_cache") or "auto"),
+                            compute_capability=cc if cc is not None else "unknown")
         start_label = "Iniciando vLLM..."
     else:
         server, tag_dir, env = ensure_llama(cfg["llama_tag"])
@@ -4382,10 +4463,29 @@ def action_bootstrap(params):
         mmproj_path = ensure_model(params["repo"], cfg["mmproj_file"]) if cfg["mmproj_file"] else None
         context, output, cfg = apply_gguf_limit(
             dict(params, api_key=api_key), context, output, cfg, model_path=model_path)
+        cpu_offload = bool(params.get("cpu_offload"))
+        n_cpu_moe = 0
+        if cpu_offload:
+            free_vram_gib = (int(gpu.get("vram_free_mib") or gpu.get("vram_mib") or 0)) / 1024.0
+            needed_gib = _estimate_for_params(params, context, "llamacpp")
+            overflow = needed_gib - free_vram_gib * MEMORY_UTILIZATION
+            if overflow > 0:
+                ram_avail = available_ram_gib()
+                if ram_avail > 0 and overflow > ram_avail * 0.85:
+                    raise RuntimeError(
+                        f"RAM insuficiente para offload CPU/RAM: se necesitan ~{overflow:.1f} GiB "
+                        f"libres y solo hay {ram_avail:.1f} GiB disponibles.")
+                n_cpu_moe = estimate_n_cpu_moe(
+                    needed_gib, free_vram_gib, params.get("size_gib") or 0)
+                log(f"Offload CPU/RAM automatico: --n-cpu-moe {n_cpu_moe} "
+                    f"(exceso estimado ~{overflow:.1f} GiB, RAM libre {ram_avail:.1f} GiB).")
         cmd = gguf_command(server, model_paths, mmproj_path, context, port, api_key, alias,
                            output=output, sampling=sampling,
                            reasoning=bool(params.get("reasoning")),
-                           api_key_file=_api_key_file())
+                           api_key_file=_api_key_file(),
+                           kv_cache=str(params.get("kv_cache") or "auto"),
+                           cpu_offload=cpu_offload,
+                           n_cpu_moe=n_cpu_moe)
         start_label = "Iniciando llama-server..."
 
     # La clave tambien queda en .api-key (0600) para vLLM: permite verificar

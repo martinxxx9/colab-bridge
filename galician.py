@@ -279,4 +279,6 @@ TEXT = {
     '   ·   Gated (token HF)': '   ·   Gated (token HF)',
     'Modelo gated: define HF_TOKEN antes de instalar': 'Modelo gated: define HF_TOKEN antes de instalar',
     'Modelo gated: define HF_TOKEN en el entorno antes de instalar.': 'Modelo gated: define HF_TOKEN no contorno antes de instalar.',
+    'Caché KV': 'Caché KV',
+    '   ·   Offload CPU/RAM': '   ·   Offload CPU/RAM',
 }

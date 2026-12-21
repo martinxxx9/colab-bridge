@@ -280,6 +280,7 @@ REASON_TEXT = {
     "gpu-unverified": ("Unverified GPU architecture", "Arquitectura de GPU sin verificar", "Arquitectura de GPU sen verificar"),
     "vram": ("Not enough VRAM", "VRAM insuficiente", "VRAM insuficiente"),
     "reduce-context": ("Reduce the context", "Reduce el contexto", "Reduce o contexto"),
+    "cpu-offload": ("Uses CPU/RAM offload", "Usa offload a CPU/RAM", "Usa offload a CPU/RAM"),
     "tight-vram": ("Tight VRAM", "VRAM ajustada", "VRAM axustada"),
     "unknown-format": ("Unknown format", "Formato desconocido", "Formato descoñecido"),
 }
@@ -1516,6 +1517,7 @@ class Studio(QWidget):
                 selected = (getattr(previous, "repo", ""), getattr(previous, "file", ""), context)
             snapshot.update(query=self.query.text(), remote=self.remote,
                             quant=self.quant.currentText(), context=self.context.currentText(),
+                            kv_cache=self.kv_cache.currentData(),
                             backend=self.backend.currentData(), category=self.category.currentData(),
                             vision=self.vision.isChecked(), fits_only=self.fits_only.isChecked(),
                             selected=selected)
@@ -1527,7 +1529,7 @@ class Studio(QWidget):
         for name in ("action", "cancel", "restart_update", "back", "login", "release",
                      "help_btn", "details", "options", "copy_log_btn", "clear_log_btn",
                      "auth", "send_btn", "google_link", "log", "wait", "ram", "drive",
-                     "automatic", "destination", "quant", "context", "category", "backend",
+                     "automatic", "destination", "quant", "context", "kv_cache", "category", "backend",
                      "vision", "fits_only", "query", "alert_copy"):
             if getattr(self, name, None) is widget:
                 return (name, 0)
@@ -1563,13 +1565,16 @@ class Studio(QWidget):
             self.install_auto = bool(snapshot.get("automatic"))
             self.last_ram = bool(snapshot.get("ram"))
         elif self.page == 1 and hasattr(self, "query"):
-            widgets = [self.quant, self.context, self.category, self.backend, self.vision, self.fits_only]
+            widgets = [self.quant, self.context, self.kv_cache, self.category, self.backend, self.vision, self.fits_only]
             for widget in widgets:
                 widget.blockSignals(True)
             try:
                 category = snapshot.get("category") or "All"
                 self.quant.setCurrentText(snapshot.get("quant") or "Q4_K_M")
                 self.context.setCurrentText(snapshot.get("context") or "Auto")
+                kv_index = self.kv_cache.findData(snapshot.get("kv_cache") or "auto")
+                if kv_index >= 0:
+                    self.kv_cache.setCurrentIndex(kv_index)
                 backend_index = self.backend.findData(snapshot.get("backend"))
                 if backend_index >= 0:
                     self.backend.setCurrentIndex(backend_index)
@@ -2705,6 +2710,16 @@ class Studio(QWidget):
             saved_context = "Auto"
         self.context = Select(context_options, self.t("Context", "Contexto"))
         self.context.setCurrentText(saved_context)
+        self.kv_cache = Select()
+        self.kv_cache.add_option("Auto / F16", "auto")
+        self.kv_cache.add_option("Q8_0 (2× ctx)", "q8_0")
+        self.kv_cache.add_option("Q4_0 (3.5× ctx)", "q4_0")
+        self.kv_cache.add_option("FP8 (2× ctx)", "fp8")
+        saved_kv = str(self.prefs.value("kv_cache", "auto") or "auto").lower()
+        kv_index = self.kv_cache.findData(saved_kv)
+        if kv_index >= 0:
+            self.kv_cache.setCurrentIndex(kv_index)
+        self.kv_cache.setAccessibleName(self.t("KV cache", "Caché KV"))
         self.backend = Select()
         self.backend.add_option(self.t("Engine: Automatic", "Motor: Automático"), "auto")
         for motor in backends.BACKENDS.values():
@@ -2747,6 +2762,11 @@ class Studio(QWidget):
             filters.addWidget(caption, 2, column)
             filters.addWidget(field, 3, column, Qt.AlignLeft)
         filters.addWidget(self.fits_only, 3, 2)
+        kv_caption = label(self.t("KV cache", "Caché KV"), "section")
+        kv_caption.setBuddy(self.kv_cache)
+        self.filter_labels.append((kv_caption, self.kv_cache))
+        filters.addWidget(kv_caption, 4, 0)
+        filters.addWidget(self.kv_cache, 5, 0)
         filters.setColumnStretch(0, 1)
         filters.setColumnStretch(1, 1)
         filters.setColumnStretch(2, 0)
@@ -2774,6 +2794,7 @@ class Studio(QWidget):
         self.box.addLayout(self.grid)
         self.quant.currentIndexChanged.connect(lambda _=0: self._on_filter_change("quant", self.quant.currentText()))
         self.context.currentIndexChanged.connect(lambda _=0: self._on_filter_change("context", self.context.currentText()))
+        self.kv_cache.currentIndexChanged.connect(lambda _=0: self._on_filter_change("kv_cache", self.kv_cache.currentData()))
         self.category.currentIndexChanged.connect(self.refresh)
         self.backend.currentIndexChanged.connect(lambda _=0: self._on_filter_change("backend", self.backend.currentData()))
         self.vision.toggled.connect(lambda checked: self._on_bool_filter("vision", checked))
@@ -2782,6 +2803,33 @@ class Studio(QWidget):
 
     def available(self):
         return self.info["vram_gib"] if self.info.get("server_running") else self.info.get("free_gib") or 0
+
+    def available_ram(self):
+        if not isinstance(self.info, dict):
+            return 0.0
+        if self.info.get("ram_gib") is not None:
+            try:
+                return max(0.0, float(self.info["ram_gib"]))
+            except (TypeError, ValueError):
+                pass
+        try:
+            total = float(self.info["ram_total"])
+            used = float(self.info.get("ram_used") or 0)
+            if total > 0:
+                if self.info.get("server_running"):
+                    return max(0.0, total / 2**30)
+                return max(0.0, (total - used) / 2**30)
+        except (KeyError, TypeError, ValueError):
+            pass
+        return 0.0
+
+    def _effective_kv_cache(self, model):
+        raw = str(self.kv_cache.currentData() or "auto").lower() if hasattr(self, "kv_cache") else "auto"
+        if model.format == "gguf" and raw in ("q8_0", "q4_0"):
+            return raw
+        if model.format == "safetensors" and raw == "fp8":
+            return raw
+        return "f16"
 
     def reset(self):
         self.serial += 1
@@ -2891,11 +2939,14 @@ class Studio(QWidget):
                 if chosen_backend != "auto" and m.backend != chosen_backend:
                     continue
                 requested = 0 if not self.context.currentIndex() else int(self.context.currentText())
-                ctx = m.context(self.available(), self.vision.isChecked(), requested)
+                kv = self._effective_kv_cache(m)
+                ram = self.available_ram()
+                ctx = m.context(self.available(), self.vision.isChecked(), requested,
+                                kv_cache=kv, ram_gib=ram)
                 state, reason = m.compatibility(
                     self.info.get("gpu_name", ""), self.available(),
                     self.info.get("compute_capability"), ctx or 4096,
-                    vision=self.vision.isChecked())
+                    vision=self.vision.isChecked(), kv_cache=kv, ram_gib=ram)
                 if not m.backend:
                     state, reason = "incompatible", "unknown-architecture"
                 if state == "incompatible":
@@ -2911,6 +2962,8 @@ class Studio(QWidget):
                     badge = (f"{ctx:,} tokens" +
                              (self.t("   ·   Vision", "   ·   Visión")
                               if (m.projection or m.vision) and self.vision.isChecked() else "") +
+                             (self.t("   ·   CPU/RAM offload", "   ·   Offload CPU/RAM")
+                              if reason == "cpu-offload" else "") +
                              (self.t("   ·   Limited", "   ·   Limitado") if state == "limited" else ""))
                 if m.gated:
                     badge += self.t("   ·   Gated (HF token)", "   ·   Gated (token HF)",
@@ -2950,6 +3003,8 @@ class Studio(QWidget):
 
     def model_detail_fields(self, model, ctx):
         vision = bool((model.projection or model.vision) and self.vision.isChecked())
+        kv = self._effective_kv_cache(model)
+        ram = self.available_ram()
         fields = [
             ("Hugging Face", model.repo),
             (self.t("File", "Archivo"), model.file),
@@ -2963,7 +3018,7 @@ class Studio(QWidget):
             (self.t("Profile context limit", "Límite de contexto del perfil"), f"{model.limit:,} tokens"),
             (self.t("Available VRAM", "VRAM disponible"), f"{self.available():.1f} GiB"),
             (self.t("Estimated VRAM", "VRAM estimada"),
-             f"{model.memory(ctx, vision):.1f} GiB · {ctx:,} tokens" if ctx else
+             f"{model.memory(ctx, vision, kv_cache=kv):.1f} GiB · {ctx:,} tokens" if ctx else
              self.t("Does not fit or exceeds context", "No cabe o supera el contexto")),
         ]
         fields += [
@@ -2986,7 +3041,7 @@ class Studio(QWidget):
         state, reason = model.compatibility(
             self.info.get("gpu_name", ""), self.available(),
             self.info.get("compute_capability"), ctx or 4096,
-            vision=self.vision.isChecked())
+            vision=self.vision.isChecked(), kv_cache=kv, ram_gib=ram)
         compat = {"compatible": self.t("Compatible", "Compatible"),
                   "limited": self.t("Compatible with limitations", "Compatible con limitaciones"),
                   "incompatible": self.t("Incompatible with this GPU", "Incompatible con esta GPU")}[state]
@@ -3415,11 +3470,14 @@ class Studio(QWidget):
         elif self.page == 1 and self.selected:
             m, ctx = self.selected
             requested = 0 if not self.context.currentIndex() else int(self.context.currentText())
-            ctx = m.context(self.available(), self.vision.isChecked(), requested)
+            kv = self._effective_kv_cache(m)
+            ram = self.available_ram()
+            ctx = m.context(self.available(), self.vision.isChecked(), requested,
+                            kv_cache=kv, ram_gib=ram)
             state, reason = m.compatibility(
                 self.info.get("gpu_name", ""), self.available(),
                 self.info.get("compute_capability"), ctx or 4096,
-                vision=self.vision.isChecked())
+                vision=self.vision.isChecked(), kv_cache=kv, ram_gib=ram)
             if not m.backend:
                 state = "incompatible"
             if state == "incompatible" or not ctx:
@@ -3435,7 +3493,7 @@ class Studio(QWidget):
                     "Modelo gated: define HF_TOKEN no contorno antes de instalar."))
                 return
             self.selected = (m, ctx)
-            args = m.args(ctx, self.vision.isChecked())
+            args = m.args(ctx, self.vision.isChecked(), kv_cache=kv)
             args.extend(["--secure", "--client", self.client])
             if getattr(self, "use_drive", False):
                 args.append("--drive")

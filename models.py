@@ -408,10 +408,18 @@ class Model:
     def _projection_memory(self):
         return self.projection_gib if self.projection_gib > 0 else UNKNOWN_PROJECTION_GIB
 
-    def memory(self, context, vision=False):
+    def _offload_budget(self, available, ram_gib=0.0):
+        vram = float(available or 0)
+        ram = float(ram_gib or 0)
+        if self.format == "gguf" and vram > 0 and ram > 0:
+            return vram * MEMORY_UTILIZATION + ram * 0.75
+        return 0.0
+
+    def memory(self, context, vision=False, kv_cache="f16"):
         if self.format == "gguf":
+            kv_gib = self._kv_total_kib(context) / 1048576 * backends.kv_cache_factor(kv_cache)
             return (self.size + max(2.4, self.size * .12)
-                    + self._kv_total_kib(context) / 1048576
+                    + kv_gib
                     + (self._projection_memory() if vision and self.projection else 0))
         # MoE: residen los parametros TOTALES aunque se activen pocos por token.
         context_value = max(0, int(context or 0))
@@ -419,38 +427,45 @@ class Model:
                         if context_value else 0)
         return backends.estimate_memory_gib(
             self.size, kv_per_token, context_value, self.backend,
-            vision=bool(vision and self.vision))
+            vision=bool(vision and self.vision), kv_cache=kv_cache)
 
-    def context(self, available, vision=False, requested=0):
-        if self.requires_offload:
-            return 0
+    def context(self, available, vision=False, requested=0, kv_cache="f16", ram_gib=0.0):
         if requested:
             options = [int(requested)]
         else:
             options = list(CONTEXT_OPTIONS)
-        budget = available * MEMORY_UTILIZATION
-        return next((n for n in options if n <= self.limit and self.memory(n, vision) <= budget), 0)
-
-    def compatibility(self, gpu_name="", vram_gib=0, compute_capability=None, context=0, vision=False):
         if self.requires_offload:
+            budget = self._offload_budget(available, ram_gib)
+            if budget <= 0:
+                return 0
+            return next((n for n in options if n <= self.limit and self.memory(n, vision, kv_cache) <= budget), 0)
+        budget = available * MEMORY_UTILIZATION
+        return next((n for n in options if n <= self.limit and self.memory(n, vision, kv_cache) <= budget), 0)
+
+    def compatibility(self, gpu_name="", vram_gib=0, compute_capability=None, context=0,
+                      vision=False, kv_cache="f16", ram_gib=0.0):
+        if self.requires_offload:
+            budget = self._offload_budget(vram_gib, ram_gib)
+            if budget > 0 and budget >= self.memory(4096, vision, kv_cache):
+                return "limited", "cpu-offload"
             return "incompatible", "requires-offload"
         # Primero valida motor/arquitectura/minimo de VRAM; la memoria se juzga
         # con self.memory() para compartir KV sliding, mmproj y presupuesto 0.92.
         state, reason = backends.compatibility(self.backend, gpu_name, vram_gib,
-                                               compute_capability, 0, 0, 0)
+                                               compute_capability, 0, 0, 0, kv_cache=kv_cache)
         if state == "incompatible":
             return state, reason
         vram = float(vram_gib or 0)
         size = float(self.size or 0)
         if vram and size:
             budget = vram * MEMORY_UTILIZATION
-            needed = self.memory(context, vision)
+            needed = self.memory(context, vision, kv_cache)
             if needed > budget:
-                floor = self.memory(4096, vision)
+                floor = self.memory(4096, vision, kv_cache)
                 return ("limited", "reduce-context") if floor <= budget else ("incompatible", "vram")
         return state, reason
 
-    def args(self, context, vision):
+    def args(self, context, vision, kv_cache="f16"):
         alias = re.sub("[^a-z0-9]+", "-", self.name.lower()).strip("-")[:44] or "model"
         identity = self.repo + "/" + self.file + ("," + ",".join(self.files) if self.files else "")
         alias += "-" + hashlib.sha256(identity.encode()).hexdigest()[:7]
@@ -477,9 +492,12 @@ class Model:
         if self.reasoning_parser:
             reasoning += ["--reasoning-parser", self.reasoning_parser]
         kv_arg = ["--kv-kib", str(self.kv)] if self.kv_known else ["--kv-unknown"]
+        kv_mode = str(kv_cache or "f16").strip().lower()
         if self.format == "gguf":
             extra = [*(["--quant", self.quant] if self.quant else []),
                      *kv_arg, *sliding,
+                     *(["--kv-cache", kv_mode] if kv_mode in ("q8_0", "q4_0") else []),
+                     *(["--cpu-offload"] if self.requires_offload else []),
                      *(["--projection-gib", f"{self._projection_memory():g}"]
                        if vision and self.projection else []),
                      "--context-limit", str(self.limit),
@@ -507,7 +525,9 @@ class Model:
                  "--architecture", self.architecture,
                  *(["--model-type", self.model_type] if self.model_type else []),
                  "--model-files", ",".join(self.files),
-                 *kv_arg, *sliding, "--context-limit", str(self.limit),
+                 *kv_arg, *sliding,
+                 *(["--kv-cache", kv_mode] if kv_mode == "fp8" else []),
+                 "--context-limit", str(self.limit),
                  "--download-gib", str(self.download_gib or self.size),
                  *sampling, *reasoning,
                  *(["--vision"] if vision and self.vision else []), "--no-mmproj"]

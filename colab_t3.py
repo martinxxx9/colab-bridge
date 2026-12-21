@@ -1257,12 +1257,14 @@ _STATE_FLOAT_KEYS = set(_STATE_FLOAT_BOUNDS)
 _STATE_BOOL_KEYS = {
     "high_mem", "secure", "active", "vision", "configured", "tools_ok",
     "chat_ok", "tools_supported", "kv_known", "reasoning", "vision_ok",
+    "cpu_offload",
 }
 _STATE_STR_KEYS = {
     "session", "repo", "quant", "model_file", "mmproj_file", "alias",
     "provider", "display_name", "gpu", "max_wait", "tunnel_pref", "tunnel_mode",
     "llama_tag", "opencode_config", "api_key", "identity", "backend", "format",
     "architecture", "model_type", "resolved_model_id", "client", "updated_at", "gpu_name",
+    "kv_cache",
     "driver", "credential", "gpu_grabbed", "tunnel_url", "reasoning_parser",
     "remote_instance_id", "remote_config_hash",
 }
@@ -4036,6 +4038,15 @@ def resolve_up_options(args, previous):
             raw = base.get(key)
         value = _state_int(raw, 0) or 0
         sliding[key] = value if value > 0 else 0
+    raw_kv_cache = getattr(args, "kv_cache", None)
+    if raw_kv_cache is None:
+        kv_cache = str(base.get("kv_cache") if repo == base.get("repo") else "auto") or "auto"
+    else:
+        kv_cache = str(raw_kv_cache)
+    kv_cache = kv_cache.strip().lower()
+    if kv_cache not in ("auto", "f16", "q8_0", "q4_0", "fp8"):
+        raise ToolError(f"--kv-cache no valido: {kv_cache!r}.")
+    cpu_offload = bool(getattr(args, "cpu_offload", False))
     return {
         "session": session,
         "repo": repo,
@@ -4070,6 +4081,8 @@ def resolve_up_options(args, previous):
         "model_hashes": model_hashes,
         "kv_kib": kv_kib,
         "kv_known": kv_known,
+        "kv_cache": kv_cache,
+        "cpu_offload": cpu_offload,
         "kv_full_kib": sliding["kv_full_kib"],
         "kv_sliding_kib": sliding["kv_sliding_kib"],
         "kv_window": sliding["kv_window"],
@@ -4124,6 +4137,8 @@ def _provisional_state(opts, previous):
         "model_hashes": opts.get("model_hashes", []),
         "kv_kib": opts.get("kv_kib", UNKNOWN_KV_KIB),
         "kv_known": opts.get("kv_known", False),
+        "kv_cache": opts.get("kv_cache", "auto"),
+        "cpu_offload": bool(opts.get("cpu_offload", False)),
         "kv_full_kib": opts.get("kv_full_kib", 0),
         "kv_sliding_kib": opts.get("kv_sliding_kib", 0),
         "kv_window": opts.get("kv_window", 0),
@@ -4583,6 +4598,8 @@ def _cmd_up_locked(args):
             "model_hashes": opts.get("model_hashes", []),
             "kv_kib": opts.get("kv_kib", UNKNOWN_KV_KIB),
             "kv_known": opts.get("kv_known", False),
+            "kv_cache": opts.get("kv_cache", "auto"),
+            "cpu_offload": bool(opts.get("cpu_offload", False)),
             "kv_full_kib": opts.get("kv_full_kib", 0),
             "kv_sliding_kib": opts.get("kv_sliding_kib", 0),
             "kv_window": opts.get("kv_window", 0),
@@ -5283,6 +5300,11 @@ def add_up_arguments(parser):
                         help="KV por token de las capas sliding-window (como maximo su ventana).")
     parser.add_argument("--kv-window", type=int, default=None,
                         help="Ventana maxima en tokens de las capas sliding-window.")
+    parser.add_argument("--kv-cache", dest="kv_cache", default="auto",
+                        choices=("auto", "f16", "q8_0", "q4_0", "fp8"),
+                        help="Cuantizacion de KV cache (GGUF: q8_0/q4_0; Safetensors: fp8; defecto auto).")
+    parser.add_argument("--cpu-offload", dest="cpu_offload", action="store_true",
+                        help="Permitir offload automatico de expertos MoE a CPU/RAM en llama.cpp.")
     parser.add_argument("--projection-gib", type=float, default=None,
                         help="Tamano del proyector mmproj en GiB (reserva de VRAM en GGUF).")
     parser.add_argument("--context-limit", type=int, default=None,

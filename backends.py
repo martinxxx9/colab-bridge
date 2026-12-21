@@ -23,6 +23,20 @@ from dataclasses import dataclass
 # Presupuesto unico de VRAM para estimaciones (vLLM se lanza con 0.92 real).
 MEMORY_UTILIZATION = 0.92
 
+# Factores de escala conservadores de la KV cache respecto a FP16/F16.
+KV_CACHE_FACTORS = {
+    "auto": 1.0,
+    "f16": 1.0,
+    "q8_0": 0.52,
+    "fp8": 0.52,
+    "q4_0": 0.28,
+}
+
+
+def kv_cache_factor(kv_cache="f16"):
+    """Multiplicador de memoria de KV cache respecto a F16/FP16."""
+    return KV_CACHE_FACTORS.get(str(kv_cache or "f16").strip().lower(), 1.0)
+
 # --- Fork oficial de vLLM de Mistral (NemoChonk / Mistral 5) -----------------
 MISTRAL_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
 # Commit de la wheel precompilada fijado por Mistral para Hopper. El clon se
@@ -161,7 +175,7 @@ def gpu_compute_capability(gpu_name="", compute_capability=None):
 
 
 def estimate_memory_gib(size_gib, kv_kib, context, backend_id="llamacpp", vision=False,
-                        projection_gib=0.0):
+                        projection_gib=0.0, kv_cache="f16"):
     """Pesos (parametros TOTALES tambien en MoE) + KV + runtime/margen."""
     size = float(size_gib or 0)
     if backend_id == "llamacpp":
@@ -170,12 +184,13 @@ def estimate_memory_gib(size_gib, kv_kib, context, backend_id="llamacpp", vision
         overhead = max(4.0, size * .07)   # CUDA graphs, kernels, MTP, vision
     else:
         overhead = max(3.0, size * .08)   # runtime vLLM + activaciones
-    kv = max(0, float(context or 0)) * max(0, float(kv_kib or 0)) / 1048576
+    kv = (max(0, float(context or 0)) * max(0, float(kv_kib or 0))
+          / 1048576 * kv_cache_factor(kv_cache))
     return size + overhead + kv + max(0.0, float(projection_gib or 0)) + (1.2 if vision else 0)
 
 
 def compatibility(backend_id, gpu_name="", vram_gib=0, compute_capability=None,
-                  size_gib=0, kv_kib=0, context=0):
+                  size_gib=0, kv_kib=0, context=0, kv_cache="f16"):
     """-> (estado, motivo) con estado compatible|limited|incompatible.
 
     El motivo es un codigo estable; la UI lo traduce. Nunca se descarga un
@@ -198,10 +213,10 @@ def compatibility(backend_id, gpu_name="", vram_gib=0, compute_capability=None,
     if backend.min_vram_gib and vram and vram < backend.min_vram_gib:
         return "incompatible", "vram"
     if vram and size_gib:
-        needed = estimate_memory_gib(size_gib, kv_kib, context, backend_id)
+        needed = estimate_memory_gib(size_gib, kv_kib, context, backend_id, kv_cache=kv_cache)
         if needed > vram * MEMORY_UTILIZATION:
             # Cabe bajando contexto si los pesos + runtime ya caben.
-            floor = estimate_memory_gib(size_gib, kv_kib, 4096, backend_id)
+            floor = estimate_memory_gib(size_gib, kv_kib, 4096, backend_id, kv_cache=kv_cache)
             return ("limited", "reduce-context") if floor <= vram * MEMORY_UTILIZATION else ("incompatible", "vram")
     return "compatible", ""
 
@@ -245,32 +260,39 @@ def mistral_fork_env():
 
 
 def serve_command(backend_id, *, model, alias, port, api_key, context,
-                  gpu_memory_utilization=0.92):
+                  gpu_memory_utilization=0.92, kv_cache="auto"):
     """Comando del servidor OpenAI-compatible. Sin trust_remote_code jamas.
 
     La clave no viaja en argv: vLLM lee VLLM_API_KEY del entorno al lanzarlo.
     """
+    kv = str(kv_cache or "auto").strip().lower()
     if backend_id == "vllm-mistral-fork":
-        return ["vllm", "serve", model,
-                "--host", "127.0.0.1", "--port", str(int(port)),
-                "--served-model-name", alias,
-                "--tokenizer-mode", "mistral",
-                "--config-format", "mistral",
-                "--load-format", "mistral",
-                "--speculative-config", '{"method":"mtp","num_speculative_tokens":3}',
-                "--reasoning-parser", "mistral",
-                "--tool-call-parser", "mistral",
-                "--enable-auto-tool-choice",
-                "--gpu-memory-utilization", str(gpu_memory_utilization),
-                "--max-model-len", str(int(context))]
+        cmd = ["vllm", "serve", model,
+               "--host", "127.0.0.1", "--port", str(int(port)),
+               "--served-model-name", alias,
+               "--tokenizer-mode", "mistral",
+               "--config-format", "mistral",
+               "--load-format", "mistral",
+               "--speculative-config", '{"method":"mtp","num_speculative_tokens":3}',
+               "--reasoning-parser", "mistral",
+               "--tool-call-parser", "mistral",
+               "--enable-auto-tool-choice",
+               "--gpu-memory-utilization", str(gpu_memory_utilization),
+               "--max-model-len", str(int(context))]
+        if kv == "fp8":
+            cmd += ["--kv-cache-dtype", "fp8"]
+        return cmd
     if backend_id == "vllm":
         # Sin arquitectura/model_type no hay tool-call-parser verificado: no se
         # anuncia auto-tool-choice. El agente usa su propio serve_command.
-        return ["vllm", "serve", model,
-                "--host", "127.0.0.1", "--port", str(int(port)),
-                "--served-model-name", alias,
-                "--gpu-memory-utilization", str(gpu_memory_utilization),
-                "--max-model-len", str(int(context))]
+        cmd = ["vllm", "serve", model,
+               "--host", "127.0.0.1", "--port", str(int(port)),
+               "--served-model-name", alias,
+               "--gpu-memory-utilization", str(gpu_memory_utilization),
+               "--max-model-len", str(int(context))]
+        if kv == "fp8":
+            cmd += ["--kv-cache-dtype", "fp8"]
+        return cmd
     raise ValueError(f"Sin comando de servidor para el motor {backend_id!r}")
 
 
