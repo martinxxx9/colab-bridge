@@ -114,6 +114,51 @@ class ModelTests(unittest.TestCase):
         q4 = next(m for m in models.catalog("Q4_K_M")
                   if m.repo == "meta-models/Muse-Glimmer-1.5-30B-GGUF")
         self.assertEqual(q4.quant, "INT4-Q4_K")
+        self.assertAlmostEqual(q4.temperature, 1.0)
+        self.assertAlmostEqual(q4.top_p, 0.95)
+        self.assertEqual(q4.top_k, 64)
+
+    def test_muse_glimmer_cyber_q3_catalog_entry(self):
+        q4 = [m for m in models.catalog("Q4_K_M")
+              if m.repo == "sergiogmn/Muse-Glimmer-1.5-30B-Cyber-GGUF"]
+        self.assertEqual(len(q4), 1)
+        model = q4[0]
+        self.assertEqual(model.category, "Coding")
+        self.assertAlmostEqual(model.size, 16.26, places=2)
+        self.assertEqual(model.file, "Muse-Glimmer-1.5-30B-Cyber-Q3_K_M.gguf")
+        self.assertEqual(model.quant, "Q3_K_M")
+        self.assertIn("Q3_K_M", model.name)
+        self.assertEqual(model.projection, "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf")
+        self.assertAlmostEqual(model.projection_gib, 1.91, places=2)
+        self.assertEqual(model.kv, 52)  # F16: 52 capas x 2 KV x 128 x 2 x 2 B
+        self.assertEqual(model.limit, 1048576)
+        self.assertEqual(model.license, "apache-2.0")
+        self.assertFalse(model.gated)
+        self.assertFalse(model.requires_offload)
+        self.assertAlmostEqual(model.temperature, 1.0)
+        self.assertAlmostEqual(model.top_p, 0.95)
+        self.assertEqual(model.top_k, 64)
+        self.assertEqual(model.context(14.56), 0)
+        self.assertEqual(model.context(22.5, False), 32768)
+        self.assertEqual(model.context(39, True), 262144)
+        self.assertEqual(model.context(79, True), 1048576)
+        args = cli.build_parser().parse_args(model.args(262144, True))
+        opts = cli.resolve_up_options(args, {})
+        self.assertEqual(opts["model_file"], "Muse-Glimmer-1.5-30B-Cyber-Q3_K_M.gguf")
+        self.assertEqual(opts["mmproj_file"], "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf")
+        self.assertEqual(opts["quant"], "Q3_K_M")
+        self.assertEqual(opts["context_limit"], 1048576)
+        self.assertEqual(opts["kv_kib"], 52)
+        self.assertEqual(opts["top_k"], 64)
+        self.assertEqual(opts["llama_tag"], "b13489")
+        self.assertAlmostEqual(opts["download_gib"], 16.26 + 1.91, places=2)
+        # Quant nativa visible tambien al elegir Q6_K, con su etiqueta real.
+        q6 = [m for m in models.catalog("Q6_K")
+              if m.repo == "sergiogmn/Muse-Glimmer-1.5-30B-Cyber-GGUF"]
+        self.assertEqual(len(q6), 1)
+        self.assertEqual(q6[0].file, "Muse-Glimmer-1.5-30B-Cyber-Q3_K_M.gguf")
+        self.assertEqual(q6[0].quant, "Q3_K_M")
+        self.assertIn("Q3_K_M", q6[0].name)
 
     def test_catalog_sizes_kv_license_and_offload_are_consistent(self):
         catalog = [m for m in models.catalog("Q4_K_M") if m.repo.endswith("-GGUF")]

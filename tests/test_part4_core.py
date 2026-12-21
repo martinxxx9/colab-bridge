@@ -144,6 +144,14 @@ class ModelContractTests(unittest.TestCase):
             self.assertAlmostEqual(model.temperature, 1.0)
             self.assertAlmostEqual(model.top_p, 0.95)
             self.assertEqual(model.top_k, 0)
+        glimmer = [m for m in catalog
+                   if m.repo in ("meta-models/Muse-Glimmer-1.5-30B-GGUF",
+                                 "sergiogmn/Muse-Glimmer-1.5-30B-Cyber-GGUF")]
+        self.assertEqual(len(glimmer), 2)
+        for model in glimmer:
+            self.assertAlmostEqual(model.temperature, 1.0)
+            self.assertAlmostEqual(model.top_p, 0.95)
+            self.assertEqual(model.top_k, 64)
 
     def test_categories_normalized_and_unknown_preserved(self):
         catalogs = list(models.catalog("Q4_K_M"))
