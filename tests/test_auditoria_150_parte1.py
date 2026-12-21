@@ -643,6 +643,8 @@ class StudioServerDownTests(unittest.TestCase):
         data.update(extra)
         return data
 
+    RETRY = ["up", "--existing", "--test-tools", "--secure", "--client", "T3 Code"]
+
     def test_persistent_server_down_offers_retry_up_and_keeps_vm_reserved(self):
         w = self.recovered()
         down = {"ok": True, "server_running": False, "gpu_name": "T4",
@@ -657,14 +659,14 @@ class StudioServerDownTests(unittest.TestCase):
             run.assert_not_called()
         self.assertEqual(w.page, 2)
         self.assertFalse(w.alert.isHidden())
-        self.assertEqual(w._retry_args, ["up", "--existing"])
+        self.assertEqual(w._retry_args, self.RETRY)
         self.assertTrue(w.pending)
         self.assertTrue(w.has_gpu())
         self.assertEqual(w.info.get("gpu_name"), "T4")
         self.assertIn("stopped", w.server_label.text().lower())
         with mock.patch.object(w, "run") as run:
             w.retry_error()
-        run.assert_called_once_with(["up", "--existing"])
+        run.assert_called_once_with(self.RETRY)
         # Volver a modelos conserva la VM reservada.
         w.show_page(1)
         self.assertEqual(w.page, 1)
@@ -679,7 +681,7 @@ class StudioServerDownTests(unittest.TestCase):
         for _ in range(3):
             w.metrics(self.poll_data(w, info=down))
         self.assertFalse(w.alert.isHidden())
-        self.assertEqual(w._retry_args, ["up", "--existing"])
+        self.assertEqual(w._retry_args, self.RETRY)
         up = dict(down, server_running=True)
         w.metrics(self.poll_data(w, info=up, online=True))
         self.assertTrue(w.alert.isHidden())
@@ -698,7 +700,7 @@ class StudioServerDownTests(unittest.TestCase):
             run.assert_not_called()
         self.assertEqual(w.page, 2)
         self.assertFalse(w.alert.isHidden())
-        self.assertEqual(w._retry_args, ["up", "--existing"])
+        self.assertEqual(w._retry_args, self.RETRY)
         self.assertTrue(w.pending)
         self.assertEqual(w.info.get("gpu_name"), "T4")
 

@@ -111,6 +111,14 @@ REQUIRED_INSTALL_FILES = (
     "runtime/pythonw.exe",
 )
 
+# Archivos que no existian en versiones anteriores: exigirlos descartaria como
+# rollback una instalacion antigua que esta completa.
+FILES_ADDED_IN = {
+    "ui_theme.py": (1, 6, 0),
+    "ui_widgets.py": (1, 6, 0),
+    "win32_proc.py": (1, 6, 0),
+}
+
 CLIENTS = {
     "T3 Code": {
         "en": "Settings → Providers → enable/refresh OpenCode. Pick Colab, test 17 × 3.",
@@ -557,17 +565,24 @@ def _safe_relative_path(value):
             and ".." not in parts and not re.match(r"[A-Za-z]:", value))
 
 
-def _verify_package(folder, require_manifest=False):
+def _required_files(version=None):
+    return tuple(name for name in REQUIRED_INSTALL_FILES
+                 if version is None or version >= FILES_ADDED_IN.get(name, (0, 0, 0)))
+
+
+def _verify_package(folder, require_manifest=False, version=None):
     """Comprueba archivos imprescindibles y el manifiesto SHA-256 si existe.
 
     require_manifest=True se usa para paquetes nuevos (descarga/staging);
     las instalaciones legacy anteriores a la primera version con manifiesto
-    pueden aceptarse sin el al comprobar versiones ya presentes.
+    pueden aceptarse sin el al comprobar versiones ya presentes. `version`
+    (tupla) limita los imprescindibles a los que ya traia esa version.
     """
+    required = _required_files(version)
     folder = Path(folder)
     if not folder.is_dir():
         return False
-    for relative in REQUIRED_INSTALL_FILES:
+    for relative in required:
         path = folder / relative
         try:
             if not path.is_file() or path.stat().st_size <= 0:
@@ -584,7 +599,7 @@ def _verify_package(folder, require_manifest=False):
     files = data.get("files") if isinstance(data, dict) else None
     if not isinstance(files, dict) or not files:
         return False
-    if not set(REQUIRED_INSTALL_FILES) <= set(files):
+    if not set(required) <= set(files):
         return False
     for relative, entry in files.items():
         if not _safe_relative_path(relative):
@@ -725,11 +740,12 @@ def _valid_install(folder, version, require_manifest=None):
     if require_manifest is None:
         # Tolerancia legacy solo para versiones anteriores a la primera con manifiesto.
         require_manifest = parsed >= MANIFEST_REQUIRED_FROM
-    return _verify_package(folder, require_manifest=require_manifest)
+    return _verify_package(folder, require_manifest=require_manifest, version=parsed)
 
 
 def _ps_quote(value):
-    return "'" + str(value).replace("'", "''") + "'"
+    # PowerShell tambien cierra la cadena con comillas tipograficas.
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", str(value)) + "'"
 
 
 def _version_folders(root):

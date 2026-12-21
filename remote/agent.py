@@ -995,6 +995,41 @@ def _download_progress_bytes(folder, files=None, include_incomplete=True):
     return total
 
 
+# Una descarga viva escribe continuamente; pasado este tiempo es un resto.
+STALE_INCOMPLETE_SECONDS = 120
+
+
+def _drop_stale_incompletes(folder, files):
+    """Borra los `.incomplete` abandonados de los archivos esperados.
+
+    huggingface_hub usa un temporal nuevo en cada intento y no lo reanuda, asi
+    que los de una descarga matada solo ocupan disco.
+    """
+    root = Path(folder)
+    limit = time.time() - STALE_INCOMPLETE_SECONDS
+    freed = 0
+    for name in files or ():
+        rel = Path(str(name))
+        prefixes = (_hf_short_hash(rel.name + ".metadata") + ".", rel.name + ".")
+        try:
+            entries = list((root / ".cache" / "huggingface" / "download" / rel.parent).iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.endswith(".incomplete") or not entry.name.startswith(prefixes):
+                continue
+            try:
+                info = entry.stat()
+                if info.st_mtime <= limit:
+                    entry.unlink()
+                    freed += info.st_size
+            except OSError:
+                pass
+    if freed:
+        log(f"Restos de descargas anteriores eliminados: {freed / 1024**3:.1f} GiB.")
+    return freed
+
+
 def _run_hf_download_worker(label, payload, bytes_fn, progress=None, interval=5.0,
                             worker_code=None):
     """Descarga HF en un subproceso matable y lo vigila por bytes y deadline.
@@ -2477,13 +2512,20 @@ def ensure_model(repo, filename, expected_size=None, expected_hash=None):
         if _cached_gguf_ok(cached, verify_size, verify_hash):
             log("Reutilizando GGUF de Google Drive (tamano/hash verificados).")
             return cached
-        log(f"GGUF en Google Drive no coincide con el tamano/hash esperado de "
-            f"{filename}; se descarta y se vuelve a descargar.")
-        try:
-            cached.unlink()
-        except OSError:
-            pass
+        if verify_size is None and not verify_hash:
+            # Sin datos con los que comparar no hay motivo para borrarlo: el
+            # cliente de Hugging Face decide si la copia sirve.
+            log(f"No se pudo consultar el tamano/hash esperado de {filename}; "
+                "se conserva la copia de Google Drive.")
+        else:
+            log(f"GGUF en Google Drive no coincide con el tamano/hash esperado de "
+                f"{filename}; se descarta y se vuelve a descargar.")
+            try:
+                cached.unlink()
+            except OSError:
+                pass
     folder.mkdir(parents=True, exist_ok=True)
+    _drop_stale_incompletes(folder, [filename])
 
     baseline_bytes = _download_progress_bytes(folder, [filename], include_incomplete=False)
 
@@ -2491,7 +2533,7 @@ def ensure_model(repo, filename, expected_size=None, expected_hash=None):
         log(f"TRANSFER_GIB={current / 1024**3:.2f}")
         log(f"Descargando {filename}... ({int(now - started)} s)")
 
-    log(f"Descargando {repo} :: {filename} (se reanuda si ya existe)...")
+    log(f"Descargando {repo} :: {filename} (se reutiliza si ya esta completo)...")
     if isinstance(hub, types.ModuleType):
         payload = {"mode": "gguf", "repo_id": str(repo), "filename": filename,
                    "local_dir": str(folder)}
@@ -2635,9 +2677,42 @@ def safetensors_cached(folder, files, sizes=None, hashes=None):
     return True
 
 
+def _discard_bad_safetensors(folder, files, sizes, hashes):
+    """Borra los archivos que no cumplen el manifiesto; devuelve sus nombres.
+
+    huggingface_hub da por buena una copia local si coinciden sus metadatos:
+    sin borrarla, cada reintento volveria a fallar con el mismo archivo.
+    """
+    folder = Path(folder)
+    sidecar = _read_verified_sidecar(folder)
+    changed = False
+    bad = []
+    for index, filename in enumerate(files):
+        path = folder / filename
+        try:
+            info = path.stat()
+            wrong = bool(sizes) and info.st_size != sizes[index]
+            expected = hashes[index] if hashes else ""
+            if not wrong and expected and not _sidecar_entry_matches(
+                    sidecar.get(filename), info, expected):
+                wrong = _sha256_file(path) != expected
+                if not wrong:
+                    sidecar[filename] = {"size": info.st_size, "mtime_ns": info.st_mtime_ns,
+                                         "sha256": expected}
+                    changed = True
+            if wrong:
+                path.unlink()
+                bad.append(filename)
+        except OSError:
+            continue
+    if changed:
+        _write_verified_sidecar(folder, sidecar)
+    return bad
+
+
 def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, verified=False,
                        cache_checked=False):
-    """Descarga HF -> VM (nunca via PC local), con reanudacion y progreso.
+    """Descarga HF -> VM (nunca via PC local), con progreso; no repite archivos completos.
 
     Solo los archivos necesarios (allow_patterns); si ya estan completos en
     la VM o en Drive se reutilizan sin descargar duplicados. Con
@@ -2665,6 +2740,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
     except Exception:
         pass
     folder.mkdir(parents=True, exist_ok=True)
+    _drop_stale_incompletes(folder, files)
     total = float(download_gib or 0) * 1024**3
     last = [0, 0.0]
 
@@ -2691,7 +2767,7 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
     started_at = time.monotonic()
     last[1] = started_at
     log(f"Descargando {repo} directamente de Hugging Face a la VM "
-        f"({len(files)} archivos, se reanuda si ya existe)...")
+        f"({len(files)} archivos; los ya completos no se repiten)...")
     if isinstance(hub, types.ModuleType):
         payload = {"mode": "snapshot", "repo_id": str(repo), "local_dir": str(folder),
                    "allow_patterns": files}
@@ -2709,8 +2785,11 @@ def ensure_safetensors(repo, files, download_gib=0, sizes=None, hashes=None, ver
         hub.snapshot_download(repo_id=str(repo), local_dir=str(folder),
                               allow_patterns=files, **extra)
     if not safetensors_cached(folder, files, sizes, hashes):
+        bad = _discard_bad_safetensors(folder, files, sizes, hashes)
         raise RuntimeError("La descarga Safetensors no produjo todos los archivos "
-                           "necesarios o no coinciden su tamano/hash; reintenta para reanudarla.")
+                           "necesarios o no coinciden su tamano/hash; reintenta y solo se "
+                           "bajara lo que falte."
+                           + (f" Descartados: {', '.join(bad[:5])}." if bad else ""))
     log(f"Listo: {repo} ({downloaded_bytes() / 1024**3:.2f} GiB, "
         f"{int(time.monotonic() - started_at)} s)")
     return folder
@@ -4192,23 +4271,44 @@ def _wait_port_free(port, timeout=5.0):
     return True
 
 
+def _completed_model_files(folder, files, sizes):
+    """{archivo: bytes} de los archivos esperados que ya estan completos en disco."""
+    sizes = sizes if isinstance(sizes, list) and len(sizes) == len(files) else []
+    done = {}
+    for index, name in enumerate(files):
+        try:
+            size = (Path(folder) / name).stat().st_size
+        except OSError:
+            continue
+        # Un archivo de otro tamano se vuelve a bajar entero junto al viejo.
+        if size > 0 and (not sizes or size == sizes[index]):
+            done[name] = size
+    return done
+
+
 def _check_model_disk_space(params, cfg, backend, safetensors):
     """Comprueba espacio antes de parar o descargar nada."""
+    folder = MODELS / cfg["repo"]
+    disk_files = list(cfg.get("model_files") or []) if safetensors else disk_files_for(cfg)
+    _drop_stale_incompletes(folder, disk_files)
     free = shutil.disk_usage(MODELS if params.get("drive") else "/content").free
     model_sizes = params.get("model_sizes") or []
     model_hashes = params.get("model_hashes") or []
     if safetensors:
-        model_cached = safetensors_cached(
-            MODELS / cfg["repo"], cfg.get("model_files") or [], model_sizes, model_hashes)
+        model_cached = safetensors_cached(folder, disk_files, model_sizes, model_hashes)
         download = float(params.get("download_gib") or params.get("size_gib") or 0)
+        done = _completed_model_files(folder, disk_files, model_sizes)
+        download = max(0.0, download - sum(done.values()) / 1024**3)
         # Motor vLLM/fork: instalacion pesada (CUDA 13) solo la primera vez.
         motor_space = 0.0 if read_json(WORK / f".backend-{backend}.json") else 12.0
         needed = motor_space + (2.0 if model_cached else download + 2.0)
     else:
-        disk_files = disk_files_for(cfg)
-        model_cached = all((MODELS / cfg["repo"] / f).is_file()
-                           and (MODELS / cfg["repo"] / f).stat().st_size > 0 for f in disk_files)
         download = float(params.get("download_gib") or params.get("size_gib") or 34)
+        weights = gguf_files_for(cfg)
+        done = _completed_model_files(folder, weights, model_sizes)
+        done.update(_completed_model_files(folder, [f for f in disk_files if f not in weights], []))
+        model_cached = all(f in done for f in disk_files)
+        download = max(0.0, download - sum(done.values()) / 1024**3)
         needed = 8.0 if model_cached else download + 8.0
     if free / 1024**3 < needed:
         raise RuntimeError(

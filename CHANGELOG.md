@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.6.2 — 2026-12-21
+
+Correcciones tras auditar 1.6.1: reservas sin confirmar, liberación por inactividad, estimación de VRAM, reintentos y caché de modelos.
+
+### Sesión y GPU
+
+- Si una reserva o instalación falla y no se puede consultar Colab, la aplicación ya no da la GPU por liberada: conserva el aviso, repite la consulta cada minuto y la comprueba de nuevo al abrir. Tras una búsqueda fallida o cancelada consulta otra vez por si Colab asignó la VM tarde.
+- **Liberar al estar inactivo** también actúa en las pantallas de GPU y modelo, y cuenta el reposo desde el final de la última operación.
+- **Reintentar** con el servidor detenido conserva la clave en el llavero, el cliente, Drive, la cuantización de KV cache, el offload y la visión. En la CLI, `--kv-cache`, `--cpu-offload` y `--vision` se heredan del último `up` del mismo repositorio; `--no-cpu-offload` y `--no-vision` los desactivan.
+- En Linux y macOS, cancelar cierra también los procesos hijos en lugar de dejar `colab new` pidiendo una GPU.
+
+### VRAM, descargas y caché
+
+- Una lectura de VRAM fallida se trata como desconocida y no como 0 MiB. KV cache FP8 solo se descuenta de la estimación si la GPU la admite, y el offload MoE vuelve a medir la VRAM libre tras parar el modelo anterior.
+- La caché de Drive no se borra cuando Hugging Face no responde y no hay tamaño ni hash con los que comparar.
+- La comprobación de disco descuenta los archivos ya completos y elimina los temporales abandonados. Un shard Safetensors corrupto se descarta para que el reintento lo vuelva a bajar.
+
+### Aplicación
+
+- El token de Hugging Face guardado en el llavero también se usa al buscar y consultar modelos.
+- La prueba de velocidad no muestra resultados de otra sesión ni da por buena una respuesta cortada. El chat avisa si faltan los datos de conexión.
+- Las instalaciones anteriores a 1.6.0 vuelven a servir como copia de rollback, y los accesos directos admiten rutas con comillas tipográficas.
+
 ## 1.6.1 — 2026-12-21
 
 Correcciones en la reserva de GPUs de Colab (`G4`, `H100`, `A100`), fallback automático y backoff acotado.
