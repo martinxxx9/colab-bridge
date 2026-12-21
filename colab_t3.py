@@ -52,7 +52,7 @@ try:
 except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None  # type: ignore[assignment]
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 # Si no se conoce la KV real del modelo (p. ej. GGUF externo sin metadatos),
 # margen conservador en KiB/token, alineado con models.UNKNOWN_KV_KIB.
 UNKNOWN_KV_KIB = 512
@@ -67,7 +67,19 @@ DEFAULT_GPU = "A100,H100,G4"
 MIN_EVERY = 60
 DEFAULT_EVERY = 60
 LEGACY_DEFAULT_EVERY = 90
+MAX_GRAB_BACKOFF = 120
 VALID_GPUS = ("T4", "L4", "G4", "H100", "A100")
+# Aceleradores de forma unica en Colab (google-colab-cli 0.8.1 solo omite
+# shape=hm en L4/V5E1/V6E1 y deja pasar shape=hm en G4/H100 -> HTTP 400).
+SINGLE_SHAPE_GPUS = frozenset({"G4", "H100", "L4"})
+# Orden de fallback cuando se activa --fallback y la GPU pedida no tiene cupo.
+GPU_FALLBACK_ORDER = {
+    "G4": ("A100", "H100"),
+    "H100": ("A100", "G4"),
+    "A100": ("H100", "G4"),
+    "L4": ("T4",),
+    "T4": (),
+}
 # Alias para pedir las tres GPU grandes en un solo --gpu. Colab puede asignar
 # una GPU distinta de la solicitada (p. ej. responder a G4 con una A100/H100).
 GPU_ALIASES = {
@@ -3114,6 +3126,17 @@ def parse_gpus(value):
     return ",".join(dict.fromkeys(parts))
 
 
+def expand_gpu_fallback(gpus):
+    """Añade GPUs de respaldo ordenadas tras la seleccion inicial, sin duplicados."""
+    base = parse_gpus(gpus).split(",")
+    ordered = list(base)
+    for gpu in base:
+        for alt in GPU_FALLBACK_ORDER.get(gpu, ()):
+            if alt not in ordered:
+                ordered.append(alt)
+    return ",".join(ordered)
+
+
 # Adapted from GodGMN/colab-grab (MIT, (c) 2026 Sergio) -- see licenses/colab-grab.txt
 def _gpu_failure_kind(out):
     """Clasifica el fallo de `colab new --gpu`: cuota, auth, limite, capacidad u otro."""
@@ -3145,6 +3168,25 @@ def _gpu_failure_ambiguous(out):
         "NameResolutionError", "SSLError", "Tiempo de espera agotado"))
 
 
+def _gpu_failure_detail(out, *, local_timeout=False, used_high_mem=False):
+    """Resume el motivo real del fallo de `colab new` (codigo HTTP, timeout, --high-mem)."""
+    text = ANSI_RE.sub("", str(out or ""))
+    match = re.search(r"\bHTTP\s*(\d{3})\b", text)
+    if match:
+        reason = f"HTTP {match.group(1)}"
+    elif local_timeout or any(m in text for m in ("ReadTimeout", "ConnectTimeout", "timed out", "Timeout", "Tiempo de espera agotado")):
+        reason = "timeout"
+    elif "Backend rejected accelerator" in text:
+        reason = "HTTP 400"
+    elif "too many" in text.lower() or "precondition failed" in text.lower():
+        reason = "HTTP 412"
+    else:
+        reason = "error"
+    if used_high_mem:
+        return f"{reason}, --high-mem"
+    return reason
+
+
 # Adapted from GodGMN/colab-grab (MIT, (c) 2026 Sergio) -- see licenses/colab-grab.txt
 def portable_grab(session, gpus, every, max_wait, high_mem):
     """Reserva integrada (adaptacion de GodGMN/colab-grab; ver THIRD_PARTY.md)."""
@@ -3152,6 +3194,8 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
     now = time.monotonic()
     deadline = now + int(max_wait.rstrip("hms")) * unit
     candidates = gpus.split(",")
+    # GPUs en las que --high-mem fue rechazado con HTTP 400 (no repetir shape=hm).
+    high_mem_disabled = set()
     # Sin reintentos internos del CLI (cada ronda la marca el backoff) y con
     # un timeout acotado para que una peticion colgada no bloquee la busqueda.
     env = dict(colab_env(), COLAB_CLI_ASSIGN_RETRIES="0")
@@ -3162,9 +3206,12 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
             remaining = deadline - now
             if remaining <= 0:
                 break
+            use_high_mem = bool(
+                high_mem and gpu not in SINGLE_SHAPE_GPUS and gpu not in high_mem_disabled
+            )
             step(f"Solicitando {gpu}...")
             cmd = colab_command(colab_exe(), "new", "-s", session, "--gpu", gpu)
-            if high_mem:
+            if use_high_mem:
                 cmd.append("--high-mem")
             rc, out = run_stream(cmd, env=env, echo=False,
                                  timeout=min(GRAB_COMMAND_TIMEOUT, remaining))
@@ -3184,6 +3231,33 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
                     "Sesion de Colab caducada o sin permisos (HTTP 401/403). "
                     "Ejecuta `colab-t3 login`."
                 )
+            # Fallback automatico de --high-mem a forma estandar si fallo por
+            # rechazo (HTTP 400) o falta de capacidad (503/429) no ambiguo.
+            if use_high_mem and not ambiguous and kind in ("quota", "capacity"):
+                detail = _gpu_failure_detail(out, local_timeout=local_timeout, used_high_mem=True)
+                if kind == "quota":
+                    high_mem_disabled.add(gpu)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    step(f"{gpu} fallo con --high-mem ({detail}); reintentando forma estandar...")
+                    use_high_mem = False
+                    cmd_std = colab_command(colab_exe(), "new", "-s", session, "--gpu", gpu)
+                    rc, out = run_stream(cmd_std, env=env, echo=False,
+                                         timeout=min(GRAB_COMMAND_TIMEOUT, remaining))
+                    if rc == 0:
+                        return gpu
+                    local_timeout = rc == 124 or "Tiempo de espera agotado" in str(out or "")
+                    kind = _gpu_failure_kind(out)
+                    if local_timeout:
+                        kind = "capacity"
+                        ambiguous = True
+                    else:
+                        ambiguous = kind == "capacity" and _gpu_failure_ambiguous(out)
+                    if kind == "auth":
+                        raise ToolError(
+                            "Sesion de Colab caducada o sin permisos (HTTP 401/403). "
+                            "Ejecuta `colab-t3 login`."
+                        )
             if ambiguous:
                 # La peticion pudo completarse en servidor aunque el cliente
                 # agotase el timeout: consultar antes de pedir otra GPU.
@@ -3205,13 +3279,14 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
                 if session in sessions:
                     step(f"{gpu} asignada tras un timeout; se adopta la sesion existente.")
                     return gpu
+            detail = _gpu_failure_detail(out, local_timeout=local_timeout, used_high_mem=use_high_mem)
             if kind == "quota":
                 candidates.remove(gpu)
-                warn(f"{gpu} no disponible para esta cuenta.")
+                warn(f"{gpu} no disponible para esta cuenta ({detail}).")
             elif kind == "limit":
-                step(f"{gpu} sin cupo temporal (limite de sesiones).")
+                step(f"{gpu} sin cupo temporal (limite de sesiones; {detail}).")
             elif kind == "capacity":
-                step(f"{gpu} sin capacidad.")
+                step(f"{gpu} sin capacidad ({detail}).")
             else:
                 raise ToolError(_tail(out))
             now = time.monotonic()
@@ -3220,8 +3295,9 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
             raise ToolError("Ninguna GPU de la lista tiene cuota.")
         if remaining <= 0:
             break
-        # Backoff creciente tras rondas fallidas: 60, 120, 240... hasta 10 min.
-        base = min(600, every * (2 ** min(fail_streak, 4)))
+        # Backoff acotado tras rondas fallidas: 60 s -> 120 s (max. 2-3 min con jitter).
+        cap = max(every, MAX_GRAB_BACKOFF)
+        base = min(cap, every * (2 ** min(fail_streak, 4)))
         delay = min(remaining, base + secrets.randbelow(base // 2 + 1))
         fail_streak += 1
         event = "GPU_RETRY" if delay < remaining else "GPU_TIMEOUT"
@@ -3823,6 +3899,8 @@ def resolve_up_options(args, previous):
         f"Qwen4 35B A3B Cyber {quant} (Colab A100)" if repo == DEFAULT_REPO else f"{alias} (Colab A100)"
     )
     gpu = parse_gpus(args.gpu if args.gpu is not None else (bval("gpu") or DEFAULT_GPU))
+    if getattr(args, "fallback", False):
+        gpu = expand_gpu_fallback(gpu)
     if args.every is not None:
         every = _state_int(args.every, DEFAULT_EVERY)
     else:
@@ -5228,6 +5306,8 @@ def add_up_arguments(parser):
                         help=f"Segundos base entre reintentos de colab-grab (min. {MIN_EVERY}, por defecto {DEFAULT_EVERY}; se suma hasta un 50 % aleatorio).")
     parser.add_argument("--max-wait", default=None, help="Tiempo maximo esperando GPU: 30m, 2h, 5400s (por defecto 3h).")
     parser.add_argument("--high-mem", action="store_true", help="Pasar --high-mem a colab new (requiere entitlement).")
+    parser.add_argument("--fallback", action="store_true",
+                        help="Si la GPU pedida no esta disponible, probar otras GPUs compatibles en orden.")
     parser.add_argument("--repo", default=None, help=f"Repo en Hugging Face, GGUF o Safetensors (por defecto {DEFAULT_REPO}).")
     parser.add_argument("--backend", default=None,
                         choices=("auto", "llamacpp", "vllm", "vllm-mistral-fork"),

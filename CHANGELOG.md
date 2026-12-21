@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.6.1 — 2026-12-21
+
+Correcciones en la reserva de GPUs de Colab (`G4`, `H100`, `A100`), fallback automático y backoff acotado.
+
+### Reserva de GPU y diagnóstico
+
+- Bloqueo de `--high-mem` (`shape=hm`) en GPUs de forma única (`G4`, `H100`, `L4`), evitando el falso `HTTP 400` (*"no disponible para esta cuenta"*) en `google-colab-cli 0.8.1`.
+- Fallback automático de `--high-mem` a forma estándar en `A100`/`T4` ante rechazo (`HTTP 400`) o falta de capacidad (`HTTP 503`/`429`), desactivando `--high-mem` en rondas posteriores si devuelve `HTTP 400`.
+- Nueva opción `--fallback` (activada por defecto en **Opciones → Respaldo GPU si no hay stock**) para probar automáticamente GPUs compatibles si la elegida no tiene cupo (`G4 → A100, H100`, `H100 → A100, G4`, `A100 → H100, G4`, `L4 → T4`).
+- Backoff acotado en `portable_grab` (`MAX_GRAB_BACKOFF = 120` s en vez de 600 s) para no perder ventanas cortas de disponibilidad.
+- Registro del motivo real del fallo (`HTTP 400`/`412`/`503`, `timeout`, `--high-mem`) en el log de reserva.
+
 ## 1.6.0 — 2026-12-21
 
 Optimizaciones de rendimiento local/VM, cuantización de KV cache, offload automático MoE, mejoras de productividad en el dashboard y modularización.
