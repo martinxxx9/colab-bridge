@@ -283,10 +283,10 @@ class HashAndHeartbeatAuditTests(unittest.TestCase):
                 verified=True, cache_checked=True), folder)
             self.assertEqual(digest.call_count, 1)
             hub.snapshot_download.assert_not_called()
-            # Llamada directa con cache valida: un solo hash y reutiliza.
+            # Llamada directa con cache valida: el sidecar evita re-hashear.
             self.assertEqual(agent.ensure_safetensors(
                 "org/model", files, 0.01, sizes, hashes), folder)
-            self.assertEqual(digest.call_count, 2)
+            self.assertEqual(digest.call_count, 1)
             hub.snapshot_download.assert_not_called()
 
     def test_ensure_llama_heartbeats_hash_and_extraction(self):

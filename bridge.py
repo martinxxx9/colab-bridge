@@ -95,7 +95,10 @@ MANIFEST_REQUIRED_FROM = (1, 4, 10)
 REQUIRED_INSTALL_FILES = (
     "Colab-Bridge.exe",
     "colab_t3.py",
+    "win32_proc.py",
     "studio.py",
+    "ui_theme.py",
+    "ui_widgets.py",
     "models.py",
     "backends.py",
     "bridge.py",
@@ -194,6 +197,73 @@ def connection_details(state, lang="en"):
 def client_text(client, lang="en"):
     texts = CLIENTS[client]
     return texts.get(lang, texts["en"])
+
+
+def client_config_snippet(client, *, base_url, api_key, model, context=0, output=0, vision=False, tools=False):
+    """Devuelve un fragmento listo para pegar para Cline, Continue u Open WebUI."""
+    url = str(base_url or "").strip()
+    key = str(api_key or "").strip()
+    model_id = str(model or "").strip()
+    try:
+        ctx_val = max(0, int(context or 0))
+    except (TypeError, ValueError):
+        ctx_val = 0
+    try:
+        out_val = max(0, int(output or 0))
+    except (TypeError, ValueError):
+        out_val = 0
+    has_vision = bool(vision)
+    has_tools = bool(tools)
+    if client == "Cline":
+        return json.dumps({
+            "apiProvider": "openai",
+            "openAiBaseUrl": url,
+            "openAiApiKey": key,
+            "openAiModelId": model_id,
+            "openAiModelInfo": {
+                "maxTokens": out_val,
+                "contextWindow": ctx_val,
+                "supportsImages": has_vision,
+                "supportsPromptCache": False,
+            },
+        }, indent=2, ensure_ascii=False)
+    if client == "Continue":
+        q = lambda val: json.dumps(str(val), ensure_ascii=False)
+        name = model_id or "Colab Bridge"
+        lines = [
+            "models:",
+            f"  - name: {q(name)}",
+            "    provider: openai",
+            f"    apiBase: {q(url)}",
+            f"    apiKey: {q(key)}",
+            f"    model: {q(model_id)}",
+            f"    contextLength: {ctx_val}",
+            "    defaultCompletionOptions:",
+            f"      maxTokens: {out_val}",
+        ]
+        caps = []
+        if has_vision:
+            caps.append("image_input")
+        if has_tools:
+            caps.append("tool_use")
+        if caps:
+            lines.append("    capabilities:")
+            for cap in caps:
+                lines.append(f"      - {cap}")
+        return "\n".join(lines)
+    if client == "Open WebUI":
+        return json.dumps({
+            "OPENAI_API_BASE_URL": url,
+            "OPENAI_API_KEY": key,
+            "model": model_id,
+            "recommended_limits": {
+                "contextLength": ctx_val,
+                "maxTokens": out_val,
+                "vision": has_vision,
+                "tools": has_tools,
+            },
+        }, indent=2, ensure_ascii=False)
+    return ""
 
 
 def client_steps(client, lang="en"):

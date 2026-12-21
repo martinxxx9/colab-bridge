@@ -668,7 +668,8 @@ class TestRemoteCaches(unittest.TestCase):
                 mock.patch.object(agent, "run", side_effect=fake_run), \
                 mock.patch.object(agent, "_vllm_version_status", return_value=("ok", "vanilla 1.0")):
             agent.ensure_vllm("vllm")
-        self.assertFalse(fork_marker.exists())
+        # Cada backend tiene su propio venv aislado: el marker del otro se conserva.
+        self.assertTrue(fork_marker.exists())
         written = json.loads(vanilla_marker.read_text(encoding="utf-8"))
         self.assertEqual(written["backend"], "vllm")
         self.assertEqual(written["version_output"], "vanilla 1.0")

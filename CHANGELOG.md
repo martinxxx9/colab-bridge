@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.6.0 — 2026-12-21
+
+Optimizaciones de rendimiento local/VM, cuantización de KV cache, offload automático MoE, mejoras de productividad en el dashboard y modularización.
+
+### Rendimiento local y VM
+
+- Inspección de procesos en Windows mediante Win32 API (`ctypes`: `OpenProcess`, `GetExitCodeProcess`, `GetProcessTimes`) en `win32_proc.py`, evitando lanzar `tasklist`/`powershell.exe` repetidamente.
+- Verificación SHA-256 acelerada en `remote/agent.py` con `hashlib.file_digest`, hashing paralelo de shards Safetensors y sidecar `.colab-t3-verified.json` (`0o600`) para reutilizar cachés verificadas sin re-hashear decenas de GiB.
+- Instalación de dependencias en la VM con `uv pip install` cuando está disponible (con fallback a `pip`) y entornos virtuales aislados por motor (`vllm` y `vllm-mistral-fork`).
+
+### KV cache cuantizada y offload automático MoE
+
+- Selector de cuantización de KV cache (`F16`/`Q8_0`/`Q4_0` en GGUF con `-ctk`/`-ctv`/`-fa on`; `auto`/`FP8` en vLLM para GPUs CC ≥ 8.9) con recálculo dinámico de VRAM y contexto.
+- Offload automático CPU/RAM (`--cpu-offload` / `--n-cpu-moe`) para modelos MoE grandes (`requires_offload`) cuando la VM dispone de VRAM + RAM suficiente (`MemAvailable`).
+
+### Dashboard y gestión de credenciales
+
+- Botón **Copiar config** con snippets listos para pegar en **Cline** (JSON), **Continue** (YAML) y **Open WebUI** (JSON) usando los límites reales de la sesión.
+- **Opciones → Token de Hugging Face…** para guardar `HF_TOKEN` en el llavero del sistema (con prioridad de variable de entorno si está definida).
+- **Benchmark rápido** integrado en el dashboard (TTFT, velocidad de generación en tok/s y tiempo total vía streaming).
+- **Cambio de modelo en caliente (hot-swap)** manteniendo la VM/GPU activa sin liberar la sesión.
+- **Auto-liberación por inactividad** configurable en Opciones (`Off`, `30 min`, `60 min`, `120 min`).
+
+### Refactor y empaquetado
+
+- Extraídos `ui_theme.py`, `ui_widgets.py` y `win32_proc.py` desde `studio.py` y `colab_t3.py` manteniendo re-exports y actualizando `build_windows.py` y `bridge.REQUIRED_INSTALL_FILES`.
+
 ## 1.5.7 — 2026-12-21
 
 Catálogo con Muse Glimmer 1.5 30B Cyber (`Q3_K_M`, 3 bits) y muestreo recomendado de Muse Glimmer.

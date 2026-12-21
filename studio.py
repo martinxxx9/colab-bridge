@@ -11,24 +11,49 @@ import subprocess
 import sys
 import threading
 import time
-from functools import lru_cache
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from math import cos, tau
-from string import Template
 
-from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile, QProcess
-from PySide6.QtGui import (QColor, QDesktopServices, QPainter, QPen, QPolygonF, QTextCursor, QIcon,
+from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPoint, QLockFile, QProcess
+from PySide6.QtGui import (QColor, QDesktopServices, QTextCursor, QIcon,  # noqa: F401
                            QImage, QPixmap, QTextCharFormat, QActionGroup, QAccessible, QAccessibleEvent)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFrame, QGridLayout,
-    QVBoxLayout, QHBoxLayout, QComboBox, QCheckBox, QLineEdit, QPlainTextEdit, QTextEdit, QProgressBar,
+    QVBoxLayout, QHBoxLayout, QCheckBox, QLineEdit, QPlainTextEdit, QTextEdit, QProgressBar,
     QScrollArea, QMessageBox, QFileDialog, QSizePolicy, QDialog, QTextBrowser, QMenu, QWidgetAction)
 import colab_t3 as cli
 import models
 import bridge
 import galician
 import backends
+import ui_theme
+import ui_widgets
+from ui_theme import (  # noqa: F401
+    PALETTES,
+    _DARK,
+    _QSS,
+    _reduce_motion_registry,
+    build_style,
+    check_icon_path,
+    colors,
+    reduce_motion_enabled,
+)
+from ui_widgets import (  # noqa: F401
+    WAIT_OPTIONS,
+    ActivityBar,
+    Chip,
+    HintLabel,
+    Select,
+    Tile,
+    WaitCombo,
+    button,
+    combo,
+    label,
+    panel,
+    row,
+)
+
+ui_widgets.set_reduce_motion_fn(lambda: reduce_motion_enabled())
 
 ROOT = Path(__file__).resolve().parent
 PY = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
@@ -56,10 +81,159 @@ TASK_DEADLINE = 300
 TASK_DEADLINE_SCALE = {
     "catalog": 0.2, "catalog-health": 0.2, "version": 0.2, "probe": 0.2,
     "recover": 0.2, "state": 0.2, "connection-key": 0.2, "orphan": 0.4,
-    "chat": 1.2, "download": 4.0,
+    "chat": 1.2, "benchmark": 0.4, "download": 4.0,
 }
 # Kinds con efectos externos: no se liberan mientras su hilo siga vivo.
-EFFECTFUL_TASKS = frozenset({"chat", "download"})
+EFFECTFUL_TASKS = frozenset({"chat", "benchmark", "download"})
+IDLE_SHUTDOWN_OPTIONS = (0, 30, 60, 120)
+BENCHMARK_PROMPT = "Count from 1 to 20 separated by spaces. Output only the numbers."
+
+
+def _chat_completions_url(base_url):
+    url = str(base_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if url.endswith("/v1"):
+        return url + "/chat/completions"
+    return url + "/v1/chat/completions"
+
+
+def parse_benchmark_sse_line(line):
+    """Parse one SSE line from an OpenAI-compatible streaming chat completion."""
+    if isinstance(line, (bytes, bytearray)):
+        text = line.decode("utf-8", errors="replace").strip()
+    else:
+        text = str(line or "").strip()
+    if not text or text.startswith(":") or not text.startswith("data:"):
+        return None
+    payload = text[5:].strip()
+    if not payload or payload == "[DONE]":
+        return None
+    try:
+        chunk = json.loads(payload)
+    except ValueError:
+        return None
+    return chunk if isinstance(chunk, dict) else None
+
+
+def summarize_benchmark(ttft_s, total_s, completion_tokens=0, chunk_tokens=0, reported_tok_s=None):
+    """Compute TTFT (ms), decode speed (tok/s), prefill and total time (s)."""
+    try:
+        usage_tokens = max(0, int(completion_tokens or 0))
+    except (TypeError, ValueError):
+        usage_tokens = 0
+    try:
+        stream_tokens = max(0, int(chunk_tokens or 0))
+    except (TypeError, ValueError):
+        stream_tokens = 0
+    tokens = usage_tokens if usage_tokens > 0 else stream_tokens
+    total = max(0.0, float(total_s or 0.0))
+    ttft = max(0.0, float(ttft_s)) if ttft_s is not None else None
+    ttft_ms = round(ttft * 1000.0, 1) if ttft is not None else None
+    prefill_s = round(ttft, 3) if ttft is not None else None
+    decode_s = max(0.0, total - (ttft or 0.0))
+    decode_tok_s = None
+    if tokens > 1 and decode_s > 0.001:
+        decode_tok_s = round(tokens / decode_s, 1)
+    elif tokens > 0 and total > 0.001:
+        decode_tok_s = round(tokens / total, 1)
+    elif reported_tok_s is not None:
+        try:
+            val = float(reported_tok_s)
+            if val > 0:
+                decode_tok_s = round(val, 1)
+        except (TypeError, ValueError):
+            pass
+    return {
+        "ttft_ms": ttft_ms,
+        "decode_tok_s": decode_tok_s,
+        "prefill_s": prefill_s,
+        "total_s": round(total, 2),
+        "tokens": tokens,
+    }
+
+
+def format_benchmark_result(metrics, lang="en"):
+    """Format benchmark metrics for the dashboard status area."""
+    if not isinstance(metrics, dict):
+        return ""
+    parts = []
+    if metrics.get("ttft_ms") is not None:
+        parts.append(f"TTFT {metrics['ttft_ms']:.0f} ms")
+    if metrics.get("decode_tok_s") is not None:
+        parts.append(f"{metrics['decode_tok_s']:.1f} tok/s")
+    if metrics.get("total_s") is not None:
+        lbl = "total"
+        parts.append(f"{lbl} {metrics['total_s']:.2f} s")
+    return "   ·   ".join(parts)
+
+
+def run_streaming_benchmark(base_url, api_key, model, *, timeout=60, max_tokens=64):
+    """Send a small deterministic streaming request and return benchmark metrics."""
+    url = _chat_completions_url(base_url)
+    if not url:
+        raise ValueError("Missing endpoint URL")
+    if api_key and not cli._trusted_endpoint_url(url):
+        raise ValueError("Endpoint not allowed for API key")
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": BENCHMARK_PROMPT}],
+        "max_tokens": int(max_tokens),
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = cli.urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method="POST",
+    )
+    if api_key:
+        req.add_unredirected_header("Authorization", "Bearer " + api_key)
+    handlers = [cli._SafeRedirectHandler(), cli._BoundedHTTPHandler(), cli._BoundedHTTPSHandler()]
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        handlers.append(cli.urllib.request.ProxyHandler({}))
+    opener = cli.urllib.request.build_opener(*handlers)
+    timeout_value = max(1.0, float(timeout))
+    deadline = time.monotonic() + timeout_value
+    started_at = time.monotonic()
+    first_token_at = None
+    chunk_tokens = 0
+    completion_tokens = 0
+    reported_tok_s = None
+    with cli._open_with_deadline(opener, req, deadline, timeout_value) as resp:
+        if getattr(resp, "status", 200) != 200:
+            raise ValueError(f"HTTP {getattr(resp, 'status', '?')}")
+        for raw_line in resp:
+            if time.monotonic() > deadline:
+                raise TimeoutError("benchmark timed out")
+            chunk = parse_benchmark_sse_line(raw_line)
+            if not chunk:
+                continue
+            usage = chunk.get("usage")
+            if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+                try:
+                    completion_tokens = max(completion_tokens, int(usage["completion_tokens"]))
+                except (TypeError, ValueError):
+                    pass
+            timings = chunk.get("timings")
+            if isinstance(timings, dict) and timings.get("predicted_per_second") is not None:
+                reported_tok_s = timings.get("predicted_per_second")
+            choices = chunk.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                delta = choices[0].get("delta") or {}
+                if isinstance(delta, dict):
+                    piece = delta.get("content") or delta.get("reasoning_content") or ""
+                    if isinstance(piece, str) and piece:
+                        if first_token_at is None:
+                            first_token_at = time.monotonic()
+                        chunk_tokens += 1
+    finished_at = time.monotonic()
+    ttft_s = (first_token_at - started_at) if first_token_at is not None else None
+    total_s = finished_at - started_at
+    return summarize_benchmark(ttft_s, total_s, completion_tokens=completion_tokens,
+                               chunk_tokens=chunk_tokens, reported_tok_s=reported_tok_s)
 
 
 def task_deadline(kind):
@@ -204,9 +378,9 @@ def catalog_head_check(path=None, head=None, timeout=CATALOG_HEAD_TIMEOUT):
     checks = []
     def split_files(value):
         return [part.strip() for part in str(value or "").split(",") if part.strip()]
-    for row in rows if isinstance(rows, list) else []:
+    for entry in rows if isinstance(rows, list) else []:
         try:
-            _name, repo, _kind, _q4, _q6, _kv, _limit, *extras = row
+            _name, repo, _kind, _q4, _q6, _kv, _limit, *extras = entry
             projection = extras[0] if extras and extras[0] else ""
             model_file = (extras[1] if len(extras) > 1 and extras[1]
                           else repo.split("/")[1].removesuffix("-GGUF") + "-Q4_K_M.gguf")
@@ -255,7 +429,6 @@ def notification_sound():
         except Exception:
             pass
     QApplication.beep()
-WAIT_OPTIONS = ("30m", "1h", "2h", "3h", "6h", "12h")
 CATEGORIES = [
     ("All", "Todos", "All"),
     ("Coding", "Programación", "Coding"),
@@ -280,6 +453,7 @@ REASON_TEXT = {
     "gpu-unverified": ("Unverified GPU architecture", "Arquitectura de GPU sin verificar", "Arquitectura de GPU sen verificar"),
     "vram": ("Not enough VRAM", "VRAM insuficiente", "VRAM insuficiente"),
     "reduce-context": ("Reduce the context", "Reduce el contexto", "Reduce o contexto"),
+    "cpu-offload": ("Uses CPU/RAM offload", "Usa offload a CPU/RAM", "Usa offload a CPU/RAM"),
     "tight-vram": ("Tight VRAM", "VRAM ajustada", "VRAM axustada"),
     "unknown-format": ("Unknown format", "Formato desconocido", "Formato descoñecido"),
 }
@@ -328,27 +502,6 @@ def pref_bool(prefs, key, default=False):
     if text in ("0", "false", "no", "off", ""):
         return False
     return bool(default)
-
-
-@lru_cache(maxsize=1)
-def _reduce_motion_registry():
-    if os.name == "nt":
-        try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop\WindowMetrics") as key:
-                return str(winreg.QueryValueEx(key, "MinAnimate")[0]).strip() == "0"
-        except OSError:
-            pass
-    return False
-
-
-def reduce_motion_enabled():
-    env = str(os.environ.get("BRIDGE_REDUCE_MOTION", "") or "").strip().casefold()
-    if env in ("1", "true", "yes", "on"):
-        return True
-    if env in ("0", "false", "no", "off"):
-        return False
-    return _reduce_motion_registry()
 
 
 def announce(widget, text, kind=None):
@@ -435,6 +588,8 @@ def _process_info(pid):
     except (TypeError, ValueError):
         return None
     if os.name == "nt":
+        if cli.run_capture is cli._ORIG_RUN_CAPTURE and not cli._win32_pid_alive(pid):
+            return None
         script = (
             f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; "
             "if ($p) { Write-Output ([DateTimeOffset]$p.CreationDate).ToUnixTimeSeconds(); "
@@ -615,469 +770,6 @@ def terminate_process_gracefully(pid, poll=None, grace=5.0):
         except OSError:
             pass
 
-PALETTES = {
-    "dark": dict(
-        window="#0a1220", panel="#121e32", panel2="#0f1a2b", header="#0d1829", footer="#0f1a2b",
-        border="#24395a", divider="#223655", text="#e9f1ff", muted="#9db2d4", strong="#ffffff",
-        tag="#8fb4ff", pill_bg="#1a3157", pill_text="#c3d8ff", pill_hi_bg="#2f5fe6", pill_hi_text="#ffffff",
-        accent="#5b8cff", on_accent="#ffffff", focus="#9ec1ff",
-        input_bg="#0c1729", input_border="#2e466b", input_hover="#152744",
-        btn_bg="#1b2d4a", btn_border="#36527d", btn_text="#e7efff", btn_hover="#25406a",
-        primary="#2f5ad0", primary_hover="#2549b5", primary_border="#7ea1ff",
-        danger_bg="#3b1a24", danger_border="#853a4d", danger_text="#ffb9b2", danger_hover="#54232f",
-        stop_bg="#e03131", stop_hover="#c92a2a", stop_border="#ff6b6b", stop_text="#ffffff",
-        flat="#a9c3ea", flat_hover_bg="#1a3053", flat_hover="#ffffff",
-        alert_bg="#3b1d1d", alert_border="#7d3c3c", alert_text="#ffd0c8",
-        disabled_bg="#182438", disabled_text="#8fa3c4", disabled_border="#2b405f",
-        tile_bg="#14233c", tile_hover="#192b48", tile_border="#2a4166", tile_checked="#1b3763",
-        tile_checked_border="#5b8cff", tile_title="#eef4ff", tile_detail="#a9bfe0", tile_badge="#8fb4ff",
-        tile_disabled="#8fa3c4", tile_bar_on="#4d82ff", tile_bar_off="#3c5a8f", tile_bar_empty="#20314d",
-        ring="#7388ab", ring_checked="#5b8cff",
-        chip=("#b9cdff", "#7ea1ff", "#3b6cf0"), chip_pen="#ffffff", chip_lines="#dce8ff",
-        console_bg="#060c17", console_border="#243c62", console_text="#d5e4ff", console_title="#8fb4ff",
-        bar_bg="#1b2c47", thumb="#2d456b", arrow="#8fa8d0",
-        guide_bg="#0f1b2f", guide_card="#14233c", guide_accent_card="#1a3158", guide_border="#263e63",
-        guide_text="#e9f1ff", guide_muted="#b3c6e4", guide_hi="#8fb4ff", log_error="#ff9b9b",
-        log_ok="#7ee2b8", log_step="#8fc1ff", log_dim="#9db2d4",
-    ),
-    "light": dict(
-        window="#e9eef7", panel="#ffffff", panel2="#f6f8fd", header="#ffffff", footer="#ffffff",
-        border="#cfdaea", divider="#d5dfee", text="#14233c", muted="#516585", strong="#0f1c33",
-        tag="#2f5fe6", pill_bg="#e1eafb", pill_text="#274fae", pill_hi_bg="#2f5fe6", pill_hi_text="#ffffff",
-        accent="#2f5fe6", on_accent="#ffffff", focus="#1d4ed8",
-        input_bg="#ffffff", input_border="#b9c8de", input_hover="#f1f5fd",
-        btn_bg="#e8effc", btn_border="#b6c8e6", btn_text="#1b3763", btn_hover="#d8e6ff",
-        primary="#2f5fe6", primary_hover="#244dc4", primary_border="#2f5fe6",
-        danger_bg="#fdecec", danger_border="#e3a3a3", danger_text="#a92a20", danger_hover="#f9dada",
-        stop_bg="#dc2626", stop_hover="#b91c1c", stop_border="#dc2626", stop_text="#ffffff",
-        flat="#2f5596", flat_hover_bg="#e1eafb", flat_hover="#1f4699",
-        alert_bg="#fdece8", alert_border="#efb6aa", alert_text="#8f2b1c",
-        disabled_bg="#e7ebf2", disabled_text="#5d6b80", disabled_border="#c3cedf",
-        tile_bg="#f8fafe", tile_hover="#f1f5fd", tile_border="#c9d6ea", tile_checked="#e3edff",
-        tile_checked_border="#2f5fe6", tile_title="#14233c", tile_detail="#516585", tile_badge="#2f5fe6",
-        tile_disabled="#5d6b80", tile_bar_on="#2f5fe6", tile_bar_off="#9db8ef", tile_bar_empty="#dfe6f2",
-        ring="#8a9bb5", ring_checked="#2f5fe6",
-        chip=("#b1c7ff", "#7198ff", "#2f5fe6"), chip_pen="#ffffff", chip_lines="#dce8ff",
-        console_bg="#0b1322", console_border="#24395a", console_text="#d5e4ff", console_title="#1e3a8a",
-        bar_bg="#d7e1f2", thumb="#b3c2da", arrow="#516585",
-        guide_bg="#ffffff", guide_card="#f7f9fe", guide_accent_card="#e9f0ff", guide_border="#cfdaea",
-        guide_text="#14233c", guide_muted="#42567a", guide_hi="#2f5fe6", log_error="#ff9b9b",
-        log_ok="#7ee2b8", log_step="#8fc1ff", log_dim="#9db2d4",
-    ),
-}
-_DARK = True
-
-
-def colors():
-    return PALETTES["dark" if _DARK else "light"]
-
-
-_QSS = Template("""
-QWidget { color: $text; font: 10.5pt 'Segoe UI'; }
-QWidget#window, QScrollArea, QWidget#body, QDialog { background: $window; }
-QFrame#header { background: $header; border: 0; border-bottom: 1px solid $divider; }
-QFrame#footer { background: $footer; border: 0; border-top: 1px solid $divider; }
-QFrame#panel { background: $panel; border: 1px solid $border; border-radius: 16px; }
-QFrame#console { background: $panel2; border: 1px solid $border; border-radius: 14px; }
-QFrame#connector { background: $border; border: none; min-height: 1px; max-height: 1px; }
-QLabel { background: transparent; }
-QLabel#brand { font-size: 15pt; font-weight: 700; color: $strong; }
-QLabel#title { font-size: 22.5pt; font-weight: 700; color: $strong; }
-QLabel#section { font-size: 11.25pt; font-weight: 700; color: $strong; }
-QLabel#jobTime { color: $pill_text; background: $pill_bg; border-radius: 10px; padding: 8px 10px; font-family: Consolas, monospace; font-size: 11.25pt; font-weight: 600; }
-QLabel#small { color: $muted; font-size: 9.75pt; }
-QLabel#tag { color: $tag; font-weight: 800; font-size: 9pt; letter-spacing: 1.5px; }
-QLabel#pill { color: $pill_text; background: $pill_bg; border-radius: 13px; padding: 6px 14px; font-weight: 600; font-size: 9.75pt; }
-QLabel#pillActive { color: $pill_hi_text; background: $pill_hi_bg; border-radius: 13px; padding: 6px 14px; font-weight: 700; font-size: 9.75pt; }
-QLabel#balance { color: $pill_text; background: $pill_bg; border-radius: 12px; padding: 5px 12px; font-weight: 600; font-size: 9pt; }
-QLabel#alert { color: $alert_text; background: $alert_bg; border: 1px solid $alert_border; border-radius: 10px; padding: 10px 12px; }
-QLabel#alert:focus { border: 2px solid $focus; }
-QLabel#consoleTitle { color: $console_title; font-size: 8.25pt; font-weight: 800; letter-spacing: 1.5px; }
-QPushButton { background: $btn_bg; color: $btn_text; border: 1px solid $btn_border; border-radius: 10px; padding: 9px 16px; min-height: 20px; font-weight: 600; }
-QPushButton:hover { background: $btn_hover; border-color: $accent; color: $strong; }
-QPushButton:pressed { background: $input_hover; }
-QPushButton:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QPushButton:focus, QPushButton#primary:focus, QPushButton#stop:focus, QPushButton#danger:focus, QPushButton#flat:focus, QPushButton#menuBtn:focus, QPushButton#tile:focus { border: 2px solid $focus; }
-QPushButton#primary { background: $primary; color: $on_accent; border: 1px solid $primary_border; padding: 12px 26px; font-size: 11.25pt; font-weight: 700; }
-QPushButton#primary:hover { background: $primary_hover; border-color: $primary_hover; color: $on_accent; }
-QPushButton#primary:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QPushButton#stop { background: $stop_bg; color: $stop_text; border: 1px solid $stop_border; padding: 11px 24px; font-weight: 700; }
-QPushButton#stop:hover { background: $stop_hover; border-color: $stop_hover; color: $stop_text; }
-QPushButton#danger { background: $danger_bg; color: $danger_text; border: 1px solid $danger_border; }
-QPushButton#danger:hover { background: $danger_hover; border-color: $danger_border; color: $strong; }
-QPushButton#danger:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QPushButton#flat { background: transparent; border: 1px solid transparent; color: $flat; padding: 7px 10px; font-weight: 600; }
-QPushButton#flat:hover { background: $flat_hover_bg; color: $flat_hover; border-color: transparent; }
-QPushButton#flat:disabled { background: transparent; color: $disabled_text; }
-QPushButton#menuBtn { background: $btn_bg; color: $btn_text; border: 1px solid $btn_border; padding: 8px 18px; }
-QPushButton#menuBtn:hover { background: $btn_hover; border-color: $accent; color: $strong; }
-QPushButton#menuBtn:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QPushButton#tile { padding: 0; text-align: left; border-radius: 14px; background: $tile_bg; border: 1px solid $tile_border; }
-QPushButton#tile:hover { background: $tile_hover; border-color: $accent; }
-QPushButton#tile:checked { background: $tile_checked; border: 2px solid $tile_checked_border; }
-QPushButton#tile:checked:focus { border: 2px solid $focus; }
-QPushButton#tile:disabled { background: $disabled_bg; border-color: $disabled_border; }
-QComboBox, QLineEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px 14px; min-height: 20px; selection-background-color: $primary; selection-color: $on_accent; }
-QComboBox { padding-right: 36px; }
-QComboBox:hover, QComboBox:focus, QComboBox:on, QLineEdit:focus { border-color: $accent; background: $input_hover; }
-QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus { border: 2px solid $focus; }
-QComboBox:disabled, QLineEdit:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 36px; border: none; background: transparent; }
-QComboBox::down-arrow { image: none; width: 0px; height: 0px; }
-QComboBox QAbstractItemView { background: $panel; color: $text; border: 1px solid $border; border-radius: 10px; padding: 4px; selection-background-color: $pill_bg; selection-color: $text; }
-QComboBox QAbstractItemView::item { min-height: 30px; padding: 4px 10px; }
-QPlainTextEdit, QTextEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px; selection-background-color: $primary; selection-color: $on_accent; }
-QTextEdit#log { background: $console_bg; color: $console_text; border: 1px solid $console_border; border-radius: 10px; font: 9.75pt 'Cascadia Mono', 'Consolas', monospace; padding: 10px; }
-QTextBrowser#guideBody { background: $guide_bg; border: 1px solid $border; border-radius: 12px; padding: 8px; color: $guide_text; }
-QMenu { background: $panel; color: $text; border: 1px solid $border; border-radius: 12px; padding: 6px; }
-QMenu::item { background: transparent; color: $text; padding: 8px 26px 8px 12px; border-radius: 7px; }
-QMenu::item:selected { background: $btn_hover; color: $strong; }
-QMenu::item:disabled { color: $disabled_text; }
-QMenu::separator { height: 1px; background: $border; margin: 6px 8px; }
-QMenu::indicator { width: 16px; height: 16px; }
-QProgressBar { background: $bar_bg; border: 0; border-radius: 5px; height: 10px; max-height: 10px; }
-QProgressBar::chunk { background: $accent; border-radius: 5px; }
-QCheckBox { spacing: 8px; color: $text; background: transparent; padding: 2px 4px; border: 1px solid transparent; border-radius: 6px; }
-QCheckBox:focus { color: $strong; border: 2px solid $focus; }
-QCheckBox::indicator { width: 18px; height: 18px; border-radius: 5px; border: 1px solid $input_border; background: $input_bg; }
-QCheckBox::indicator:hover { border-color: $accent; }
-QCheckBox::indicator:checked { background: $accent; border-color: $accent; image: url("$check_icon"); }
-QScrollArea { border: 0; background: $window; }
-QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QScrollBar::handle:vertical { background: $thumb; border-radius: 4px; min-height: 36px; }
-QScrollBar::handle:vertical:hover { background: $accent; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; border: none; background: transparent; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-QScrollBar:horizontal { height: 0px; }
-QToolTip { background: $panel; color: $text; border: 1px solid $border; padding: 4px 8px; }
-""")
-
-
-def check_icon_path():
-    folder = cli.state_dir() / "ui"
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "check.png"
-
-    def valid(target):
-        try:
-            if not target.is_file() or target.stat().st_size <= 0:
-                return False
-            image = QImage(str(target))
-            return not image.isNull() and image.width() > 0 and image.height() > 0
-        except OSError:
-            return False
-
-    if not valid(path):
-        image = QImage(28, 28, QImage.Format_ARGB32)
-        image.fill(Qt.transparent)
-        painter = QPainter(image)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#ffffff"), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        painter.drawPolyline(QPolygonF([QPointF(6, 14.5), QPointF(11.5, 20), QPointF(22, 8.5)]))
-        painter.end()
-        temp = folder / "check.png.tmp"
-        try:
-            if image.save(str(temp), "PNG"):
-                os.replace(temp, path)
-            else:
-                image.save(str(path), "PNG")
-        except OSError:
-            image.save(str(path), "PNG")
-        finally:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
-    return path
-
-
-def build_style():
-    data = dict(colors())
-    data["check_icon"] = check_icon_path().as_posix()
-    return _QSS.substitute(data)
-
-
-def label(text, role="small", wrap=False):
-    w = QLabel(text)
-    w.setTextFormat(Qt.PlainText)
-    w.setObjectName(role)
-    w.setWordWrap(wrap)
-    return w
-
-
-def button(text, fn, role=""):
-    w = QPushButton(text)
-    w.setObjectName(role)
-    w.setCursor(Qt.PointingHandCursor)
-    w.clicked.connect(lambda: fn())
-    return w
-
-
-def combo(items):
-    return Select(items)
-
-
-class ActivityBar(QProgressBar):
-    FRAME_INTERVAL_MS = 66  # ~15 fps: animacion ligera incluso en tareas largas
-
-    def __init__(self):
-        super().__init__()
-        self.frames = QTimer(self)
-        self.frames.setTimerType(Qt.PreciseTimer)
-        self.frames.timeout.connect(self.update)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if not reduce_motion_enabled():
-            self.frames.start(self.FRAME_INTERVAL_MS)
-        else:
-            self.frames.stop()
-            self.update()
-
-    def hideEvent(self, event):
-        self.frames.stop()
-        super().hideEvent(event)
-
-    def paintEvent(self, event):
-        colors = PALETTES["dark" if _DARK else "light"]
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(colors["bar_bg"]))
-        width, height = self.width(), self.height()
-        radius = height / 2
-        painter.drawRoundedRect(self.rect(), radius, radius)
-        phase = 0.0 if reduce_motion_enabled() else time.monotonic() % 1.8 / 1.8
-        painter.setBrush(QColor(colors["accent"]))
-        if self.maximum():
-            width *= max(0, self.value()) / self.maximum()
-            painter.drawRoundedRect(QRectF(0, 0, width, height), radius, radius)
-            painter.setBrush(QColor(255, 255, 255, 85))
-        span = width * .23
-        x = (width - span) * (1 - cos(tau * phase)) / 2
-        painter.drawRoundedRect(QRectF(x, 0, span, height), radius, radius)
-        painter.end()
-
-
-class Select(QComboBox):
-    """Desplegable con flecha vectorial moderna (sin el recuadro nativo)."""
-    def __init__(self, items=(), accessible=""):
-        super().__init__()
-        self.setObjectName("select")
-        self.setCursor(Qt.PointingHandCursor)
-        if accessible:
-            self.setAccessibleName(accessible)
-        self.addItems(list(items))
-        self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.setMinimumContentsLength(6)
-
-    def add_option(self, text, value):
-        self.addItem(text, value)
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        c = colors()
-        opened = self.view().isVisible()
-        active = opened or self.underMouse() or self.hasFocus()
-        if not self.isEnabled():
-            color = c["tile_disabled"]
-        else:
-            color = c["accent"] if active else c["arrow"]
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(color), 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.translate(self.width() - 18, self.height() / 2)
-        if opened:
-            p.rotate(180)
-        p.drawPolyline(QPolygonF([QPointF(-5, -2.2), QPointF(0, 2.8), QPointF(5, -2.2)]))
-        p.end()
-
-
-class WaitCombo(Select):
-    def __init__(self):
-        super().__init__(list(WAIT_OPTIONS))
-        self.setObjectName("wait")
-
-
-class HintLabel(QLabel):
-    """Pie del asistente. Ocupado: barra redondeada con acento y texto con margen real."""
-    def __init__(self):
-        super().__init__()
-        self.setTextFormat(Qt.PlainText)
-        self.setObjectName("small")
-        self.setWordWrap(True)
-        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self._busy = False
-        self._announced = ""
-
-    def set_busy(self, busy):
-        busy = bool(busy)
-        self._busy = busy
-        self.setObjectName("jobStatus" if busy else "small")
-        self.setWordWrap(not busy)
-        self.setIndent(0)
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.updateGeometry()
-        self.update()
-
-    def setText(self, text):
-        super().setText(text)
-        if text:
-            self.setAccessibleName(text)
-            self.setAccessibleDescription(text)
-
-    def paintEvent(self, event):
-        if not self._busy:
-            super().paintEvent(event)
-            return
-        c = colors()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(0.5, 0.5, max(1, self.width() - 1), max(1, self.height() - 1))
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(c["pill_bg"]))
-        p.drawRoundedRect(rect, 10, 10)
-        p.setBrush(QColor(c["accent"]))
-        p.drawRoundedRect(QRectF(9, 8, 4, max(8.0, rect.height() - 16)), 2, 2)
-        font = p.font()
-        font.setPointSizeF(11.25)
-        font.setBold(True)
-        p.setFont(font)
-        p.setPen(QColor(c["strong"]))
-        text_rect = rect.adjusted(24, 0, -14, 0)
-        text = p.fontMetrics().elidedText(self.text().replace("\n", " "), Qt.ElideRight, max(0, int(text_rect.width())))
-        p.drawText(text_rect, int(Qt.AlignLeft | Qt.AlignVCenter), text)
-        p.end()
-
-
-def row(*items):
-    layout = QHBoxLayout()
-    layout.setSpacing(10)
-    for item in items:
-        if item is None:
-            layout.addStretch()
-        else:
-            layout.addWidget(item)
-    return layout
-
-
-def panel(horizontal=False, role="panel"):
-    frame = QFrame()
-    frame.setObjectName(role)
-    layout = (QHBoxLayout if horizontal else QVBoxLayout)(frame)
-    if role == "header":
-        layout.setContentsMargins(28, 14, 28, 14)
-        layout.setSpacing(12)
-    elif role == "footer":
-        layout.setContentsMargins(28, 14, 28, 14)
-        layout.setSpacing(10)
-    else:
-        layout.setContentsMargins(22, 15, 22, 15)
-        layout.setSpacing(10)
-    return frame, layout
-
-
-class Chip(QWidget):
-    """Ilustración vectorial de las capas de una GPU."""
-    def __init__(self):
-        super().__init__()
-        self.setFixedSize(144, 96)
-
-    def paintEvent(self, event):
-        c = colors()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        for i in range(3):
-            y = 63 - i * 15
-            p.setPen(QPen(QColor(c["chip_pen"]), 1.5))
-            p.setBrush(QColor(c["chip"][i]))
-            p.drawPolygon(QPolygonF([QPointF(13, y), QPointF(72, y - 28), QPointF(131, y), QPointF(72, y + 28)]))
-        p.setPen(QPen(QColor(c["chip_lines"]), 1.7))
-        for i in range(-2, 3):
-            p.drawLine(51 + i * 6, 32 + i * 3, 73 + i * 6, 22 + i * 3)
-            p.drawLine(71 + i * 6, 43 + i * 3, 93 + i * 6, 33 + i * 3)
-        p.end()
-
-
-class Tile(QPushButton):
-    def __init__(self, title, detail, bars=0, badge=""):
-        super().__init__()
-        self.setObjectName("tile")
-        self.setCheckable(True)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setAccessibleName(" · ".join(part for part in (title, detail, badge) if part))
-        self.setAccessibleDescription(" · ".join(part for part in (title, detail, badge) if part))
-        self.setToolTip(title + "\n" + detail + (("\n" + badge) if badge else ""))
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.height_ = 126 if bars else 104
-        self.setFixedHeight(self.height_)
-        self.setStyleSheet(f"min-height:{self.height_}px;max-height:{self.height_}px;")
-        self.title, self.detail, self.bars, self.badge = title, detail, bars, badge
-        self.gpu_value = None
-        self.searching = False
-        self.search_label = ""
-
-    def set_searching(self, searching, label=""):
-        searching = bool(searching)
-        if self.searching == searching and (not searching or self.search_label == label):
-            return
-        self.searching = searching
-        self.search_label = label
-        self.update()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        c = colors()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        enabled = self.isEnabled()
-        searching = self.searching and enabled
-        active = (self.isChecked() or searching) and enabled
-        color = c["tile_checked_border"] if active else c["ring"]
-        if not enabled:
-            color = c["tile_disabled"]
-        p.setPen(QPen(QColor(color), 1.6))
-        cx, cy = self.width() - 24, 25
-        p.drawEllipse(QPointF(cx, cy), 8, 8)
-        if active:
-            p.setBrush(QColor(color))
-            p.drawEllipse(QPointF(cx, cy), 4, 4)
-        title_c = c["tile_title"] if enabled else c["tile_disabled"]
-        detail_c = c["tile_detail"] if enabled else c["tile_disabled"]
-        badge_c = c["tile_badge"] if enabled else c["tile_disabled"]
-        badge_text = self.badge
-        if searching:
-            badge_text = self.search_label or "…"
-            badge_c = c["tile_checked_border"]
-        for text, y, size, tint, bold in [(self.title, 31, 16, title_c, True),
-                                           (self.detail, 59, 13, detail_c, False),
-                                           (badge_text, 85, 12, badge_c, True)]:
-            font = p.font()
-            font.setPointSizeF(size * 0.75)
-            font.setBold(bold)
-            p.setFont(font)
-            p.setPen(QColor(tint))
-            p.drawText(18, y, p.fontMetrics().elidedText(text, Qt.ElideRight, self.width() - (58 if y == 31 else 34)))
-        if self.bars:
-            p.setPen(Qt.NoPen)
-            width = (self.width() - 36) / 12
-            for i in range(12):
-                if i < self.bars:
-                    tint = c["tile_bar_on"] if (self.isChecked() or searching) else c["tile_bar_off"]
-                else:
-                    tint = c["tile_bar_empty"]
-                if not enabled:
-                    tint = c["disabled_bg"]
-                p.setBrush(QColor(tint))
-                p.drawRoundedRect(QRectF(18 + i * width, 100, width - 3, 8), 2.5, 2.5)
-        if searching:
-            p.setPen(QPen(QColor(c["tile_checked_border"]), 2))
-            p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(QRectF(1.5, 1.5, self.width() - 3, self.height() - 3), 12.5, 12.5)
-        p.end()
-
 
 LOG_MAX_BLOCKS = 1500
 LOG_MAX_CHARS = 256 * 1024
@@ -1158,6 +850,14 @@ class Studio(QWidget):
             self.client = "T3 Code"
         self.api_only = self.client not in ("T3 Code", "OpenCode")
         self.exit_after_down = False
+        try:
+            saved_idle = int(self.prefs.value("idle_shutdown_min", 0) or 0)
+        except (TypeError, ValueError):
+            saved_idle = 0
+        self.idle_shutdown_min = saved_idle if saved_idle in IDLE_SHUTDOWN_OPTIONS else 0
+        self.last_activity_at = time.monotonic()
+        self._idle_shutdown_triggered = False
+        self._last_benchmark = None
         self.retry_at = 0
         self.transcript = []
         self.tasks = set()
@@ -1514,6 +1214,7 @@ class Studio(QWidget):
                 selected = (getattr(previous, "repo", ""), getattr(previous, "file", ""), context)
             snapshot.update(query=self.query.text(), remote=self.remote,
                             quant=self.quant.currentText(), context=self.context.currentText(),
+                            kv_cache=self.kv_cache.currentData(),
                             backend=self.backend.currentData(), category=self.category.currentData(),
                             vision=self.vision.isChecked(), fits_only=self.fits_only.isChecked(),
                             selected=selected)
@@ -1525,7 +1226,7 @@ class Studio(QWidget):
         for name in ("action", "cancel", "restart_update", "back", "login", "release",
                      "help_btn", "details", "options", "copy_log_btn", "clear_log_btn",
                      "auth", "send_btn", "google_link", "log", "wait", "ram", "drive",
-                     "automatic", "destination", "quant", "context", "category", "backend",
+                     "automatic", "destination", "quant", "context", "kv_cache", "category", "backend",
                      "vision", "fits_only", "query", "alert_copy"):
             if getattr(self, name, None) is widget:
                 return (name, 0)
@@ -1561,13 +1262,16 @@ class Studio(QWidget):
             self.install_auto = bool(snapshot.get("automatic"))
             self.last_ram = bool(snapshot.get("ram"))
         elif self.page == 1 and hasattr(self, "query"):
-            widgets = [self.quant, self.context, self.category, self.backend, self.vision, self.fits_only]
+            widgets = [self.quant, self.context, self.kv_cache, self.category, self.backend, self.vision, self.fits_only]
             for widget in widgets:
                 widget.blockSignals(True)
             try:
                 category = snapshot.get("category") or "All"
                 self.quant.setCurrentText(snapshot.get("quant") or "Q4_K_M")
                 self.context.setCurrentText(snapshot.get("context") or "Auto")
+                kv_index = self.kv_cache.findData(snapshot.get("kv_cache") or "auto")
+                if kv_index >= 0:
+                    self.kv_cache.setCurrentIndex(kv_index)
                 backend_index = self.backend.findData(snapshot.get("backend"))
                 if backend_index >= 0:
                     self.backend.setCurrentIndex(backend_index)
@@ -1740,6 +1444,7 @@ class Studio(QWidget):
         global _DARK
         self.dark = bool(dark)
         _DARK = self.dark
+        ui_theme.set_dark(self.dark)
         self.setProperty("dark", self.dark)
         app = QApplication.instance()
         if app is not None:
@@ -1768,6 +1473,20 @@ class Studio(QWidget):
             action.setCheckable(True)
             action.setChecked(pref_bool(self.prefs, key, default))
             action.toggled.connect(lambda checked, k=key: self.preference(k, checked))
+        self.options_menu.addAction(self.t("Hugging Face token…", "Token de Hugging Face…"),
+                                    self.hf_token_dialog)
+        self.idle_menu = self.options_menu.addMenu(
+            self.t("Auto-release when idle", "Liberar automáticamente al estar inactivo"))
+        idle_group = QActionGroup(self.idle_menu)
+        idle_group.setExclusive(True)
+        for minutes in IDLE_SHUTDOWN_OPTIONS:
+            label_text = (self.t("Off", "Desactivado") if minutes == 0
+                          else f"{minutes} min")
+            idle_action = self.idle_menu.addAction(label_text)
+            idle_action.setCheckable(True)
+            idle_action.setChecked(self.idle_shutdown_min == minutes)
+            idle_group.addAction(idle_action)
+            idle_action.triggered.connect(lambda checked=False, m=minutes: self.set_idle_shutdown(m))
         self.options_menu.addSeparator()
         self.language_menu = self.options_menu.addMenu(self.t("Language", "Idioma"))
         group = QActionGroup(self.language_menu)
@@ -1796,6 +1515,122 @@ class Studio(QWidget):
     def open_menu(self):
         self.sync_menu_state()
         self.options_menu.exec(self.options.mapToGlobal(QPoint(0, self.options.height() + 4)))
+
+    def _has_hf_token(self):
+        try:
+            return bool(cli._local_hf_token())
+        except cli.ToolError:
+            return False
+
+    def hf_token_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.t("Hugging Face token", "Token de Hugging Face"))
+        dialog.setMinimumWidth(420)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        status_label = label("", "small", True)
+        layout.addWidget(status_label)
+        info_label = label(
+            self.t("The token is stored in the system keyring and never displayed in plain text.",
+                   "El token se guarda en el llavero del sistema y nunca se muestra en texto plano."),
+            "small", True)
+        layout.addWidget(info_label)
+        token_edit = QLineEdit()
+        token_edit.setEchoMode(QLineEdit.Password)
+        token_edit.setPlaceholderText("hf_...")
+        token_edit.setAccessibleName(self.t("Hugging Face token", "Token de Hugging Face"))
+        layout.addWidget(token_edit)
+
+        def refresh_status():
+            env_set = bool((os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip())
+            keyring_set = bool(cli.load_hf_token())
+            if env_set:
+                status_label.setText(self.t(
+                    "Configured via environment variable (HF_TOKEN / HUGGING_FACE_HUB_TOKEN).",
+                    "Configurado mediante variable de entorno (HF_TOKEN / HUGGING_FACE_HUB_TOKEN)."))
+            elif keyring_set:
+                status_label.setText(self.t(
+                    "Configured in the system keyring.",
+                    "Configurado en el llavero del sistema."))
+            else:
+                status_label.setText(self.t(
+                    "No token saved.",
+                    "No hay ningún token guardado."))
+
+        def do_save():
+            raw = token_edit.text().strip()
+            if not raw:
+                status_label.setText(self.t("Enter a valid Hugging Face token.",
+                                            "Introduce un token de Hugging Face válido."))
+                return
+            try:
+                cli.save_hf_token(raw)
+            except cli.ToolError as exc:
+                status_label.setText(str(exc))
+                return
+            if raw not in self._log_secrets:
+                self._log_secrets.append(raw)
+            token_edit.clear()
+            refresh_status()
+            self.hint.setText(self.t("Token saved to the system keyring.",
+                                     "Token guardado en el llavero del sistema."))
+            dialog.accept()
+
+        def do_clear():
+            if cli.clear_hf_token():
+                token_edit.clear()
+                refresh_status()
+                self.hint.setText(self.t("Token removed from the system keyring.",
+                                         "Token eliminado del llavero del sistema."))
+            else:
+                status_label.setText(self.t("Could not remove the token from the keyring.",
+                                            "No se pudo eliminar el token del llavero."))
+
+        refresh_status()
+        save_btn = button(self.t("Save", "Guardar"), do_save, "primary")
+        clear_btn = button(self.t("Clear", "Borrar"), do_clear)
+        cancel_btn = button(self.t("Cancel", "Cancelar"), dialog.reject)
+        layout.addLayout(row(clear_btn, None, cancel_btn, save_btn))
+        dialog.exec()
+
+    def set_idle_shutdown(self, minutes):
+        try:
+            value = int(minutes)
+        except (TypeError, ValueError):
+            value = 0
+        if value not in IDLE_SHUTDOWN_OPTIONS:
+            value = 0
+        self.idle_shutdown_min = value
+        self.save_preference("idle_shutdown_min", value)
+        self.mark_activity()
+
+    def mark_activity(self):
+        self.last_activity_at = time.monotonic()
+        self._idle_shutdown_triggered = False
+
+    def _check_idle_shutdown(self, now=None):
+        minutes = getattr(self, "idle_shutdown_min", 0)
+        if minutes <= 0 or getattr(self, "_idle_shutdown_triggered", False):
+            return False
+        if not self.has_gpu() or self.job:
+            return False
+        if "chat" in self.tasks or "benchmark" in self.tasks:
+            return False
+        if now is None:
+            now = time.monotonic()
+        last = getattr(self, "last_activity_at", now)
+        if now - last < minutes * 60:
+            return False
+        self._idle_shutdown_triggered = True
+        msg = self.t(
+            f"Idle for {minutes} min; releasing GPU automatically.",
+            f"Inactivo durante {minutes} min; liberando GPU automáticamente.",
+            f"Inactivo durante {minutes} min; liberando GPU automaticamente.")
+        self.append_log(f"[idle] {msg}\n")
+        self.hint.setText(msg)
+        self.run(["down", "--session", self.session])
+        return True
 
     # ------------------------------------------------------------------ guía y segunda plano
     def choose_client(self, name):
@@ -1940,6 +1775,8 @@ class Studio(QWidget):
         self.task_generations[kind] = self.task_generations.get(kind, 0) + 1
         if kind == "chat" and hasattr(self, "chat_send"):
             self.chat_send.setEnabled(True)
+        elif kind == "benchmark" and hasattr(self, "benchmark_btn"):
+            self.benchmark_btn.setEnabled(True)
         return True
 
     def _task_completed(self, kind, generation, data):
@@ -2167,7 +2004,7 @@ class Studio(QWidget):
             if isinstance(data, dict) and self.page == 2:
                 self.connection = data
             return
-        if self._closing and kind in ("download", "version", "version-manual", "chat"):
+        if self._closing and kind in ("download", "version", "version-manual", "chat", "benchmark"):
             return
         if kind == "recover":
             if self.recovery_superseded or self.job or self.page != 0:
@@ -2194,6 +2031,24 @@ class Studio(QWidget):
             self.transcript = self.transcript[-12:]
             if speed:
                 self.set_speed(f"{speed:.1f}", "chat")
+            return
+        if kind == "benchmark":
+            if hasattr(self, "benchmark_btn"):
+                self.benchmark_btn.setEnabled(True)
+            if isinstance(data, Exception):
+                err_msg = self.t("Benchmark failed.", "Error al medir la velocidad.")
+                if hasattr(self, "benchmark_label"):
+                    self.benchmark_label.setText(err_msg)
+                self.hint.setText(err_msg)
+                return
+            self._last_benchmark = data
+            formatted = format_benchmark_result(data, self.lang)
+            if hasattr(self, "benchmark_label"):
+                self.benchmark_label.setText(formatted)
+            if isinstance(data, dict) and data.get("decode_tok_s") is not None:
+                self.set_speed(f"{data['decode_tok_s']:.1f}", "test")
+            if formatted:
+                self.hint.setText(formatted)
             return
         if isinstance(data, Exception):
             if kind in ("catalog", "version"):
@@ -2239,6 +2094,7 @@ class Studio(QWidget):
             self.selected = (models.Model(st["display_name"], st["repo"], st["model_file"], "Recuperado", 0, 0, st["context"]), st["context"])
             self.buffer = "TOOLS=ok" if st.get("tools_ok") else ""
             self.pending = True
+            self.mark_activity()
             self.show_page(2)
             self.hint.setText(self.t("Session recovered. ", "Sesión recuperada. ") + bridge.client_text(self.client, self.lang))
             if not online:
@@ -2442,6 +2298,7 @@ class Studio(QWidget):
             if not question.text().strip() or "chat" in self.tasks:
                 return
             self.last_question = question.text().strip()
+            self.mark_activity()
             self.history.appendPlainText(self.t("You", "Tú") + " · " + self.last_question)
             question.clear()
             self.chat_send.setEnabled(False)
@@ -2703,6 +2560,16 @@ class Studio(QWidget):
             saved_context = "Auto"
         self.context = Select(context_options, self.t("Context", "Contexto"))
         self.context.setCurrentText(saved_context)
+        self.kv_cache = Select()
+        self.kv_cache.add_option("Auto / F16", "auto")
+        self.kv_cache.add_option("Q8_0 (2× ctx)", "q8_0")
+        self.kv_cache.add_option("Q4_0 (3.5× ctx)", "q4_0")
+        self.kv_cache.add_option("FP8 (2× ctx)", "fp8")
+        saved_kv = str(self.prefs.value("kv_cache", "auto") or "auto").lower()
+        kv_index = self.kv_cache.findData(saved_kv)
+        if kv_index >= 0:
+            self.kv_cache.setCurrentIndex(kv_index)
+        self.kv_cache.setAccessibleName(self.t("KV cache", "Caché KV"))
         self.backend = Select()
         self.backend.add_option(self.t("Engine: Automatic", "Motor: Automático"), "auto")
         for motor in backends.BACKENDS.values():
@@ -2745,6 +2612,11 @@ class Studio(QWidget):
             filters.addWidget(caption, 2, column)
             filters.addWidget(field, 3, column, Qt.AlignLeft)
         filters.addWidget(self.fits_only, 3, 2)
+        kv_caption = label(self.t("KV cache", "Caché KV"), "section")
+        kv_caption.setBuddy(self.kv_cache)
+        self.filter_labels.append((kv_caption, self.kv_cache))
+        filters.addWidget(kv_caption, 4, 0)
+        filters.addWidget(self.kv_cache, 5, 0)
         filters.setColumnStretch(0, 1)
         filters.setColumnStretch(1, 1)
         filters.setColumnStretch(2, 0)
@@ -2772,6 +2644,7 @@ class Studio(QWidget):
         self.box.addLayout(self.grid)
         self.quant.currentIndexChanged.connect(lambda _=0: self._on_filter_change("quant", self.quant.currentText()))
         self.context.currentIndexChanged.connect(lambda _=0: self._on_filter_change("context", self.context.currentText()))
+        self.kv_cache.currentIndexChanged.connect(lambda _=0: self._on_filter_change("kv_cache", self.kv_cache.currentData()))
         self.category.currentIndexChanged.connect(self.refresh)
         self.backend.currentIndexChanged.connect(lambda _=0: self._on_filter_change("backend", self.backend.currentData()))
         self.vision.toggled.connect(lambda checked: self._on_bool_filter("vision", checked))
@@ -2780,6 +2653,33 @@ class Studio(QWidget):
 
     def available(self):
         return self.info["vram_gib"] if self.info.get("server_running") else self.info.get("free_gib") or 0
+
+    def available_ram(self):
+        if not isinstance(self.info, dict):
+            return 0.0
+        if self.info.get("ram_gib") is not None:
+            try:
+                return max(0.0, float(self.info["ram_gib"]))
+            except (TypeError, ValueError):
+                pass
+        try:
+            total = float(self.info["ram_total"])
+            used = float(self.info.get("ram_used") or 0)
+            if total > 0:
+                if self.info.get("server_running"):
+                    return max(0.0, total / 2**30)
+                return max(0.0, (total - used) / 2**30)
+        except (KeyError, TypeError, ValueError):
+            pass
+        return 0.0
+
+    def _effective_kv_cache(self, model):
+        raw = str(self.kv_cache.currentData() or "auto").lower() if hasattr(self, "kv_cache") else "auto"
+        if model.format == "gguf" and raw in ("q8_0", "q4_0"):
+            return raw
+        if model.format == "safetensors" and raw == "fp8":
+            return raw
+        return "f16"
 
     def reset(self):
         self.serial += 1
@@ -2889,11 +2789,14 @@ class Studio(QWidget):
                 if chosen_backend != "auto" and m.backend != chosen_backend:
                     continue
                 requested = 0 if not self.context.currentIndex() else int(self.context.currentText())
-                ctx = m.context(self.available(), self.vision.isChecked(), requested)
+                kv = self._effective_kv_cache(m)
+                ram = self.available_ram()
+                ctx = m.context(self.available(), self.vision.isChecked(), requested,
+                                kv_cache=kv, ram_gib=ram)
                 state, reason = m.compatibility(
                     self.info.get("gpu_name", ""), self.available(),
                     self.info.get("compute_capability"), ctx or 4096,
-                    vision=self.vision.isChecked())
+                    vision=self.vision.isChecked(), kv_cache=kv, ram_gib=ram)
                 if not m.backend:
                     state, reason = "incompatible", "unknown-architecture"
                 if state == "incompatible":
@@ -2909,6 +2812,8 @@ class Studio(QWidget):
                     badge = (f"{ctx:,} tokens" +
                              (self.t("   ·   Vision", "   ·   Visión")
                               if (m.projection or m.vision) and self.vision.isChecked() else "") +
+                             (self.t("   ·   CPU/RAM offload", "   ·   Offload CPU/RAM")
+                              if reason == "cpu-offload" else "") +
                              (self.t("   ·   Limited", "   ·   Limitado") if state == "limited" else ""))
                 if m.gated:
                     badge += self.t("   ·   Gated (HF token)", "   ·   Gated (token HF)",
@@ -2948,6 +2853,8 @@ class Studio(QWidget):
 
     def model_detail_fields(self, model, ctx):
         vision = bool((model.projection or model.vision) and self.vision.isChecked())
+        kv = self._effective_kv_cache(model)
+        ram = self.available_ram()
         fields = [
             ("Hugging Face", model.repo),
             (self.t("File", "Archivo"), model.file),
@@ -2961,7 +2868,7 @@ class Studio(QWidget):
             (self.t("Profile context limit", "Límite de contexto del perfil"), f"{model.limit:,} tokens"),
             (self.t("Available VRAM", "VRAM disponible"), f"{self.available():.1f} GiB"),
             (self.t("Estimated VRAM", "VRAM estimada"),
-             f"{model.memory(ctx, vision):.1f} GiB · {ctx:,} tokens" if ctx else
+             f"{model.memory(ctx, vision, kv_cache=kv):.1f} GiB · {ctx:,} tokens" if ctx else
              self.t("Does not fit or exceeds context", "No cabe o supera el contexto")),
         ]
         fields += [
@@ -2984,7 +2891,7 @@ class Studio(QWidget):
         state, reason = model.compatibility(
             self.info.get("gpu_name", ""), self.available(),
             self.info.get("compute_capability"), ctx or 4096,
-            vision=self.vision.isChecked())
+            vision=self.vision.isChecked(), kv_cache=kv, ram_gib=ram)
         compat = {"compatible": self.t("Compatible", "Compatible"),
                   "limited": self.t("Compatible with limitations", "Compatible con limitaciones"),
                   "incompatible": self.t("Incompatible with this GPU", "Incompatible con esta GPU")}[state]
@@ -3032,10 +2939,16 @@ class Studio(QWidget):
                 f"{m.memory(ctx, self.vision.isChecked()):.1f} GiB " +
                 self.t("estimated with context", "estimados con contexto"))
         if m.gated:
-            hint += "   ·   " + self.t(
-                "Gated model: set HF_TOKEN before installing",
-                "Modelo gated: define HF_TOKEN antes de instalar",
-                "Modelo gated: define HF_TOKEN antes de instalar")
+            if self._has_hf_token():
+                hint += "   ·   " + self.t(
+                    "Gated model (HF token configured)",
+                    "Modelo gated (token HF configurado)",
+                    "Modelo gated (token HF configurado)")
+            else:
+                hint += "   ·   " + self.t(
+                    "Gated model: set HF_TOKEN before installing",
+                    "Modelo gated: define HF_TOKEN antes de instalar",
+                    "Modelo gated: define HF_TOKEN antes de instalar")
         self.hint.setText(hint)
         self.action.setEnabled(not self.job)
 
@@ -3114,18 +3027,33 @@ class Studio(QWidget):
             # El llavero se resuelve en segundo plano, nunca en el hilo UI.
             self.background("connection-key", cli.load_state)
         l.addWidget(label(self.t("Model  ", "Modelo  ") + st.get("resolved_model_id", st.get("alias", "")), "small", True))
-        l.addLayout(row(button(self.t("Copy URL", "Copiar URL"), lambda: self.copy_field("tunnel_url")),
+        copy_buttons = [button(self.t("Copy URL", "Copiar URL"), lambda: self.copy_field("tunnel_url")),
                         button(self.t("Copy model", "Copiar modelo"), lambda: self.copy_field("resolved_model_id")),
-                        button(self.t("Copy key", "Copiar clave"), lambda: self.copy_field("api_key")), None))
-        l.addLayout(row(button(self.t("Change model", "Cambiar modelo"), lambda: self.show_page(1)),
+                        button(self.t("Copy key", "Copiar clave"), lambda: self.copy_field("api_key"))]
+        if self.client in ("Cline", "Continue", "Open WebUI"):
+            copy_buttons.append(button(self.t("Copy config", "Copiar config"), self.copy_client_config))
+        l.addLayout(row(*copy_buttons, None))
+        self.change_model_btn = button(self.t("Change model", "Cambiar modelo"), self.change_model)
+        self.change_model_btn.setToolTip(self.t(
+            "Change model while keeping the active VM and GPU (hot-swap).",
+            "Cambiar modelo manteniendo la VM y la GPU activas (hot-swap)."))
+        l.addLayout(row(self.change_model_btn,
                         button(self.t("Refresh data", "Actualizar datos"), self.poll), None))
         self.box.addWidget(card)
         self.hardware = label(self.t("Checking GPU usage…", "Consultando uso de GPU…"), "small", True)
         l.addWidget(self.hardware)
         self.cost = label(self.t("Usage pending", "Consumo pendiente"), "small", True)
         l.addWidget(self.cost)
+        bench_text = (format_benchmark_result(self._last_benchmark, self.lang)
+                      if getattr(self, "_last_benchmark", None)
+                      else self.t("No benchmark yet", "Sin prueba de velocidad aún"))
+        self.benchmark_label = label(bench_text, "small", True)
+        l.addWidget(self.benchmark_label)
         self.box.addWidget(label(bridge.client_text(self.client, self.lang), "small", True))
+        self.benchmark_btn = button(self.t("Benchmark", "Probar velocidad"), self.run_benchmark)
+        self.benchmark_btn.setEnabled("benchmark" not in self.tasks)
         extra_buttons = [button(self.t("Test chat", "Probar chat"), self.chat),
+                         self.benchmark_btn,
                          button(self.t("Restore SSH", "Recuperar SSH"), lambda: self.run(["reconnect"]))]
         if not self.api_only and self.client == "OpenCode":
             extra_buttons.append(button(self.t("Copy test command", "Copiar comando de prueba"), self.copy_test))
@@ -3155,6 +3083,52 @@ class Studio(QWidget):
                 if clipboard.text() == value:
                     clipboard.clear()
             QTimer.singleShot(45000, clear_key)
+
+    def copy_client_config(self):
+        st = getattr(self, "connection", None) or {}
+        base_url = st.get("tunnel_url") or ""
+        api_key = st.get("api_key") or ""
+        model = st.get("resolved_model_id") or st.get("alias") or ""
+        if not base_url or not api_key or not model:
+            return self.error(self.t("Connection data not available.", "Dato de conexión no disponible."))
+        details = bridge.connection_details(st, self.lang)
+        snippet = bridge.client_config_snippet(
+            self.client, base_url=base_url, api_key=api_key, model=model,
+            context=details["context"], output=details["output"],
+            vision=details["vision"], tools=details["tools"],
+        )
+        if not snippet:
+            return
+        clipboard = QApplication.clipboard()
+        clipboard.setText(snippet)
+        self.hint.setText(self.t(
+            "Config copied for 45 s. It may remain in the clipboard history.",
+            "Configuración copiada durante 45 s. Puede permanecer en el historial del portapapeles."))
+        def clear_cfg():
+            if clipboard.text() == snippet:
+                clipboard.clear()
+        QTimer.singleShot(45000, clear_cfg)
+
+    def change_model(self):
+        """Return to model selection while keeping the current VM and GPU active."""
+        self.mark_activity()
+        self.show_page(1)
+
+    def run_benchmark(self):
+        if "benchmark" in self.tasks:
+            return
+        st = getattr(self, "connection", None) or {}
+        base_url = st.get("tunnel_url") or ""
+        api_key = st.get("api_key") or ""
+        model = st.get("resolved_model_id") or st.get("alias") or ""
+        if not base_url or not model:
+            return self.error(self.t("Connection data not available.", "Dato de conexión no disponible."))
+        self.mark_activity()
+        if hasattr(self, "benchmark_btn"):
+            self.benchmark_btn.setEnabled(False)
+        if hasattr(self, "benchmark_label"):
+            self.benchmark_label.setText(self.t("Running benchmark…", "Midiendo velocidad…"))
+        self.background("benchmark", lambda: run_streaming_benchmark(base_url, api_key, model))
 
     def poll(self):
         try:
@@ -3312,6 +3286,12 @@ class Studio(QWidget):
                 self.offline_streak = 0
                 self.run(["reconnect"])
             if status_ok is not False:
+                if info.get("utilization") is not None:
+                    try:
+                        if float(info["utilization"]) > 5.0:
+                            self.mark_activity()
+                    except (TypeError, ValueError):
+                        pass
                 if info.get("temperature") is not None:
                     self.hardware.setText(f"{self.t('Temperature', 'Temperatura')}  {info['temperature']} °C     ·     GPU  {info['utilization']} %")
                 if info.get("vram_gib") and info.get("free_gib") is not None:
@@ -3376,6 +3356,7 @@ class Studio(QWidget):
             self.elapsed.setText(text)
         if self.page in (1, 2) and now >= self.next_poll:
             self.poll()
+        self._check_idle_shutdown(now)
         if now >= self.next_catalog_check:
             self.next_catalog_check = now + CATALOG_HEALTH_INTERVAL
             self.check_catalog_health()
@@ -3413,11 +3394,14 @@ class Studio(QWidget):
         elif self.page == 1 and self.selected:
             m, ctx = self.selected
             requested = 0 if not self.context.currentIndex() else int(self.context.currentText())
-            ctx = m.context(self.available(), self.vision.isChecked(), requested)
+            kv = self._effective_kv_cache(m)
+            ram = self.available_ram()
+            ctx = m.context(self.available(), self.vision.isChecked(), requested,
+                            kv_cache=kv, ram_gib=ram)
             state, reason = m.compatibility(
                 self.info.get("gpu_name", ""), self.available(),
                 self.info.get("compute_capability"), ctx or 4096,
-                vision=self.vision.isChecked())
+                vision=self.vision.isChecked(), kv_cache=kv, ram_gib=ram)
             if not m.backend:
                 state = "incompatible"
             if state == "incompatible" or not ctx:
@@ -3426,14 +3410,15 @@ class Studio(QWidget):
                                   "Este modelo xa non é compatible co estado actual da GPU."))
                 self.refresh()
                 return
-            if m.gated and not models.hf_token():
+            if m.gated and not self._has_hf_token():
                 self.error(self.t(
-                    "Gated model: set HF_TOKEN in the environment before installing.",
-                    "Modelo gated: define HF_TOKEN en el entorno antes de instalar.",
-                    "Modelo gated: define HF_TOKEN no contorno antes de instalar."))
+                    "Gated model: set HF_TOKEN or save it in Options → Hugging Face token…",
+                    "Modelo gated: define HF_TOKEN o guárdalo en Opciones → Token de Hugging Face…",
+                    "Modelo gated: define HF_TOKEN ou gárdao en Opcións → Token de Hugging Face…"))
                 return
+            self.mark_activity()
             self.selected = (m, ctx)
-            args = m.args(ctx, self.vision.isChecked())
+            args = m.args(ctx, self.vision.isChecked(), kv_cache=kv)
             args.extend(["--secure", "--client", self.client])
             if getattr(self, "use_drive", False):
                 args.append("--drive")
