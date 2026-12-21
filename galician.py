@@ -278,7 +278,6 @@ TEXT = {
     'Gated — requiere token de Hugging Face': 'Gated — require token de Hugging Face',
     '   ·   Gated (token HF)': '   ·   Gated (token HF)',
     'Modelo gated: define HF_TOKEN antes de instalar': 'Modelo gated: define HF_TOKEN antes de instalar',
-    'Modelo gated: define HF_TOKEN en el entorno antes de instalar.': 'Modelo gated: define HF_TOKEN no contorno antes de instalar.',
     'Caché KV': 'Caché KV',
     '   ·   Offload CPU/RAM': '   ·   Offload CPU/RAM',
     'Copiar config': 'Copiar config',
