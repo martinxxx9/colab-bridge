@@ -56,10 +56,159 @@ TASK_DEADLINE = 300
 TASK_DEADLINE_SCALE = {
     "catalog": 0.2, "catalog-health": 0.2, "version": 0.2, "probe": 0.2,
     "recover": 0.2, "state": 0.2, "connection-key": 0.2, "orphan": 0.4,
-    "chat": 1.2, "download": 4.0,
+    "chat": 1.2, "benchmark": 0.4, "download": 4.0,
 }
 # Kinds con efectos externos: no se liberan mientras su hilo siga vivo.
-EFFECTFUL_TASKS = frozenset({"chat", "download"})
+EFFECTFUL_TASKS = frozenset({"chat", "benchmark", "download"})
+IDLE_SHUTDOWN_OPTIONS = (0, 30, 60, 120)
+BENCHMARK_PROMPT = "Count from 1 to 20 separated by spaces. Output only the numbers."
+
+
+def _chat_completions_url(base_url):
+    url = str(base_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if url.endswith("/v1"):
+        return url + "/chat/completions"
+    return url + "/v1/chat/completions"
+
+
+def parse_benchmark_sse_line(line):
+    """Parse one SSE line from an OpenAI-compatible streaming chat completion."""
+    if isinstance(line, (bytes, bytearray)):
+        text = line.decode("utf-8", errors="replace").strip()
+    else:
+        text = str(line or "").strip()
+    if not text or text.startswith(":") or not text.startswith("data:"):
+        return None
+    payload = text[5:].strip()
+    if not payload or payload == "[DONE]":
+        return None
+    try:
+        chunk = json.loads(payload)
+    except ValueError:
+        return None
+    return chunk if isinstance(chunk, dict) else None
+
+
+def summarize_benchmark(ttft_s, total_s, completion_tokens=0, chunk_tokens=0, reported_tok_s=None):
+    """Compute TTFT (ms), decode speed (tok/s), prefill and total time (s)."""
+    try:
+        usage_tokens = max(0, int(completion_tokens or 0))
+    except (TypeError, ValueError):
+        usage_tokens = 0
+    try:
+        stream_tokens = max(0, int(chunk_tokens or 0))
+    except (TypeError, ValueError):
+        stream_tokens = 0
+    tokens = usage_tokens if usage_tokens > 0 else stream_tokens
+    total = max(0.0, float(total_s or 0.0))
+    ttft = max(0.0, float(ttft_s)) if ttft_s is not None else None
+    ttft_ms = round(ttft * 1000.0, 1) if ttft is not None else None
+    prefill_s = round(ttft, 3) if ttft is not None else None
+    decode_s = max(0.0, total - (ttft or 0.0))
+    decode_tok_s = None
+    if tokens > 1 and decode_s > 0.001:
+        decode_tok_s = round(tokens / decode_s, 1)
+    elif tokens > 0 and total > 0.001:
+        decode_tok_s = round(tokens / total, 1)
+    elif reported_tok_s is not None:
+        try:
+            val = float(reported_tok_s)
+            if val > 0:
+                decode_tok_s = round(val, 1)
+        except (TypeError, ValueError):
+            pass
+    return {
+        "ttft_ms": ttft_ms,
+        "decode_tok_s": decode_tok_s,
+        "prefill_s": prefill_s,
+        "total_s": round(total, 2),
+        "tokens": tokens,
+    }
+
+
+def format_benchmark_result(metrics, lang="en"):
+    """Format benchmark metrics for the dashboard status area."""
+    if not isinstance(metrics, dict):
+        return ""
+    parts = []
+    if metrics.get("ttft_ms") is not None:
+        parts.append(f"TTFT {metrics['ttft_ms']:.0f} ms")
+    if metrics.get("decode_tok_s") is not None:
+        parts.append(f"{metrics['decode_tok_s']:.1f} tok/s")
+    if metrics.get("total_s") is not None:
+        lbl = "total"
+        parts.append(f"{lbl} {metrics['total_s']:.2f} s")
+    return "   ·   ".join(parts)
+
+
+def run_streaming_benchmark(base_url, api_key, model, *, timeout=60, max_tokens=64):
+    """Send a small deterministic streaming request and return benchmark metrics."""
+    url = _chat_completions_url(base_url)
+    if not url:
+        raise ValueError("Missing endpoint URL")
+    if api_key and not cli._trusted_endpoint_url(url):
+        raise ValueError("Endpoint not allowed for API key")
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": BENCHMARK_PROMPT}],
+        "max_tokens": int(max_tokens),
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = cli.urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method="POST",
+    )
+    if api_key:
+        req.add_unredirected_header("Authorization", "Bearer " + api_key)
+    handlers = [cli._SafeRedirectHandler(), cli._BoundedHTTPHandler(), cli._BoundedHTTPSHandler()]
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        handlers.append(cli.urllib.request.ProxyHandler({}))
+    opener = cli.urllib.request.build_opener(*handlers)
+    timeout_value = max(1.0, float(timeout))
+    deadline = time.monotonic() + timeout_value
+    started_at = time.monotonic()
+    first_token_at = None
+    chunk_tokens = 0
+    completion_tokens = 0
+    reported_tok_s = None
+    with cli._open_with_deadline(opener, req, deadline, timeout_value) as resp:
+        if getattr(resp, "status", 200) != 200:
+            raise ValueError(f"HTTP {getattr(resp, 'status', '?')}")
+        for raw_line in resp:
+            if time.monotonic() > deadline:
+                raise TimeoutError("benchmark timed out")
+            chunk = parse_benchmark_sse_line(raw_line)
+            if not chunk:
+                continue
+            usage = chunk.get("usage")
+            if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+                try:
+                    completion_tokens = max(completion_tokens, int(usage["completion_tokens"]))
+                except (TypeError, ValueError):
+                    pass
+            timings = chunk.get("timings")
+            if isinstance(timings, dict) and timings.get("predicted_per_second") is not None:
+                reported_tok_s = timings.get("predicted_per_second")
+            choices = chunk.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                delta = choices[0].get("delta") or {}
+                if isinstance(delta, dict):
+                    piece = delta.get("content") or delta.get("reasoning_content") or ""
+                    if isinstance(piece, str) and piece:
+                        if first_token_at is None:
+                            first_token_at = time.monotonic()
+                        chunk_tokens += 1
+    finished_at = time.monotonic()
+    ttft_s = (first_token_at - started_at) if first_token_at is not None else None
+    total_s = finished_at - started_at
+    return summarize_benchmark(ttft_s, total_s, completion_tokens=completion_tokens,
+                               chunk_tokens=chunk_tokens, reported_tok_s=reported_tok_s)
 
 
 def task_deadline(kind):
@@ -1161,6 +1310,14 @@ class Studio(QWidget):
             self.client = "T3 Code"
         self.api_only = self.client not in ("T3 Code", "OpenCode")
         self.exit_after_down = False
+        try:
+            saved_idle = int(self.prefs.value("idle_shutdown_min", 0) or 0)
+        except (TypeError, ValueError):
+            saved_idle = 0
+        self.idle_shutdown_min = saved_idle if saved_idle in IDLE_SHUTDOWN_OPTIONS else 0
+        self.last_activity_at = time.monotonic()
+        self._idle_shutdown_triggered = False
+        self._last_benchmark = None
         self.retry_at = 0
         self.transcript = []
         self.tasks = set()
@@ -1775,6 +1932,20 @@ class Studio(QWidget):
             action.setCheckable(True)
             action.setChecked(pref_bool(self.prefs, key, default))
             action.toggled.connect(lambda checked, k=key: self.preference(k, checked))
+        self.options_menu.addAction(self.t("Hugging Face token…", "Token de Hugging Face…"),
+                                    self.hf_token_dialog)
+        self.idle_menu = self.options_menu.addMenu(
+            self.t("Auto-release when idle", "Liberar automáticamente al estar inactivo"))
+        idle_group = QActionGroup(self.idle_menu)
+        idle_group.setExclusive(True)
+        for minutes in IDLE_SHUTDOWN_OPTIONS:
+            label_text = (self.t("Off", "Desactivado") if minutes == 0
+                          else f"{minutes} min")
+            idle_action = self.idle_menu.addAction(label_text)
+            idle_action.setCheckable(True)
+            idle_action.setChecked(self.idle_shutdown_min == minutes)
+            idle_group.addAction(idle_action)
+            idle_action.triggered.connect(lambda checked=False, m=minutes: self.set_idle_shutdown(m))
         self.options_menu.addSeparator()
         self.language_menu = self.options_menu.addMenu(self.t("Language", "Idioma"))
         group = QActionGroup(self.language_menu)
@@ -1803,6 +1974,122 @@ class Studio(QWidget):
     def open_menu(self):
         self.sync_menu_state()
         self.options_menu.exec(self.options.mapToGlobal(QPoint(0, self.options.height() + 4)))
+
+    def _has_hf_token(self):
+        try:
+            return bool(cli._local_hf_token())
+        except cli.ToolError:
+            return False
+
+    def hf_token_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.t("Hugging Face token", "Token de Hugging Face"))
+        dialog.setMinimumWidth(420)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        status_label = label("", "small", True)
+        layout.addWidget(status_label)
+        info_label = label(
+            self.t("The token is stored in the system keyring and never displayed in plain text.",
+                   "El token se guarda en el llavero del sistema y nunca se muestra en texto plano."),
+            "small", True)
+        layout.addWidget(info_label)
+        token_edit = QLineEdit()
+        token_edit.setEchoMode(QLineEdit.Password)
+        token_edit.setPlaceholderText("hf_...")
+        token_edit.setAccessibleName(self.t("Hugging Face token", "Token de Hugging Face"))
+        layout.addWidget(token_edit)
+
+        def refresh_status():
+            env_set = bool((os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip())
+            keyring_set = bool(cli.load_hf_token())
+            if env_set:
+                status_label.setText(self.t(
+                    "Configured via environment variable (HF_TOKEN / HUGGING_FACE_HUB_TOKEN).",
+                    "Configurado mediante variable de entorno (HF_TOKEN / HUGGING_FACE_HUB_TOKEN)."))
+            elif keyring_set:
+                status_label.setText(self.t(
+                    "Configured in the system keyring.",
+                    "Configurado en el llavero del sistema."))
+            else:
+                status_label.setText(self.t(
+                    "No token saved.",
+                    "No hay ningún token guardado."))
+
+        def do_save():
+            raw = token_edit.text().strip()
+            if not raw:
+                status_label.setText(self.t("Enter a valid Hugging Face token.",
+                                            "Introduce un token de Hugging Face válido."))
+                return
+            try:
+                cli.save_hf_token(raw)
+            except cli.ToolError as exc:
+                status_label.setText(str(exc))
+                return
+            if raw not in self._log_secrets:
+                self._log_secrets.append(raw)
+            token_edit.clear()
+            refresh_status()
+            self.hint.setText(self.t("Token saved to the system keyring.",
+                                     "Token guardado en el llavero del sistema."))
+            dialog.accept()
+
+        def do_clear():
+            if cli.clear_hf_token():
+                token_edit.clear()
+                refresh_status()
+                self.hint.setText(self.t("Token removed from the system keyring.",
+                                         "Token eliminado del llavero del sistema."))
+            else:
+                status_label.setText(self.t("Could not remove the token from the keyring.",
+                                            "No se pudo eliminar el token del llavero."))
+
+        refresh_status()
+        save_btn = button(self.t("Save", "Guardar"), do_save, "primary")
+        clear_btn = button(self.t("Clear", "Borrar"), do_clear)
+        cancel_btn = button(self.t("Cancel", "Cancelar"), dialog.reject)
+        layout.addLayout(row(clear_btn, None, cancel_btn, save_btn))
+        dialog.exec()
+
+    def set_idle_shutdown(self, minutes):
+        try:
+            value = int(minutes)
+        except (TypeError, ValueError):
+            value = 0
+        if value not in IDLE_SHUTDOWN_OPTIONS:
+            value = 0
+        self.idle_shutdown_min = value
+        self.save_preference("idle_shutdown_min", value)
+        self.mark_activity()
+
+    def mark_activity(self):
+        self.last_activity_at = time.monotonic()
+        self._idle_shutdown_triggered = False
+
+    def _check_idle_shutdown(self, now=None):
+        minutes = getattr(self, "idle_shutdown_min", 0)
+        if minutes <= 0 or getattr(self, "_idle_shutdown_triggered", False):
+            return False
+        if not self.has_gpu() or self.job:
+            return False
+        if "chat" in self.tasks or "benchmark" in self.tasks:
+            return False
+        if now is None:
+            now = time.monotonic()
+        last = getattr(self, "last_activity_at", now)
+        if now - last < minutes * 60:
+            return False
+        self._idle_shutdown_triggered = True
+        msg = self.t(
+            f"Idle for {minutes} min; releasing GPU automatically.",
+            f"Inactivo durante {minutes} min; liberando GPU automáticamente.",
+            f"Inactivo durante {minutes} min; liberando GPU automaticamente.")
+        self.append_log(f"[idle] {msg}\n")
+        self.hint.setText(msg)
+        self.run(["down", "--session", self.session])
+        return True
 
     # ------------------------------------------------------------------ guía y segunda plano
     def choose_client(self, name):
@@ -1947,6 +2234,8 @@ class Studio(QWidget):
         self.task_generations[kind] = self.task_generations.get(kind, 0) + 1
         if kind == "chat" and hasattr(self, "chat_send"):
             self.chat_send.setEnabled(True)
+        elif kind == "benchmark" and hasattr(self, "benchmark_btn"):
+            self.benchmark_btn.setEnabled(True)
         return True
 
     def _task_completed(self, kind, generation, data):
@@ -2174,7 +2463,7 @@ class Studio(QWidget):
             if isinstance(data, dict) and self.page == 2:
                 self.connection = data
             return
-        if self._closing and kind in ("download", "version", "version-manual", "chat"):
+        if self._closing and kind in ("download", "version", "version-manual", "chat", "benchmark"):
             return
         if kind == "recover":
             if self.recovery_superseded or self.job or self.page != 0:
@@ -2201,6 +2490,24 @@ class Studio(QWidget):
             self.transcript = self.transcript[-12:]
             if speed:
                 self.set_speed(f"{speed:.1f}", "chat")
+            return
+        if kind == "benchmark":
+            if hasattr(self, "benchmark_btn"):
+                self.benchmark_btn.setEnabled(True)
+            if isinstance(data, Exception):
+                err_msg = self.t("Benchmark failed.", "Error al medir la velocidad.")
+                if hasattr(self, "benchmark_label"):
+                    self.benchmark_label.setText(err_msg)
+                self.hint.setText(err_msg)
+                return
+            self._last_benchmark = data
+            formatted = format_benchmark_result(data, self.lang)
+            if hasattr(self, "benchmark_label"):
+                self.benchmark_label.setText(formatted)
+            if isinstance(data, dict) and data.get("decode_tok_s") is not None:
+                self.set_speed(f"{data['decode_tok_s']:.1f}", "test")
+            if formatted:
+                self.hint.setText(formatted)
             return
         if isinstance(data, Exception):
             if kind in ("catalog", "version"):
@@ -2246,6 +2553,7 @@ class Studio(QWidget):
             self.selected = (models.Model(st["display_name"], st["repo"], st["model_file"], "Recuperado", 0, 0, st["context"]), st["context"])
             self.buffer = "TOOLS=ok" if st.get("tools_ok") else ""
             self.pending = True
+            self.mark_activity()
             self.show_page(2)
             self.hint.setText(self.t("Session recovered. ", "Sesión recuperada. ") + bridge.client_text(self.client, self.lang))
             if not online:
@@ -2449,6 +2757,7 @@ class Studio(QWidget):
             if not question.text().strip() or "chat" in self.tasks:
                 return
             self.last_question = question.text().strip()
+            self.mark_activity()
             self.history.appendPlainText(self.t("You", "Tú") + " · " + self.last_question)
             question.clear()
             self.chat_send.setEnabled(False)
@@ -3089,10 +3398,16 @@ class Studio(QWidget):
                 f"{m.memory(ctx, self.vision.isChecked()):.1f} GiB " +
                 self.t("estimated with context", "estimados con contexto"))
         if m.gated:
-            hint += "   ·   " + self.t(
-                "Gated model: set HF_TOKEN before installing",
-                "Modelo gated: define HF_TOKEN antes de instalar",
-                "Modelo gated: define HF_TOKEN antes de instalar")
+            if self._has_hf_token():
+                hint += "   ·   " + self.t(
+                    "Gated model (HF token configured)",
+                    "Modelo gated (token HF configurado)",
+                    "Modelo gated (token HF configurado)")
+            else:
+                hint += "   ·   " + self.t(
+                    "Gated model: set HF_TOKEN before installing",
+                    "Modelo gated: define HF_TOKEN antes de instalar",
+                    "Modelo gated: define HF_TOKEN antes de instalar")
         self.hint.setText(hint)
         self.action.setEnabled(not self.job)
 
@@ -3171,18 +3486,33 @@ class Studio(QWidget):
             # El llavero se resuelve en segundo plano, nunca en el hilo UI.
             self.background("connection-key", cli.load_state)
         l.addWidget(label(self.t("Model  ", "Modelo  ") + st.get("resolved_model_id", st.get("alias", "")), "small", True))
-        l.addLayout(row(button(self.t("Copy URL", "Copiar URL"), lambda: self.copy_field("tunnel_url")),
+        copy_buttons = [button(self.t("Copy URL", "Copiar URL"), lambda: self.copy_field("tunnel_url")),
                         button(self.t("Copy model", "Copiar modelo"), lambda: self.copy_field("resolved_model_id")),
-                        button(self.t("Copy key", "Copiar clave"), lambda: self.copy_field("api_key")), None))
-        l.addLayout(row(button(self.t("Change model", "Cambiar modelo"), lambda: self.show_page(1)),
+                        button(self.t("Copy key", "Copiar clave"), lambda: self.copy_field("api_key"))]
+        if self.client in ("Cline", "Continue", "Open WebUI"):
+            copy_buttons.append(button(self.t("Copy config", "Copiar config"), self.copy_client_config))
+        l.addLayout(row(*copy_buttons, None))
+        self.change_model_btn = button(self.t("Change model", "Cambiar modelo"), self.change_model)
+        self.change_model_btn.setToolTip(self.t(
+            "Change model while keeping the active VM and GPU (hot-swap).",
+            "Cambiar modelo manteniendo la VM y la GPU activas (hot-swap)."))
+        l.addLayout(row(self.change_model_btn,
                         button(self.t("Refresh data", "Actualizar datos"), self.poll), None))
         self.box.addWidget(card)
         self.hardware = label(self.t("Checking GPU usage…", "Consultando uso de GPU…"), "small", True)
         l.addWidget(self.hardware)
         self.cost = label(self.t("Usage pending", "Consumo pendiente"), "small", True)
         l.addWidget(self.cost)
+        bench_text = (format_benchmark_result(self._last_benchmark, self.lang)
+                      if getattr(self, "_last_benchmark", None)
+                      else self.t("No benchmark yet", "Sin prueba de velocidad aún"))
+        self.benchmark_label = label(bench_text, "small", True)
+        l.addWidget(self.benchmark_label)
         self.box.addWidget(label(bridge.client_text(self.client, self.lang), "small", True))
+        self.benchmark_btn = button(self.t("Benchmark", "Probar velocidad"), self.run_benchmark)
+        self.benchmark_btn.setEnabled("benchmark" not in self.tasks)
         extra_buttons = [button(self.t("Test chat", "Probar chat"), self.chat),
+                         self.benchmark_btn,
                          button(self.t("Restore SSH", "Recuperar SSH"), lambda: self.run(["reconnect"]))]
         if not self.api_only and self.client == "OpenCode":
             extra_buttons.append(button(self.t("Copy test command", "Copiar comando de prueba"), self.copy_test))
@@ -3212,6 +3542,52 @@ class Studio(QWidget):
                 if clipboard.text() == value:
                     clipboard.clear()
             QTimer.singleShot(45000, clear_key)
+
+    def copy_client_config(self):
+        st = getattr(self, "connection", None) or {}
+        base_url = st.get("tunnel_url") or ""
+        api_key = st.get("api_key") or ""
+        model = st.get("resolved_model_id") or st.get("alias") or ""
+        if not base_url or not api_key or not model:
+            return self.error(self.t("Connection data not available.", "Dato de conexión no disponible."))
+        details = bridge.connection_details(st, self.lang)
+        snippet = bridge.client_config_snippet(
+            self.client, base_url=base_url, api_key=api_key, model=model,
+            context=details["context"], output=details["output"],
+            vision=details["vision"], tools=details["tools"],
+        )
+        if not snippet:
+            return
+        clipboard = QApplication.clipboard()
+        clipboard.setText(snippet)
+        self.hint.setText(self.t(
+            "Config copied for 45 s. It may remain in the clipboard history.",
+            "Configuración copiada durante 45 s. Puede permanecer en el historial del portapapeles."))
+        def clear_cfg():
+            if clipboard.text() == snippet:
+                clipboard.clear()
+        QTimer.singleShot(45000, clear_cfg)
+
+    def change_model(self):
+        """Return to model selection while keeping the current VM and GPU active."""
+        self.mark_activity()
+        self.show_page(1)
+
+    def run_benchmark(self):
+        if "benchmark" in self.tasks:
+            return
+        st = getattr(self, "connection", None) or {}
+        base_url = st.get("tunnel_url") or ""
+        api_key = st.get("api_key") or ""
+        model = st.get("resolved_model_id") or st.get("alias") or ""
+        if not base_url or not model:
+            return self.error(self.t("Connection data not available.", "Dato de conexión no disponible."))
+        self.mark_activity()
+        if hasattr(self, "benchmark_btn"):
+            self.benchmark_btn.setEnabled(False)
+        if hasattr(self, "benchmark_label"):
+            self.benchmark_label.setText(self.t("Running benchmark…", "Midiendo velocidad…"))
+        self.background("benchmark", lambda: run_streaming_benchmark(base_url, api_key, model))
 
     def poll(self):
         try:
@@ -3369,6 +3745,12 @@ class Studio(QWidget):
                 self.offline_streak = 0
                 self.run(["reconnect"])
             if status_ok is not False:
+                if info.get("utilization") is not None:
+                    try:
+                        if float(info["utilization"]) > 5.0:
+                            self.mark_activity()
+                    except (TypeError, ValueError):
+                        pass
                 if info.get("temperature") is not None:
                     self.hardware.setText(f"{self.t('Temperature', 'Temperatura')}  {info['temperature']} °C     ·     GPU  {info['utilization']} %")
                 if info.get("vram_gib") and info.get("free_gib") is not None:
@@ -3433,6 +3815,7 @@ class Studio(QWidget):
             self.elapsed.setText(text)
         if self.page in (1, 2) and now >= self.next_poll:
             self.poll()
+        self._check_idle_shutdown(now)
         if now >= self.next_catalog_check:
             self.next_catalog_check = now + CATALOG_HEALTH_INTERVAL
             self.check_catalog_health()
@@ -3486,12 +3869,13 @@ class Studio(QWidget):
                                   "Este modelo xa non é compatible co estado actual da GPU."))
                 self.refresh()
                 return
-            if m.gated and not models.hf_token():
+            if m.gated and not self._has_hf_token():
                 self.error(self.t(
-                    "Gated model: set HF_TOKEN in the environment before installing.",
-                    "Modelo gated: define HF_TOKEN en el entorno antes de instalar.",
-                    "Modelo gated: define HF_TOKEN no contorno antes de instalar."))
+                    "Gated model: set HF_TOKEN or save it in Options → Hugging Face token…",
+                    "Modelo gated: define HF_TOKEN o guárdalo en Opciones → Token de Hugging Face…",
+                    "Modelo gated: define HF_TOKEN ou gárdao en Opcións → Token de Hugging Face…"))
                 return
+            self.mark_activity()
             self.selected = (m, ctx)
             args = m.args(ctx, self.vision.isChecked(), kv_cache=kv)
             args.extend(["--secure", "--client", self.client])

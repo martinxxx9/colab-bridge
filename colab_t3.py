@@ -101,6 +101,7 @@ MIN_MMPROJ_LLAMA_TAG = "b13489"
 MAX_HTTP_RESPONSE = 4 * 1024 * 1024
 MAX_LOG_LINES = 2000
 KEYRING_SERVICE = "Colab Bridge"
+HF_TOKEN_ACCOUNT = "hf_token"
 REPO_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 QUANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,31}")
@@ -237,13 +238,61 @@ def _child_process_flags(new_group=False):
     return 0
 
 
+def _hf_token_valid(token):
+    return (isinstance(token, str) and bool(token) and len(token) <= 512
+            and not any(ch.isspace() or ord(ch) < 32 for ch in token))
+
+
+def _keyring_enabled():
+    return os.environ.get("BRIDGE_NO_KEYRING") != "1"
+
+
+def save_hf_token(token):
+    """Guarda el token de Hugging Face en el llavero del sistema."""
+    cleaned = str(token or "").strip() if token is not None else ""
+    if not _hf_token_valid(cleaned):
+        raise ToolError("Token de Hugging Face no valido.")
+    if not _keyring_enabled():
+        raise ToolError("El llavero esta deshabilitado (BRIDGE_NO_KEYRING=1).")
+    try:
+        import keyring
+        keyring.set_password(KEYRING_SERVICE, HF_TOKEN_ACCOUNT, cleaned)
+    except Exception as exc:
+        raise ToolError("Desbloquea el llavero del sistema o instala keyring.") from exc
+    return True
+
+
+def load_hf_token():
+    """Lee el token de Hugging Face del llavero del sistema (vacio si no esta)."""
+    if not _keyring_enabled():
+        return ""
+    try:
+        import keyring
+        secret = keyring.get_password(KEYRING_SERVICE, HF_TOKEN_ACCOUNT)
+    except Exception:
+        return ""
+    if not isinstance(secret, str):
+        return ""
+    cleaned = secret.strip()
+    return cleaned if _hf_token_valid(cleaned) else ""
+
+
+def clear_hf_token():
+    """Borra el token de Hugging Face del llavero del sistema."""
+    if not _keyring_enabled():
+        return False
+    ok_del, _err = _keyring_delete(HF_TOKEN_ACCOUNT)
+    return bool(ok_del)
+
+
 def _local_hf_token():
     token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
              or "").strip()
-    if token and (len(token) > 512
-                  or any(ch.isspace() or ord(ch) < 32 for ch in token)):
-        raise ToolError("HF_TOKEN no valido: revisa el valor del entorno.")
-    return token
+    if token:
+        if not _hf_token_valid(token):
+            raise ToolError("HF_TOKEN no valido: revisa el valor del entorno.")
+        return token
+    return load_hf_token()
 
 
 def _upload_hf_token(colab, session, token):
