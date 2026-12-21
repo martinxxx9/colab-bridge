@@ -23,8 +23,9 @@ if sys.version_info[:2] != (3, 12) or struct.calcsize("P") * 8 != 64:
     raise SystemExit("Use Python 3.12 x64")
 OUT = ROOT / "dist" / "Colab-Bridge"
 RUN = OUT / "runtime"
-APP_FILES = ["bridge.py", "galician.py", "studio.py", "models.py", "backends.py",
-             "catalog.json", "catalog_safetensors.json", "colab_t3.py", "colab.ico",
+APP_FILES = ["bridge.py", "galician.py", "studio.py", "ui_theme.py", "ui_widgets.py",
+             "models.py", "backends.py", "catalog.json", "catalog_safetensors.json",
+             "colab_t3.py", "win32_proc.py", "colab.ico",
              "colab-logo.png", "google-g.png", "remote/agent.py",
              "LICENSE", "THIRD_PARTY.md", "README.md", "Launcher.cs",
              "requirements-win.txt", "build_windows.py"]

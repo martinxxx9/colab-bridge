@@ -95,7 +95,10 @@ MANIFEST_REQUIRED_FROM = (1, 4, 10)
 REQUIRED_INSTALL_FILES = (
     "Colab-Bridge.exe",
     "colab_t3.py",
+    "win32_proc.py",
     "studio.py",
+    "ui_theme.py",
+    "ui_widgets.py",
     "models.py",
     "backends.py",
     "bridge.py",

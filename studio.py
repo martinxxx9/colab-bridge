@@ -11,12 +11,9 @@ import subprocess
 import sys
 import threading
 import time
-from functools import lru_cache
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from math import cos, tau
-from string import Template
 
 from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPointF, QPoint, QRectF, QLockFile, QProcess
 from PySide6.QtGui import (QColor, QDesktopServices, QPainter, QPen, QPolygonF, QTextCursor, QIcon,
@@ -29,6 +26,34 @@ import models
 import bridge
 import galician
 import backends
+import ui_theme
+import ui_widgets
+from ui_theme import (
+    PALETTES,
+    _DARK,
+    _QSS,
+    _reduce_motion_registry,
+    build_style,
+    check_icon_path,
+    colors,
+    reduce_motion_enabled,
+)
+from ui_widgets import (
+    WAIT_OPTIONS,
+    ActivityBar,
+    Chip,
+    HintLabel,
+    Select,
+    Tile,
+    WaitCombo,
+    button,
+    combo,
+    label,
+    panel,
+    row,
+)
+
+ui_widgets.set_reduce_motion_fn(lambda: reduce_motion_enabled())
 
 ROOT = Path(__file__).resolve().parent
 PY = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
@@ -404,7 +429,6 @@ def notification_sound():
         except Exception:
             pass
     QApplication.beep()
-WAIT_OPTIONS = ("30m", "1h", "2h", "3h", "6h", "12h")
 CATEGORIES = [
     ("All", "Todos", "All"),
     ("Coding", "Programación", "Coding"),
@@ -478,27 +502,6 @@ def pref_bool(prefs, key, default=False):
     if text in ("0", "false", "no", "off", ""):
         return False
     return bool(default)
-
-
-@lru_cache(maxsize=1)
-def _reduce_motion_registry():
-    if os.name == "nt":
-        try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop\WindowMetrics") as key:
-                return str(winreg.QueryValueEx(key, "MinAnimate")[0]).strip() == "0"
-        except OSError:
-            pass
-    return False
-
-
-def reduce_motion_enabled():
-    env = str(os.environ.get("BRIDGE_REDUCE_MOTION", "") or "").strip().casefold()
-    if env in ("1", "true", "yes", "on"):
-        return True
-    if env in ("0", "false", "no", "off"):
-        return False
-    return _reduce_motion_registry()
 
 
 def announce(widget, text, kind=None):
@@ -766,469 +769,6 @@ def terminate_process_gracefully(pid, poll=None, grace=5.0):
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
-
-PALETTES = {
-    "dark": dict(
-        window="#0a1220", panel="#121e32", panel2="#0f1a2b", header="#0d1829", footer="#0f1a2b",
-        border="#24395a", divider="#223655", text="#e9f1ff", muted="#9db2d4", strong="#ffffff",
-        tag="#8fb4ff", pill_bg="#1a3157", pill_text="#c3d8ff", pill_hi_bg="#2f5fe6", pill_hi_text="#ffffff",
-        accent="#5b8cff", on_accent="#ffffff", focus="#9ec1ff",
-        input_bg="#0c1729", input_border="#2e466b", input_hover="#152744",
-        btn_bg="#1b2d4a", btn_border="#36527d", btn_text="#e7efff", btn_hover="#25406a",
-        primary="#2f5ad0", primary_hover="#2549b5", primary_border="#7ea1ff",
-        danger_bg="#3b1a24", danger_border="#853a4d", danger_text="#ffb9b2", danger_hover="#54232f",
-        stop_bg="#e03131", stop_hover="#c92a2a", stop_border="#ff6b6b", stop_text="#ffffff",
-        flat="#a9c3ea", flat_hover_bg="#1a3053", flat_hover="#ffffff",
-        alert_bg="#3b1d1d", alert_border="#7d3c3c", alert_text="#ffd0c8",
-        disabled_bg="#182438", disabled_text="#8fa3c4", disabled_border="#2b405f",
-        tile_bg="#14233c", tile_hover="#192b48", tile_border="#2a4166", tile_checked="#1b3763",
-        tile_checked_border="#5b8cff", tile_title="#eef4ff", tile_detail="#a9bfe0", tile_badge="#8fb4ff",
-        tile_disabled="#8fa3c4", tile_bar_on="#4d82ff", tile_bar_off="#3c5a8f", tile_bar_empty="#20314d",
-        ring="#7388ab", ring_checked="#5b8cff",
-        chip=("#b9cdff", "#7ea1ff", "#3b6cf0"), chip_pen="#ffffff", chip_lines="#dce8ff",
-        console_bg="#060c17", console_border="#243c62", console_text="#d5e4ff", console_title="#8fb4ff",
-        bar_bg="#1b2c47", thumb="#2d456b", arrow="#8fa8d0",
-        guide_bg="#0f1b2f", guide_card="#14233c", guide_accent_card="#1a3158", guide_border="#263e63",
-        guide_text="#e9f1ff", guide_muted="#b3c6e4", guide_hi="#8fb4ff", log_error="#ff9b9b",
-        log_ok="#7ee2b8", log_step="#8fc1ff", log_dim="#9db2d4",
-    ),
-    "light": dict(
-        window="#e9eef7", panel="#ffffff", panel2="#f6f8fd", header="#ffffff", footer="#ffffff",
-        border="#cfdaea", divider="#d5dfee", text="#14233c", muted="#516585", strong="#0f1c33",
-        tag="#2f5fe6", pill_bg="#e1eafb", pill_text="#274fae", pill_hi_bg="#2f5fe6", pill_hi_text="#ffffff",
-        accent="#2f5fe6", on_accent="#ffffff", focus="#1d4ed8",
-        input_bg="#ffffff", input_border="#b9c8de", input_hover="#f1f5fd",
-        btn_bg="#e8effc", btn_border="#b6c8e6", btn_text="#1b3763", btn_hover="#d8e6ff",
-        primary="#2f5fe6", primary_hover="#244dc4", primary_border="#2f5fe6",
-        danger_bg="#fdecec", danger_border="#e3a3a3", danger_text="#a92a20", danger_hover="#f9dada",
-        stop_bg="#dc2626", stop_hover="#b91c1c", stop_border="#dc2626", stop_text="#ffffff",
-        flat="#2f5596", flat_hover_bg="#e1eafb", flat_hover="#1f4699",
-        alert_bg="#fdece8", alert_border="#efb6aa", alert_text="#8f2b1c",
-        disabled_bg="#e7ebf2", disabled_text="#5d6b80", disabled_border="#c3cedf",
-        tile_bg="#f8fafe", tile_hover="#f1f5fd", tile_border="#c9d6ea", tile_checked="#e3edff",
-        tile_checked_border="#2f5fe6", tile_title="#14233c", tile_detail="#516585", tile_badge="#2f5fe6",
-        tile_disabled="#5d6b80", tile_bar_on="#2f5fe6", tile_bar_off="#9db8ef", tile_bar_empty="#dfe6f2",
-        ring="#8a9bb5", ring_checked="#2f5fe6",
-        chip=("#b1c7ff", "#7198ff", "#2f5fe6"), chip_pen="#ffffff", chip_lines="#dce8ff",
-        console_bg="#0b1322", console_border="#24395a", console_text="#d5e4ff", console_title="#1e3a8a",
-        bar_bg="#d7e1f2", thumb="#b3c2da", arrow="#516585",
-        guide_bg="#ffffff", guide_card="#f7f9fe", guide_accent_card="#e9f0ff", guide_border="#cfdaea",
-        guide_text="#14233c", guide_muted="#42567a", guide_hi="#2f5fe6", log_error="#ff9b9b",
-        log_ok="#7ee2b8", log_step="#8fc1ff", log_dim="#9db2d4",
-    ),
-}
-_DARK = True
-
-
-def colors():
-    return PALETTES["dark" if _DARK else "light"]
-
-
-_QSS = Template("""
-QWidget { color: $text; font: 10.5pt 'Segoe UI'; }
-QWidget#window, QScrollArea, QWidget#body, QDialog { background: $window; }
-QFrame#header { background: $header; border: 0; border-bottom: 1px solid $divider; }
-QFrame#footer { background: $footer; border: 0; border-top: 1px solid $divider; }
-QFrame#panel { background: $panel; border: 1px solid $border; border-radius: 16px; }
-QFrame#console { background: $panel2; border: 1px solid $border; border-radius: 14px; }
-QFrame#connector { background: $border; border: none; min-height: 1px; max-height: 1px; }
-QLabel { background: transparent; }
-QLabel#brand { font-size: 15pt; font-weight: 700; color: $strong; }
-QLabel#title { font-size: 22.5pt; font-weight: 700; color: $strong; }
-QLabel#section { font-size: 11.25pt; font-weight: 700; color: $strong; }
-QLabel#jobTime { color: $pill_text; background: $pill_bg; border-radius: 10px; padding: 8px 10px; font-family: Consolas, monospace; font-size: 11.25pt; font-weight: 600; }
-QLabel#small { color: $muted; font-size: 9.75pt; }
-QLabel#tag { color: $tag; font-weight: 800; font-size: 9pt; letter-spacing: 1.5px; }
-QLabel#pill { color: $pill_text; background: $pill_bg; border-radius: 13px; padding: 6px 14px; font-weight: 600; font-size: 9.75pt; }
-QLabel#pillActive { color: $pill_hi_text; background: $pill_hi_bg; border-radius: 13px; padding: 6px 14px; font-weight: 700; font-size: 9.75pt; }
-QLabel#balance { color: $pill_text; background: $pill_bg; border-radius: 12px; padding: 5px 12px; font-weight: 600; font-size: 9pt; }
-QLabel#alert { color: $alert_text; background: $alert_bg; border: 1px solid $alert_border; border-radius: 10px; padding: 10px 12px; }
-QLabel#alert:focus { border: 2px solid $focus; }
-QLabel#consoleTitle { color: $console_title; font-size: 8.25pt; font-weight: 800; letter-spacing: 1.5px; }
-QPushButton { background: $btn_bg; color: $btn_text; border: 1px solid $btn_border; border-radius: 10px; padding: 9px 16px; min-height: 20px; font-weight: 600; }
-QPushButton:hover { background: $btn_hover; border-color: $accent; color: $strong; }
-QPushButton:pressed { background: $input_hover; }
-QPushButton:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QPushButton:focus, QPushButton#primary:focus, QPushButton#stop:focus, QPushButton#danger:focus, QPushButton#flat:focus, QPushButton#menuBtn:focus, QPushButton#tile:focus { border: 2px solid $focus; }
-QPushButton#primary { background: $primary; color: $on_accent; border: 1px solid $primary_border; padding: 12px 26px; font-size: 11.25pt; font-weight: 700; }
-QPushButton#primary:hover { background: $primary_hover; border-color: $primary_hover; color: $on_accent; }
-QPushButton#primary:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QPushButton#stop { background: $stop_bg; color: $stop_text; border: 1px solid $stop_border; padding: 11px 24px; font-weight: 700; }
-QPushButton#stop:hover { background: $stop_hover; border-color: $stop_hover; color: $stop_text; }
-QPushButton#danger { background: $danger_bg; color: $danger_text; border: 1px solid $danger_border; }
-QPushButton#danger:hover { background: $danger_hover; border-color: $danger_border; color: $strong; }
-QPushButton#danger:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QPushButton#flat { background: transparent; border: 1px solid transparent; color: $flat; padding: 7px 10px; font-weight: 600; }
-QPushButton#flat:hover { background: $flat_hover_bg; color: $flat_hover; border-color: transparent; }
-QPushButton#flat:disabled { background: transparent; color: $disabled_text; }
-QPushButton#menuBtn { background: $btn_bg; color: $btn_text; border: 1px solid $btn_border; padding: 8px 18px; }
-QPushButton#menuBtn:hover { background: $btn_hover; border-color: $accent; color: $strong; }
-QPushButton#menuBtn:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QPushButton#tile { padding: 0; text-align: left; border-radius: 14px; background: $tile_bg; border: 1px solid $tile_border; }
-QPushButton#tile:hover { background: $tile_hover; border-color: $accent; }
-QPushButton#tile:checked { background: $tile_checked; border: 2px solid $tile_checked_border; }
-QPushButton#tile:checked:focus { border: 2px solid $focus; }
-QPushButton#tile:disabled { background: $disabled_bg; border-color: $disabled_border; }
-QComboBox, QLineEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px 14px; min-height: 20px; selection-background-color: $primary; selection-color: $on_accent; }
-QComboBox { padding-right: 36px; }
-QComboBox:hover, QComboBox:focus, QComboBox:on, QLineEdit:focus { border-color: $accent; background: $input_hover; }
-QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus { border: 2px solid $focus; }
-QComboBox:disabled, QLineEdit:disabled { background: $disabled_bg; color: $disabled_text; border-color: $disabled_border; }
-QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 36px; border: none; background: transparent; }
-QComboBox::down-arrow { image: none; width: 0px; height: 0px; }
-QComboBox QAbstractItemView { background: $panel; color: $text; border: 1px solid $border; border-radius: 10px; padding: 4px; selection-background-color: $pill_bg; selection-color: $text; }
-QComboBox QAbstractItemView::item { min-height: 30px; padding: 4px 10px; }
-QPlainTextEdit, QTextEdit { background: $input_bg; color: $text; border: 1px solid $input_border; border-radius: 10px; padding: 8px; selection-background-color: $primary; selection-color: $on_accent; }
-QTextEdit#log { background: $console_bg; color: $console_text; border: 1px solid $console_border; border-radius: 10px; font: 9.75pt 'Cascadia Mono', 'Consolas', monospace; padding: 10px; }
-QTextBrowser#guideBody { background: $guide_bg; border: 1px solid $border; border-radius: 12px; padding: 8px; color: $guide_text; }
-QMenu { background: $panel; color: $text; border: 1px solid $border; border-radius: 12px; padding: 6px; }
-QMenu::item { background: transparent; color: $text; padding: 8px 26px 8px 12px; border-radius: 7px; }
-QMenu::item:selected { background: $btn_hover; color: $strong; }
-QMenu::item:disabled { color: $disabled_text; }
-QMenu::separator { height: 1px; background: $border; margin: 6px 8px; }
-QMenu::indicator { width: 16px; height: 16px; }
-QProgressBar { background: $bar_bg; border: 0; border-radius: 5px; height: 10px; max-height: 10px; }
-QProgressBar::chunk { background: $accent; border-radius: 5px; }
-QCheckBox { spacing: 8px; color: $text; background: transparent; padding: 2px 4px; border: 1px solid transparent; border-radius: 6px; }
-QCheckBox:focus { color: $strong; border: 2px solid $focus; }
-QCheckBox::indicator { width: 18px; height: 18px; border-radius: 5px; border: 1px solid $input_border; background: $input_bg; }
-QCheckBox::indicator:hover { border-color: $accent; }
-QCheckBox::indicator:checked { background: $accent; border-color: $accent; image: url("$check_icon"); }
-QScrollArea { border: 0; background: $window; }
-QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QScrollBar::handle:vertical { background: $thumb; border-radius: 4px; min-height: 36px; }
-QScrollBar::handle:vertical:hover { background: $accent; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; border: none; background: transparent; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-QScrollBar:horizontal { height: 0px; }
-QToolTip { background: $panel; color: $text; border: 1px solid $border; padding: 4px 8px; }
-""")
-
-
-def check_icon_path():
-    folder = cli.state_dir() / "ui"
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "check.png"
-
-    def valid(target):
-        try:
-            if not target.is_file() or target.stat().st_size <= 0:
-                return False
-            image = QImage(str(target))
-            return not image.isNull() and image.width() > 0 and image.height() > 0
-        except OSError:
-            return False
-
-    if not valid(path):
-        image = QImage(28, 28, QImage.Format_ARGB32)
-        image.fill(Qt.transparent)
-        painter = QPainter(image)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#ffffff"), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        painter.drawPolyline(QPolygonF([QPointF(6, 14.5), QPointF(11.5, 20), QPointF(22, 8.5)]))
-        painter.end()
-        temp = folder / "check.png.tmp"
-        try:
-            if image.save(str(temp), "PNG"):
-                os.replace(temp, path)
-            else:
-                image.save(str(path), "PNG")
-        except OSError:
-            image.save(str(path), "PNG")
-        finally:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
-    return path
-
-
-def build_style():
-    data = dict(colors())
-    data["check_icon"] = check_icon_path().as_posix()
-    return _QSS.substitute(data)
-
-
-def label(text, role="small", wrap=False):
-    w = QLabel(text)
-    w.setTextFormat(Qt.PlainText)
-    w.setObjectName(role)
-    w.setWordWrap(wrap)
-    return w
-
-
-def button(text, fn, role=""):
-    w = QPushButton(text)
-    w.setObjectName(role)
-    w.setCursor(Qt.PointingHandCursor)
-    w.clicked.connect(lambda: fn())
-    return w
-
-
-def combo(items):
-    return Select(items)
-
-
-class ActivityBar(QProgressBar):
-    FRAME_INTERVAL_MS = 66  # ~15 fps: animacion ligera incluso en tareas largas
-
-    def __init__(self):
-        super().__init__()
-        self.frames = QTimer(self)
-        self.frames.setTimerType(Qt.PreciseTimer)
-        self.frames.timeout.connect(self.update)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if not reduce_motion_enabled():
-            self.frames.start(self.FRAME_INTERVAL_MS)
-        else:
-            self.frames.stop()
-            self.update()
-
-    def hideEvent(self, event):
-        self.frames.stop()
-        super().hideEvent(event)
-
-    def paintEvent(self, event):
-        colors = PALETTES["dark" if _DARK else "light"]
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(colors["bar_bg"]))
-        width, height = self.width(), self.height()
-        radius = height / 2
-        painter.drawRoundedRect(self.rect(), radius, radius)
-        phase = 0.0 if reduce_motion_enabled() else time.monotonic() % 1.8 / 1.8
-        painter.setBrush(QColor(colors["accent"]))
-        if self.maximum():
-            width *= max(0, self.value()) / self.maximum()
-            painter.drawRoundedRect(QRectF(0, 0, width, height), radius, radius)
-            painter.setBrush(QColor(255, 255, 255, 85))
-        span = width * .23
-        x = (width - span) * (1 - cos(tau * phase)) / 2
-        painter.drawRoundedRect(QRectF(x, 0, span, height), radius, radius)
-        painter.end()
-
-
-class Select(QComboBox):
-    """Desplegable con flecha vectorial moderna (sin el recuadro nativo)."""
-    def __init__(self, items=(), accessible=""):
-        super().__init__()
-        self.setObjectName("select")
-        self.setCursor(Qt.PointingHandCursor)
-        if accessible:
-            self.setAccessibleName(accessible)
-        self.addItems(list(items))
-        self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.setMinimumContentsLength(6)
-
-    def add_option(self, text, value):
-        self.addItem(text, value)
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        c = colors()
-        opened = self.view().isVisible()
-        active = opened or self.underMouse() or self.hasFocus()
-        if not self.isEnabled():
-            color = c["tile_disabled"]
-        else:
-            color = c["accent"] if active else c["arrow"]
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(color), 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.translate(self.width() - 18, self.height() / 2)
-        if opened:
-            p.rotate(180)
-        p.drawPolyline(QPolygonF([QPointF(-5, -2.2), QPointF(0, 2.8), QPointF(5, -2.2)]))
-        p.end()
-
-
-class WaitCombo(Select):
-    def __init__(self):
-        super().__init__(list(WAIT_OPTIONS))
-        self.setObjectName("wait")
-
-
-class HintLabel(QLabel):
-    """Pie del asistente. Ocupado: barra redondeada con acento y texto con margen real."""
-    def __init__(self):
-        super().__init__()
-        self.setTextFormat(Qt.PlainText)
-        self.setObjectName("small")
-        self.setWordWrap(True)
-        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self._busy = False
-        self._announced = ""
-
-    def set_busy(self, busy):
-        busy = bool(busy)
-        self._busy = busy
-        self.setObjectName("jobStatus" if busy else "small")
-        self.setWordWrap(not busy)
-        self.setIndent(0)
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.updateGeometry()
-        self.update()
-
-    def setText(self, text):
-        super().setText(text)
-        if text:
-            self.setAccessibleName(text)
-            self.setAccessibleDescription(text)
-
-    def paintEvent(self, event):
-        if not self._busy:
-            super().paintEvent(event)
-            return
-        c = colors()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(0.5, 0.5, max(1, self.width() - 1), max(1, self.height() - 1))
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(c["pill_bg"]))
-        p.drawRoundedRect(rect, 10, 10)
-        p.setBrush(QColor(c["accent"]))
-        p.drawRoundedRect(QRectF(9, 8, 4, max(8.0, rect.height() - 16)), 2, 2)
-        font = p.font()
-        font.setPointSizeF(11.25)
-        font.setBold(True)
-        p.setFont(font)
-        p.setPen(QColor(c["strong"]))
-        text_rect = rect.adjusted(24, 0, -14, 0)
-        text = p.fontMetrics().elidedText(self.text().replace("\n", " "), Qt.ElideRight, max(0, int(text_rect.width())))
-        p.drawText(text_rect, int(Qt.AlignLeft | Qt.AlignVCenter), text)
-        p.end()
-
-
-def row(*items):
-    layout = QHBoxLayout()
-    layout.setSpacing(10)
-    for item in items:
-        if item is None:
-            layout.addStretch()
-        else:
-            layout.addWidget(item)
-    return layout
-
-
-def panel(horizontal=False, role="panel"):
-    frame = QFrame()
-    frame.setObjectName(role)
-    layout = (QHBoxLayout if horizontal else QVBoxLayout)(frame)
-    if role == "header":
-        layout.setContentsMargins(28, 14, 28, 14)
-        layout.setSpacing(12)
-    elif role == "footer":
-        layout.setContentsMargins(28, 14, 28, 14)
-        layout.setSpacing(10)
-    else:
-        layout.setContentsMargins(22, 15, 22, 15)
-        layout.setSpacing(10)
-    return frame, layout
-
-
-class Chip(QWidget):
-    """Ilustración vectorial de las capas de una GPU."""
-    def __init__(self):
-        super().__init__()
-        self.setFixedSize(144, 96)
-
-    def paintEvent(self, event):
-        c = colors()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        for i in range(3):
-            y = 63 - i * 15
-            p.setPen(QPen(QColor(c["chip_pen"]), 1.5))
-            p.setBrush(QColor(c["chip"][i]))
-            p.drawPolygon(QPolygonF([QPointF(13, y), QPointF(72, y - 28), QPointF(131, y), QPointF(72, y + 28)]))
-        p.setPen(QPen(QColor(c["chip_lines"]), 1.7))
-        for i in range(-2, 3):
-            p.drawLine(51 + i * 6, 32 + i * 3, 73 + i * 6, 22 + i * 3)
-            p.drawLine(71 + i * 6, 43 + i * 3, 93 + i * 6, 33 + i * 3)
-        p.end()
-
-
-class Tile(QPushButton):
-    def __init__(self, title, detail, bars=0, badge=""):
-        super().__init__()
-        self.setObjectName("tile")
-        self.setCheckable(True)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setAccessibleName(" · ".join(part for part in (title, detail, badge) if part))
-        self.setAccessibleDescription(" · ".join(part for part in (title, detail, badge) if part))
-        self.setToolTip(title + "\n" + detail + (("\n" + badge) if badge else ""))
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.height_ = 126 if bars else 104
-        self.setFixedHeight(self.height_)
-        self.setStyleSheet(f"min-height:{self.height_}px;max-height:{self.height_}px;")
-        self.title, self.detail, self.bars, self.badge = title, detail, bars, badge
-        self.gpu_value = None
-        self.searching = False
-        self.search_label = ""
-
-    def set_searching(self, searching, label=""):
-        searching = bool(searching)
-        if self.searching == searching and (not searching or self.search_label == label):
-            return
-        self.searching = searching
-        self.search_label = label
-        self.update()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        c = colors()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        enabled = self.isEnabled()
-        searching = self.searching and enabled
-        active = (self.isChecked() or searching) and enabled
-        color = c["tile_checked_border"] if active else c["ring"]
-        if not enabled:
-            color = c["tile_disabled"]
-        p.setPen(QPen(QColor(color), 1.6))
-        cx, cy = self.width() - 24, 25
-        p.drawEllipse(QPointF(cx, cy), 8, 8)
-        if active:
-            p.setBrush(QColor(color))
-            p.drawEllipse(QPointF(cx, cy), 4, 4)
-        title_c = c["tile_title"] if enabled else c["tile_disabled"]
-        detail_c = c["tile_detail"] if enabled else c["tile_disabled"]
-        badge_c = c["tile_badge"] if enabled else c["tile_disabled"]
-        badge_text = self.badge
-        if searching:
-            badge_text = self.search_label or "…"
-            badge_c = c["tile_checked_border"]
-        for text, y, size, tint, bold in [(self.title, 31, 16, title_c, True),
-                                           (self.detail, 59, 13, detail_c, False),
-                                           (badge_text, 85, 12, badge_c, True)]:
-            font = p.font()
-            font.setPointSizeF(size * 0.75)
-            font.setBold(bold)
-            p.setFont(font)
-            p.setPen(QColor(tint))
-            p.drawText(18, y, p.fontMetrics().elidedText(text, Qt.ElideRight, self.width() - (58 if y == 31 else 34)))
-        if self.bars:
-            p.setPen(Qt.NoPen)
-            width = (self.width() - 36) / 12
-            for i in range(12):
-                if i < self.bars:
-                    tint = c["tile_bar_on"] if (self.isChecked() or searching) else c["tile_bar_off"]
-                else:
-                    tint = c["tile_bar_empty"]
-                if not enabled:
-                    tint = c["disabled_bg"]
-                p.setBrush(QColor(tint))
-                p.drawRoundedRect(QRectF(18 + i * width, 100, width - 3, 8), 2.5, 2.5)
-        if searching:
-            p.setPen(QPen(QColor(c["tile_checked_border"]), 2))
-            p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(QRectF(1.5, 1.5, self.width() - 3, self.height() - 3), 12.5, 12.5)
-        p.end()
 
 
 LOG_MAX_BLOCKS = 1500
@@ -1904,6 +1444,7 @@ class Studio(QWidget):
         global _DARK
         self.dark = bool(dark)
         _DARK = self.dark
+        ui_theme.set_dark(self.dark)
         self.setProperty("dark", self.dark)
         app = QApplication.instance()
         if app is not None:
