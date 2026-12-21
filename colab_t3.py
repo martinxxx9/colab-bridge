@@ -53,7 +53,7 @@ try:
 except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None  # type: ignore[assignment]
 
-VERSION = "1.5.7"
+VERSION = "1.6.0"
 # Si no se conoce la KV real del modelo (p. ej. GGUF externo sin metadatos),
 # margen conservador en KiB/token, alineado con models.UNKNOWN_KV_KIB.
 UNKNOWN_KV_KIB = 512
