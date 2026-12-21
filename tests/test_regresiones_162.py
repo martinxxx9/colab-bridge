@@ -399,6 +399,38 @@ class TokenYActualizadorTests(unittest.TestCase):
         self.assertEqual(bridge._ps_quote("a'b\u2019c"), "'a''b\u2019\u2019c'")
 
 
+@unittest.skipUnless(os.name == "nt", "accesos directos de Windows")
+class AccesosDirectosTests(unittest.TestCase):
+    def shell(self, script):
+        return subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                               "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+                               "$w=New-Object -ComObject WScript.Shell; " + script],
+                              check=True, capture_output=True, text=True, encoding="utf-8",
+                              timeout=60).stdout
+
+    def test_every_managed_shortcut_is_updated(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = tmp / "Programs"
+        old, new = (root / v / "Colab-Bridge" / "Colab-Bridge.exe" for v in ("1.0.0", "1.0.1"))
+        foreign = tmp / "portable" / "Colab-Bridge.exe"
+        for exe in (old, new, foreign):
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"x")
+        targets = {tmp / "uno.lnk": old, tmp / "dos.lnk": old, tmp / "ajeno.lnk": foreign}
+        self.shell("".join(
+            f"$s=$w.CreateShortcut({bridge._ps_quote(link)}); "
+            f"$s.TargetPath={bridge._ps_quote(exe)}; $s.Save(); "
+            for link, exe in targets.items()))
+        broken = tmp / "roto.lnk"
+        broken.write_bytes(b"no es un acceso directo")
+        updated = bridge.update_shortcuts(new, links=[broken, *targets])
+        self.assertEqual((updated, bridge.LAST_SHORTCUT_ERROR), (2, ""))
+        found = self.shell("".join(
+            f"$w.CreateShortcut({bridge._ps_quote(link)}).TargetPath; " for link in targets))
+        self.assertEqual([Path(line).parent.parent.name for line in found.split("\n") if line.strip()],
+                         ["1.0.1", "1.0.1", tmp.name])
+
+
 @unittest.skipIf(os.name == "nt", "senales POSIX")
 class CancelarPosixTests(unittest.TestCase):
     def test_sigterm_kills_the_streamed_child(self):

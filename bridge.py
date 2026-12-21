@@ -1069,17 +1069,21 @@ def update_shortcuts(executable, links=None, root=None):
             tmp_path = Path(handle.name)
             json.dump([str(link) for link in existing], handle, ensure_ascii=False)
         script = (
-            f"$links=@(Get-Content -LiteralPath {_ps_quote(tmp_path)} -Raw -Encoding UTF8 | ConvertFrom-Json); "
+            # Sin @(...): en PowerShell 5.1 ConvertFrom-Json emite la lista como un
+            # solo objeto y el bucle recibiria todas las rutas juntas.
+            f"$links=Get-Content -LiteralPath {_ps_quote(tmp_path)} -Raw -Encoding UTF8 | ConvertFrom-Json; "
             "$shell=New-Object -ComObject WScript.Shell; "
             f"$root=([System.IO.Path]::GetFullPath({_ps_quote(root)})).TrimEnd('\\') + '\\'; "
             "$updated=0; "
-            "foreach ($p in $links) { if (Test-Path -LiteralPath $p) { "
+            "foreach ($p in $links) { try { if (Test-Path -LiteralPath $p) { "
             "$s=$shell.CreateShortcut($p); "
             "if ($s.TargetPath -and ([System.IO.Path]::GetFileName($s.TargetPath) -ieq 'Colab-Bridge.exe')) { "
             "$target=[System.IO.Path]::GetFullPath($s.TargetPath); "
             "if ($target.StartsWith($root,[System.StringComparison]::OrdinalIgnoreCase)) { "
             f"$s.TargetPath={_ps_quote(executable)}; "
-            f"$s.WorkingDirectory={_ps_quote(executable.parent)}; $s.Save(); $updated++ }} }} }} }}; "
+            f"$s.WorkingDirectory={_ps_quote(executable.parent)}; $s.Save(); $updated++ }} }} }} }} "
+            # Un acceso ilegible no debe impedir que se actualicen los demas.
+            "catch { [Console]::Error.WriteLine($_.Exception.Message) } }; "
             "Write-Output $updated"
         )
         result = subprocess.run(["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden",
