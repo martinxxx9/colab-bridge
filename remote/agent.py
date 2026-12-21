@@ -11,6 +11,7 @@ solo cuando el modelo elegido los necesita. Nunca trust_remote_code.
 """
 
 import base64
+import concurrent.futures
 import contextlib
 import codecs
 import hashlib
@@ -608,11 +609,72 @@ def action_lock():
 
 
 def sha256_file(path):
-    digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.sha256()
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
-    return digest.hexdigest()
+        return digest.hexdigest()
+
+
+VERIFIED_SIDECAR_NAME = ".colab-t3-verified.json"
+
+
+def _verified_sidecar_path(folder):
+    return Path(folder) / VERIFIED_SIDECAR_NAME
+
+
+def _read_verified_sidecar(folder):
+    data = read_json(_verified_sidecar_path(folder))
+    return data if isinstance(data, dict) else {}
+
+
+def _sidecar_entry_matches(entry, st, expected_hash):
+    if not isinstance(entry, dict) or not expected_hash:
+        return False
+    return (entry.get("size") == st.st_size
+            and entry.get("mtime_ns") == st.st_mtime_ns
+            and str(entry.get("sha256") or "").lower() == expected_hash.lower())
+
+
+def _write_verified_sidecar(folder, entries):
+    if not entries:
+        return
+    try:
+        write_json(_verified_sidecar_path(folder), entries)
+    except OSError:
+        pass
+
+
+def _pip_install_cmd(packages, python_exe=None, extra_args=()):
+    """Usa `uv pip install` si esta disponible; si no, `python -m pip`."""
+    exe = str(python_exe or sys.executable)
+    uv = shutil.which("uv")
+    if uv:
+        return [uv, "pip", "install", "--python", exe, "-q", *extra_args, *packages]
+    return [exe, "-m", "pip", "install", "-q", "--disable-pip-version-check",
+            *extra_args, *packages]
+
+
+def _backend_venv_dir(backend):
+    return Path(WORK) / "venvs" / str(backend)
+
+
+def _venv_python_path(venv_dir):
+    venv_dir = Path(venv_dir)
+    if os.name == "nt":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
+
+
+def _backend_vllm_bin(backend):
+    venv_dir = _backend_venv_dir(backend)
+    candidate = (venv_dir / "Scripts" / "vllm.exe" if os.name == "nt"
+                 else venv_dir / "bin" / "vllm")
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which("vllm")
 
 
 def read_text(path):
@@ -2213,8 +2275,7 @@ def ensure_hf_hub():
     else:
         log("Instalando huggingface_hub[hf_xet] (para descargar el GGUF)...")
     with Heartbeat("Instalando huggingface_hub"):
-        run([sys.executable, "-m", "pip", "install", "-q",
-             "--disable-pip-version-check", *HF_HUB_PINS], timeout=600)
+        run(_pip_install_cmd(HF_HUB_PINS), timeout=600)
     import importlib
     importlib.invalidate_caches()
     _reimport_if_real("hf_xet", importlib)
@@ -2280,7 +2341,8 @@ def _cached_gguf_ok(path, expected_size=None, expected_hash=""):
     if not has_size and not has_hash:
         return False
     try:
-        actual = path.stat().st_size
+        st = path.stat()
+        actual = st.st_size
         if actual <= 1024 * 1024:
             return False
         if has_size and actual != expected_size:
@@ -2288,8 +2350,18 @@ def _cached_gguf_ok(path, expected_size=None, expected_hash=""):
         with path.open("rb") as stream:
             if stream.read(4) != b"GGUF":
                 return False
-        if has_hash and _sha256_file(path) != expected_hash:
-            return False
+        if has_hash:
+            sidecar = _read_verified_sidecar(path.parent)
+            entry = sidecar.get(path.name)
+            if not _sidecar_entry_matches(entry, st, expected_hash):
+                if _sha256_file(path) != expected_hash:
+                    return False
+                sidecar[path.name] = {
+                    "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns,
+                    "sha256": expected_hash,
+                }
+                _write_verified_sidecar(path.parent, sidecar)
         return True
     except OSError:
         return False
@@ -2411,11 +2483,13 @@ def validate_model_files(files):
 
 
 def _sha256_file(path):
-    digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.sha256()
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
-    return digest.hexdigest()
+        return digest.hexdigest()
 
 
 def _normalize_expected(files, sizes, hashes):
@@ -2440,29 +2514,54 @@ def safetensors_cached(folder, files, sizes=None, hashes=None):
     files = [str(f) for f in files or []]
     sizes, hashes = _normalize_expected(files, sizes, hashes)
     needs_hash = bool(hashes and any(hashes))
-    with (Heartbeat("Comprobando SHA-256 de Safetensors")
-          if needs_hash else contextlib.nullcontext()):
-        for index, filename in enumerate(files):
-            path = folder / filename
-            if not path.is_file():
+    sidecar = _read_verified_sidecar(folder) if needs_hash else {}
+    to_hash = []
+    for index, filename in enumerate(files):
+        path = folder / filename
+        if not path.is_file():
+            return False
+        try:
+            st = path.stat()
+            actual = st.st_size
+        except OSError:
+            return False
+        if actual <= 0:
+            return False
+        if sizes:
+            if actual != sizes[index]:
                 return False
+        elif filename.lower().endswith(".safetensors") and actual < 1024 * 1024:
+            return False
+        if needs_hash and hashes[index]:
+            expected_hash = hashes[index]
+            if not _sidecar_entry_matches(sidecar.get(filename), st, expected_hash):
+                to_hash.append((filename, path, st, expected_hash))
+    if not to_hash:
+        return True
+    with Heartbeat("Comprobando SHA-256 de Safetensors"):
+        def _check_one(item):
+            filename, path, st, expected_hash = item
             try:
-                actual = path.stat().st_size
+                ok = _sha256_file(path) == expected_hash
             except OSError:
-                return False
-            if actual <= 0:
-                return False
-            if sizes:
-                if actual != sizes[index]:
-                    return False
-            elif filename.lower().endswith(".safetensors") and actual < 1024 * 1024:
-                return False
-            if needs_hash and hashes[index]:
-                try:
-                    if _sha256_file(path) != hashes[index]:
-                        return False
-                except OSError:
-                    return False
+                return None
+            return (filename, st, expected_hash) if ok else None
+
+        if len(to_hash) == 1:
+            results = [_check_one(to_hash[0])]
+        else:
+            workers = min(4, len(to_hash))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_check_one, to_hash))
+        if any(item is None for item in results):
+            return False
+        for filename, st, expected_hash in results:
+            sidecar[filename] = {
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "sha256": expected_hash,
+            }
+        _write_verified_sidecar(folder, sidecar)
     return True
 
 
@@ -2658,9 +2757,9 @@ def _run_vllm_version_process(exe, timeout=30):
     return ("ok" if proc.returncode == 0 else "error"), output
 
 
-def _vllm_version_status(timeout=30):
+def _vllm_version_status(timeout=30, backend=None):
     """('ok'|'error'|'timeout'|'missing'|'unknown', salida de vllm --version)."""
-    exe = shutil.which("vllm")
+    exe = _backend_vllm_bin(backend) if backend else shutil.which("vllm")
     if not exe:
         return "missing", ""
     try:
@@ -2737,10 +2836,15 @@ def _vllm_works():
 
 
 def ensure_vllm(backend):
-    """Instala el motor solo en la VM y solo cuando hace falta."""
+    """Instala el motor en un venv aislado en la VM y solo cuando hace falta."""
     marker = WORK / f".backend-{backend}.json"
     marker_data = read_json(marker)
-    bin_path = shutil.which("vllm")
+    venv_dir = _backend_venv_dir(backend)
+    venv_python = _venv_python_path(venv_dir)
+    venv_vllm_candidate = (venv_dir / "Scripts" / "vllm.exe" if os.name == "nt"
+                           else venv_dir / "bin" / "vllm")
+    using_venv_bin = venv_vllm_candidate.is_file()
+    bin_path = _backend_vllm_bin(backend)
     bin_hash = ""
     if bin_path and Path(bin_path).is_file():
         try:
@@ -2762,7 +2866,8 @@ def ensure_vllm(backend):
     if marker_ok and backend == "vllm-mistral-fork":
         marker_ok = _git_clone_valid(target, allow_build_artifacts=True)
     if marker_ok:
-        status, current = _vllm_version_status(timeout=30)
+        status, current = (_vllm_version_status(timeout=30, backend=backend)
+                           if using_venv_bin else _vllm_version_status(timeout=30))
         stored = marker_data.get("version_output")
         if status == "ok" and (not stored or stored == current):
             log(f"Motor {backend} ya instalado en la VM; se reutiliza.")
@@ -2770,18 +2875,19 @@ def ensure_vllm(backend):
         # Un timeout/error de `vllm --version` con marker valido no demuestra
         # que el motor este sano: se reinstala en lugar de reutilizarlo.
         log(f"Aviso: `vllm --version` devolvio {status}; se reinstala {backend}.")
-    # Cualquier instalacion previa de otro backend comparte el binario `vllm`:
-    # se invalidan todos los markers antes de reinstalar.
-    for old_marker in Path(WORK).glob(".backend-*.json"):
-        try:
-            old_marker.unlink(missing_ok=True)
-        except OSError:
-            pass
+    # Cada backend tiene su propio venv aislado: solo se invalida su marker.
     try:
         marker.unlink(missing_ok=True)
     except OSError:
         pass
     WORK.mkdir(parents=True, exist_ok=True)
+    if backend not in ("vllm-mistral-fork", "vllm"):
+        raise RuntimeError(f"Motor Safetensors desconocido: {backend!r}")
+    if not venv_python.is_file():
+        log(f"Creando entorno virtual aislado para {backend} en {venv_dir}...")
+        with Heartbeat(f"Creando venv para {backend}"):
+            run([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+                timeout=300)
     if backend == "vllm-mistral-fork":
         log("Instalando el fork oficial de vLLM de Mistral en la VM "
             "(commit fijado, puede tardar varios minutos)...")
@@ -2808,25 +2914,28 @@ def ensure_vllm(backend):
             except BaseException:
                 shutil.rmtree(tmp, ignore_errors=True)
                 raise
-        for command in commands[3:]:
-            with Heartbeat("Instalando vLLM (fork Mistral)"):
-                run(command, env=env, timeout=3600)
+        with Heartbeat("Instalando vLLM (fork Mistral)"):
+            run(_pip_install_cmd(MISTRAL_FORK_BUILD_PINS, python_exe=venv_python),
+                env=env, timeout=3600)
+        with Heartbeat("Instalando vLLM (fork Mistral)"):
+            run(_pip_install_cmd(MISTRAL_FORK_RUNTIME_PINS, python_exe=venv_python,
+                                 extra_args=("-e", str(target), "--no-build-isolation")),
+                env=env, timeout=3600)
     elif backend == "vllm":
         log(f"Instalando vLLM {VLLM_VERSION} en la VM (puede tardar varios minutos)...")
         with Heartbeat("Instalando vLLM"):
-            run([sys.executable, "-m", "pip", "install", "-q",
-                 "--disable-pip-version-check", *VLLM_PINS], timeout=3600)
-    else:
-        raise RuntimeError(f"Motor Safetensors desconocido: {backend!r}")
-    if not shutil.which("vllm"):
-        raise RuntimeError(f"La instalacion de {backend} no dejo el comando vllm en PATH.")
-    installed_bin = shutil.which("vllm")
+            run(_pip_install_cmd(VLLM_PINS, python_exe=venv_python), timeout=3600)
+    installed_bin = _backend_vllm_bin(backend)
+    if not installed_bin:
+        raise RuntimeError(f"La instalacion de {backend} no dejo el comando vllm en el venv ni en PATH.")
     try:
         installed_hash = (sha256_file(installed_bin)
                           if installed_bin and Path(installed_bin).is_file() else "")
     except OSError:
         installed_hash = ""
-    status, version_output = _vllm_version_status(timeout=120)
+    status, version_output = (_vllm_version_status(timeout=120, backend=backend)
+                              if venv_vllm_candidate.is_file()
+                              else _vllm_version_status(timeout=120))
     if status not in ("ok", "unknown"):
         raise RuntimeError(f"La instalacion de {backend} no dejo un comando vllm funcional.")
     installed_package = _vllm_content_digest(extra_roots)
@@ -2837,6 +2946,7 @@ def ensure_vllm(backend):
                         "vllm_version": VLLM_VERSION if backend == "vllm" else "",
                         "vllm_bin_sha256": installed_hash,
                         "vllm_package_sha256": installed_package,
+                        "venv_dir": str(venv_dir),
                         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
@@ -3104,7 +3214,8 @@ def serve_command(backend, model, alias, port, api_key, context, *,
         raise RuntimeError(f"Puerto fuera de rango (1-65535): {port}.")
     if int(context) <= 0:
         raise RuntimeError("context debe ser > 0.")
-    base = ["vllm", "serve", str(model), "--host", "127.0.0.1",
+    vllm_bin = _backend_vllm_bin(backend) or "vllm"
+    base = [vllm_bin, "serve", str(model), "--host", "127.0.0.1",
             "--port", str(int(port)),
             "--served-model-name", alias,
             "--gpu-memory-utilization", str(MEMORY_UTILIZATION),

@@ -875,12 +875,15 @@ class TestRemoteAgentHardening(unittest.TestCase):
                 mock.patch.object(self.agent, "_vllm_content_digest", return_value="pkg"), \
                 mock.patch.object(self.agent, "_vllm_version_status", return_value=("ok", "0.35")):
             self.agent.ensure_vllm("vllm")
-            self.assertEqual(len(calls), 1)
+            installs = [c for c in calls if "vllm==0.35.0" in c]
+            self.assertEqual(len(installs), 1)
             self.agent.ensure_vllm("vllm")
-            self.assertEqual(len(calls), 1)
+            installs = [c for c in calls if "vllm==0.35.0" in c]
+            self.assertEqual(len(installs), 1)
             binary.write_text("v2", encoding="utf-8")
             self.agent.ensure_vllm("vllm")
-            self.assertEqual(len(calls), 2)
+            installs = [c for c in calls if "vllm==0.35.0" in c]
+            self.assertEqual(len(installs), 2)
 
     def test_pid_matches_rejects_changed_starttime_same_cmdline(self):
         identity = {"starttime": "100", "cmdline": "llama-server -m x"}

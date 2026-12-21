@@ -435,6 +435,8 @@ def _process_info(pid):
     except (TypeError, ValueError):
         return None
     if os.name == "nt":
+        if cli.run_capture is cli._ORIG_RUN_CAPTURE and not cli._win32_pid_alive(pid):
+            return None
         script = (
             f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; "
             "if ($p) { Write-Output ([DateTimeOffset]$p.CreationDate).ToUnixTimeSeconds(); "
