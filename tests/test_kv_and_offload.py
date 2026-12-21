@@ -382,6 +382,8 @@ class HotSwapOffloadTests(unittest.TestCase):
 
     def test_memory_still_in_use_is_respected(self):
         self.assertEqual(self._bootstrap(160.0, 34.6), 48)
+        # 0 MiB libres es una medida valida, no un dato ausente.
+        self.assertEqual(self._bootstrap(160.0, 0), 48)
 
 
 class CliParsingTests(unittest.TestCase):

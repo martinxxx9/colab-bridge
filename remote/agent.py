@@ -4497,7 +4497,9 @@ def action_bootstrap(params):
             except Exception as exc:
                 log(f"No se pudo volver a medir la VRAM libre ({exc}); se usa la total.")
                 free_vram_mib = None
-            free_vram_gib = int(free_vram_mib or gpu.get("vram_mib") or 0) / 1024.0
+            if free_vram_mib is None:
+                free_vram_mib = gpu.get("vram_mib") or 0
+            free_vram_gib = int(free_vram_mib) / 1024.0
             needed_gib = _estimate_for_params(params, context, "llamacpp")
             overflow = needed_gib - free_vram_gib * MEMORY_UTILIZATION
             if overflow > 0:
