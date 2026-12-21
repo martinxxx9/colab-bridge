@@ -2413,7 +2413,7 @@ class Studio(QWidget):
         self.grid.setHorizontalSpacing(12)
         self.grid.setVerticalSpacing(12)
         self.action.setText([self.t("Find GPU   →", "Buscar GPU   →"),
-                             self.t("Install & connect   →", "Instalar y conectar   →"),
+                             self.t("Install and connect   →", "Instalar y conectar   →"),
                              self.t("Open T3 Code   ↗", "Abrir T3 Code   ↗")][page])
         if page == 0:
             self.gpu_page()
@@ -2592,34 +2592,28 @@ class Studio(QWidget):
         filters.setHorizontalSpacing(10)
         filters.setVerticalSpacing(6)
         captions = [
-            (self.t("Category", "Categoría"), self.category),
-            (self.t("Quantization", "Cuantización"), self.quant),
-            (self.t("Context", "Contexto"), self.context),
-            (self.t("Engine", "Motor"), self.backend),
+            (self.t("Category", "Categoría"), self.category, 0, 0),
+            (self.t("Quantization", "Cuantización"), self.quant, 0, 1),
+            (self.t("Context", "Contexto"), self.context, 0, 2),
+            (self.t("Engine", "Motor"), self.backend, 2, 0),
+            (self.t("KV cache", "Caché KV"), self.kv_cache, 2, 1),
         ]
         self.filter_labels = []
-        for column, (text, field) in enumerate(captions[:2]):
+        for text, field, r, column in captions:
             caption = label(text, "section")
             caption.setBuddy(field)
             self.filter_labels.append((caption, field))
-            filters.addWidget(caption, 0, column)
-            filters.addWidget(field, 1, column)
-        filters.addWidget(self.vision, 0, 2)
-        for column, (text, field) in enumerate(captions[2:]):
-            caption = label(text, "section")
-            caption.setBuddy(field)
-            self.filter_labels.append((caption, field))
-            filters.addWidget(caption, 2, column)
-            filters.addWidget(field, 3, column, Qt.AlignLeft)
-        filters.addWidget(self.fits_only, 3, 2)
-        kv_caption = label(self.t("KV cache", "Caché KV"), "section")
-        kv_caption.setBuddy(self.kv_cache)
-        self.filter_labels.append((kv_caption, self.kv_cache))
-        filters.addWidget(kv_caption, 4, 0)
-        filters.addWidget(self.kv_cache, 5, 0)
+            filters.addWidget(caption, r, column)
+            filters.addWidget(field, r + 1, column)
+        toggles = QVBoxLayout()
+        toggles.setContentsMargins(4, 0, 0, 0)
+        toggles.setSpacing(6)
+        toggles.addWidget(self.vision)
+        toggles.addWidget(self.fits_only)
+        filters.addLayout(toggles, 2, 2, 2, 1, Qt.AlignVCenter)
         filters.setColumnStretch(0, 1)
         filters.setColumnStretch(1, 1)
-        filters.setColumnStretch(2, 0)
+        filters.setColumnStretch(2, 1)
         self.box.addLayout(filters)
         self.search_label = label(self.t("Search Hugging Face or repository URL",
                                          "Buscar en Hugging Face o URL de repositorio"), "section")
@@ -2810,26 +2804,26 @@ class Studio(QWidget):
                     badge = self.t("Does not fit or exceeds context", "No cabe o supera el contexto")
                 else:
                     badge = (f"{ctx:,} tokens" +
-                             (self.t("   ·   Vision", "   ·   Visión")
+                             (self.t(" · Vision", " · Visión")
                               if (m.projection or m.vision) and self.vision.isChecked() else "") +
-                             (self.t("   ·   CPU/RAM offload", "   ·   Offload CPU/RAM")
+                             (self.t(" · CPU/RAM offload", " · Offload CPU/RAM")
                               if reason == "cpu-offload" else "") +
-                             (self.t("   ·   Limited", "   ·   Limitado") if state == "limited" else ""))
+                             (self.t(" · Limited", " · Limitado") if state == "limited" else ""))
                 if m.gated:
-                    badge += self.t("   ·   Gated (HF token)", "   ·   Gated (token HF)",
-                                    "   ·   Gated (token HF)")
+                    badge += self.t(" · Gated (HF token)", " · Gated (token HF)",
+                                    " · Gated (token HF)")
                 is_previous = bool(previous and ctx and
                                    getattr(previous[0], "repo", None) == m.repo and
                                    getattr(previous[0], "file", None) == m.file)
                 if ctx and first is None and not self.remote:
                     first = (len(self.tiles), m, ctx)
                     if not is_previous:
-                        badge = self.t("Suggested   ·   ", "Sugerido   ·   ") + badge
+                        badge = self.t("Suggested · ", "Sugerido · ") + badge
                 if is_previous:
                     chosen = (len(self.tiles), m, ctx)
-                detail = f"{m.size:.2f} GiB   ·   {self.category_label(m.category)}   ·   {m.format_label}   ·   {m.backend_label}"
+                detail = f"{m.size:.2f} GiB · {self.category_label(m.category)} · {m.format_label} · {m.backend_label}"
                 if m.license:
-                    detail += f"   ·   {m.license}"
+                    detail += f" · {m.license}"
                 t = Tile(m.name, detail, badge=badge)
                 t.model_ref = (m.repo, m.file)
                 t.model_ctx = (m, ctx)
