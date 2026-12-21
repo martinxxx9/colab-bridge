@@ -121,6 +121,12 @@ def parse_benchmark_sse_line(line):
     return chunk if isinstance(chunk, dict) else None
 
 
+def _sse_line_is_done(line):
+    text = (line.decode("utf-8", errors="replace") if isinstance(line, (bytes, bytearray))
+            else str(line or "")).strip()
+    return text.startswith("data:") and text[5:].strip() == "[DONE]"
+
+
 def summarize_benchmark(ttft_s, total_s, completion_tokens=0, chunk_tokens=0, reported_tok_s=None):
     """Compute TTFT (ms), decode speed (tok/s), prefill and total time (s)."""
     try:
@@ -207,12 +213,16 @@ def run_streaming_benchmark(base_url, api_key, model, *, timeout=60, max_tokens=
     chunk_tokens = 0
     completion_tokens = 0
     reported_tok_s = None
+    completed = False
     with cli._open_with_deadline(opener, req, deadline, timeout_value) as resp:
         if getattr(resp, "status", 200) != 200:
             raise ValueError(f"HTTP {getattr(resp, 'status', '?')}")
         for raw_line in resp:
             if time.monotonic() > deadline:
                 raise TimeoutError("benchmark timed out")
+            if _sse_line_is_done(raw_line):
+                completed = True
+                break
             chunk = parse_benchmark_sse_line(raw_line)
             if not chunk:
                 continue
@@ -227,6 +237,8 @@ def run_streaming_benchmark(base_url, api_key, model, *, timeout=60, max_tokens=
                 reported_tok_s = timings.get("predicted_per_second")
             choices = chunk.get("choices") or []
             if choices and isinstance(choices[0], dict):
+                if choices[0].get("finish_reason"):
+                    completed = True
                 delta = choices[0].get("delta") or {}
                 if isinstance(delta, dict):
                     piece = delta.get("content") or delta.get("reasoning_content") or ""
@@ -235,10 +247,29 @@ def run_streaming_benchmark(base_url, api_key, model, *, timeout=60, max_tokens=
                             first_token_at = time.monotonic()
                         chunk_tokens += 1
     finished_at = time.monotonic()
+    if not completed:
+        # Un stream cortado daria una velocidad parcial que parece valida.
+        raise ValueError("benchmark stream ended early")
     ttft_s = (first_token_at - started_at) if first_token_at is not None else None
     total_s = finished_at - started_at
     return summarize_benchmark(ttft_s, total_s, completion_tokens=completion_tokens,
                                chunk_tokens=chunk_tokens, reported_tok_s=reported_tok_s)
+
+
+_saved_hf_token = None  # None = llavero sin consultar todavia
+
+
+def saved_hf_token():
+    """Token de Hugging Face del llavero, leido una sola vez por sesion de la UI."""
+    global _saved_hf_token
+    if _saved_hf_token is None:
+        _saved_hf_token = cli.load_hf_token() or ""
+    return _saved_hf_token
+
+
+def forget_saved_hf_token():
+    global _saved_hf_token
+    _saved_hf_token = None
 
 
 def task_deadline(kind):
@@ -247,6 +278,8 @@ def task_deadline(kind):
 
 SESSION_WARNING_SECONDS = 11 * 3600
 CATALOG_HEALTH_INTERVAL = 6 * 3600
+# Cada cuanto se vuelve a consultar una reserva fallida que no se pudo confirmar.
+RESERVATION_RECHECK_SECONDS = 60
 CATALOG_HEAD_TIMEOUT = 8
 
 
@@ -892,6 +925,10 @@ class Studio(QWidget):
         self._log_secrets = []
         self.session = cli.DEFAULT_SESSION
         self.pending = False
+        self._recheck_at = 0.0
+        self._late_assignment = False
+        self._reservation_error = ""
+        self._server_down_retry = None
         self.recovery_superseded = False
         self.started = None
         self._log_scroll_timer = QTimer(self)
@@ -1575,6 +1612,7 @@ class Studio(QWidget):
             except cli.ToolError as exc:
                 status_label.setText(str(exc))
                 return
+            forget_saved_hf_token()
             if raw not in self._log_secrets:
                 self._log_secrets.append(raw)
             token_edit.clear()
@@ -1585,6 +1623,7 @@ class Studio(QWidget):
 
         def do_clear():
             if cli.clear_hf_token():
+                forget_saved_hf_token()
                 token_edit.clear()
                 refresh_status()
                 self.hint.setText(self.t("Token removed from the system keyring.",
@@ -1807,6 +1846,7 @@ class Studio(QWidget):
             self.chat_send.setEnabled(True)
         elif kind == "benchmark" and hasattr(self, "benchmark_btn"):
             self.benchmark_btn.setEnabled(True)
+            self.benchmark_label.setText(self.t("Benchmark failed.", "Error al medir la velocidad."))
         return True
 
     def _task_completed(self, kind, generation, data):
@@ -1866,6 +1906,19 @@ class Studio(QWidget):
             return
         self.hint.setText(self.t("Update installed. Restarting…", "Actualización instalada. Reiniciando…"))
         QApplication.quit()
+
+    def _schedule_recheck(self):
+        self._recheck_at = time.monotonic() + RESERVATION_RECHECK_SECONDS
+
+    def _check_unconfirmed_reservation(self, now):
+        """Repite en silencio la consulta mientras no se sepa si queda una VM activa."""
+        if (not self._recheck_at or now < self._recheck_at or self.page != 0 or self.job
+                or self._closing or "probe" in self.tasks):
+            return
+        # Se reprograma antes de lanzar: si la consulta caduca no se pierde el aviso.
+        self._schedule_recheck()
+        self._probe_reason = "recheck"
+        self.probe()
 
     def probe(self):
         """Comprueba en segundo plano si la sesión existe de verdad en Colab."""
@@ -1932,9 +1985,8 @@ class Studio(QWidget):
     @staticmethod
     def mask_log(text, secrets=()):
         values = list(secrets)
-        token = models.hf_token()
-        if token:
-            values.append(token)
+        # Se llama por cada linea del registro: nunca consulta aqui el llavero.
+        values.extend(token for token in (models.env_hf_token(), _saved_hf_token) if token)
         redacted = backends.redact(text, values)
         return re.sub(r"https://accounts\.google\.com/\S+", "[Google OAuth]", redacted)
 
@@ -2100,6 +2152,9 @@ class Studio(QWidget):
             if self.client not in bridge.CLIENTS:
                 self.client = "T3 Code"
             self.api_only = self.client not in ("OpenCode", "T3 Code")
+            if isinstance(st.get("drive"), bool):
+                self.use_drive = st["drive"]
+            self._last_benchmark = None
             self.transcript = []
             self._reset_chat_history()
             if st.get("api_key") and st["api_key"] not in self._log_secrets:
@@ -2207,17 +2262,31 @@ class Studio(QWidget):
             "Servidor detenido en la VM activa. Reintenta instalarlo o elige otro modelo."))
         if not self._server_down_notified:
             self._server_down_notified = True
+            self._server_down_retry = self._existing_vm_args()
             self.error(
                 self.t("The model server stopped, but the Colab VM is still active. "
                        "Retry to reinstall it on the same VM, or choose another model.",
                        "El servidor del modelo se ha detenido, pero la VM de Colab sigue activa. Reintenta instalarlo en la misma VM o elige otro modelo."),
-                retry=["up", "--existing"])
+                retry=self._server_down_retry)
             self.controls()
+
+    def _session_args(self):
+        """Opciones de la sesion actual que `up` no recupera del estado guardado."""
+        args = ["--secure", "--client", self.client]
+        if getattr(self, "use_drive", False):
+            args.append("--drive")
+        if self.api_only:
+            args.append("--no-configure")
+        return args
+
+    def _existing_vm_args(self):
+        """`up` sobre la misma VM y el mismo modelo, conservando clave, cliente y Drive."""
+        return ["up", "--existing", "--test-tools", *self._session_args()]
 
     def _clear_server_down_state(self):
         if self._server_down_notified:
             self._server_down_notified = False
-            if getattr(self, "_retry_args", None) == ["up", "--existing"]:
+            if self._server_down_retry and self._retry_args == self._server_down_retry:
                 self.clear_alert()
         self.server_down_streak = 0
 
@@ -2238,6 +2307,7 @@ class Studio(QWidget):
             pass
         self.info = None
         self.pending = False
+        self._last_benchmark = None
         self.connection = {}
         self.set_reserved(False)
         self.status_failures = 0
@@ -2255,6 +2325,12 @@ class Studio(QWidget):
             "La VM de Colab ya no está activa. Vuelve a buscar una GPU."))
         self.controls()
 
+    def _clear_reservation_error(self):
+        # Una consulta repetida no debe borrar un error posterior sin relacion.
+        if self.last_error and self.last_error == self._reservation_error:
+            self.clear_alert()
+        self._reservation_error = ""
+
     def handle_probe(self, sessions):
         if self.job:
             return
@@ -2265,19 +2341,25 @@ class Studio(QWidget):
                 if reason in ("status_failures", "dead_vm"):
                     self._mark_vm_lost()
                 return
-            if not self.has_gpu():
-                self.set_reserved(False)
-                if reason == "after_failure":
-                    self.clear_alert()
+            # Sin respuesta no se sabe si queda una VM consumiendo unidades: se
+            # conservan la reserva guardada y el aviso, y se vuelve a consultar.
+            if self.pending or pref_bool(self.prefs, "reserved", False):
+                self._schedule_recheck()
+            if reason != "recheck":
                 self.hint.setText(self.t("Could not check sessions. Open Options → Status.",
                                          "No se pudieron consultar las sesiones. Abre Opciones → Estado."))
             return
         active = self.session in sessions
         if active:
+            self._recheck_at = 0.0
+            self._late_assignment = False
             if self.page == 0:
                 self.set_reserved(True)
                 if not self.info:
-                    self.alert.hide()
+                    if reason == "recheck":
+                        self._clear_reservation_error()
+                    else:
+                        self.alert.hide()
                     self.hint.setText(self.t(
                         f"VM '{self.session}' active. Find GPU reuses it; Release GPU stops it.",
                         f"VM '{self.session}' activa. Buscar GPU la reutiliza; Liberar GPU la detiene.",
@@ -2293,8 +2375,20 @@ class Studio(QWidget):
                     "The operation failed and no Colab VM is active. Fix the issue and try again.",
                     "La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo."))
             return
-        self.set_reserved(False)
-        self.clear_alert()
+        if self._late_assignment and reason == "after_failure":
+            # Colab puede terminar de asignar la VM despues de cortar la peticion:
+            # se conserva la reserva guardada hasta una segunda consulta.
+            self._schedule_recheck()
+            self.pending = False
+            self.controls()
+        else:
+            self._recheck_at = 0.0
+            self.set_reserved(False)
+        self._late_assignment = False
+        if reason == "recheck":
+            self._clear_reservation_error()
+        else:
+            self.clear_alert()
         if reason == "after_failure":
             self.hint.setText(self.t(
                 "No active Colab VM remains. You can search again whenever you want." if job != "up" else
@@ -2343,16 +2437,20 @@ class Studio(QWidget):
         def submit():
             if not question.text().strip() or "chat" in self.tasks:
                 return
+            st = self.connection or {}
+            if not st.get("tunnel_url") or not st.get("resolved_model_id"):
+                self.history.appendPlainText(self.t("Connection data not available.",
+                                                    "Dato de conexión no disponible."))
+                return
             self.last_question = question.text().strip()
             self.mark_activity()
             self.history.appendPlainText(self.t("You", "Tú") + " · " + self.last_question)
             question.clear()
             self.chat_send.setEnabled(False)
-            st = self.connection
             payload = {"messages": self.transcript + [{"role": "user", "content": self.last_question}],
                        "model": st["resolved_model_id"], "max_tokens": 1024, "stream": False}
             def send():
-                status, body, _ = cli.http_json(st["tunnel_url"].rstrip("/") + "/chat/completions", st["api_key"], timeout=240, method="POST", payload=payload)
+                status, body, _ = cli.http_json(st["tunnel_url"].rstrip("/") + "/chat/completions", st.get("api_key") or "", timeout=240, method="POST", payload=payload)
                 if status != 200:
                     raise ValueError(self.t("Chat got no response", "Chat sin respuesta"))
                 message = (body.get("choices") or [{}])[0].get("message") or {}
@@ -3112,9 +3210,12 @@ class Studio(QWidget):
         l.addWidget(self.hardware)
         self.cost = label(self.t("Usage pending", "Consumo pendiente"), "small", True)
         l.addWidget(self.cost)
-        bench_text = (format_benchmark_result(self._last_benchmark, self.lang)
-                      if getattr(self, "_last_benchmark", None)
-                      else self.t("No benchmark yet", "Sin prueba de velocidad aún"))
+        if "benchmark" in self.tasks:
+            bench_text = self.t("Running benchmark…", "Midiendo velocidad…")
+        elif self._last_benchmark:
+            bench_text = format_benchmark_result(self._last_benchmark, self.lang)
+        else:
+            bench_text = self.t("No benchmark yet", "Sin prueba de velocidad aún")
         self.benchmark_label = label(bench_text, "small", True)
         l.addWidget(self.benchmark_label)
         self.box.addWidget(label(bridge.client_text(self.client, self.lang), "small", True))
@@ -3430,6 +3531,7 @@ class Studio(QWidget):
         if (self.page in (1, 2) or self._idle_watch()) and now >= self.next_poll:
             self.poll()
         self._check_idle_shutdown(now)
+        self._check_unconfirmed_reservation(now)
         if now >= self.next_catalog_check:
             self.next_catalog_check = now + CATALOG_HEALTH_INTERVAL
             self.check_catalog_health()
@@ -3495,11 +3597,7 @@ class Studio(QWidget):
             self.mark_activity()
             self.selected = (m, ctx)
             args = m.args(ctx, self.vision.isChecked(), kv_cache=kv)
-            args.extend(["--secure", "--client", self.client])
-            if getattr(self, "use_drive", False):
-                args.append("--drive")
-            if self.api_only:
-                args.append("--no-configure")
+            args.extend(self._session_args())
             self.run(args)
         elif self.page == 2:
             if self.client == "OpenCode":
@@ -3616,6 +3714,11 @@ class Studio(QWidget):
         job_name = self.job
         if self.job in ("reserve", "up", "down"):
             self.recovery_superseded = True
+            self._recheck_at = 0.0
+            self._late_assignment = False
+        if self.job in ("reserve", "up"):
+            # Queda guardado antes de lanzar el CLI: si la UI muere, se comprueba al abrir.
+            self.save_preference("reserved", True)
         if self.job in ("reserve", "up"):
             args = [*args, "--session", self.session]
         self.stage = {
@@ -3727,8 +3830,9 @@ class Studio(QWidget):
             ((" :: ",), "Downloading weights", "Descargando pesos", "Descargando pesos"),
             (("Iniciando llama-server", "Starting llama-server"), "Loading the model into the GPU", "Cargando el modelo en la GPU", "Cargando o modelo na GPU"),
             (("Iniciando vLLM", "Starting vLLM"), "Loading the model into the GPU", "Cargando el modelo en la GPU", "Cargando o modelo na GPU"),
-            (("Instalando el fork oficial de vLLM", "Installing the Mistral vLLM fork"), "Installing the Mistral vLLM fork", "Instalando el fork de vLLM de Mistral", "Instalando o fork de vLLM de Mistral"),
-            (("Instalando vLLM en la VM", "Installing vLLM on the VM"), "Installing vLLM on the VM", "Instalando vLLM en la VM", "Instalando vLLM na VM"),
+            (("Instalando vLLM", "Installing vLLM"), "Installing vLLM on the VM", "Instalando vLLM en la VM", "Instalando vLLM na VM"),
+            # Despues del generico: gana la ultima coincidencia de la linea.
+            (("Instalando el fork oficial de vLLM", "Installing the Mistral vLLM fork", "vLLM (fork Mistral)"), "Installing the Mistral vLLM fork", "Instalando el fork de vLLM de Mistral", "Instalando o fork de vLLM de Mistral"),
             (("no es compatible con NemoChonk", "Incompatible GPU for this model"), "Incompatible GPU for this model", "GPU incompatible con este modelo", "GPU incompatible con este modelo"),
             (("Abriendo tunel", "Opening local SSH tunnel", "Opening a Cloudflare tunnel"), "Opening the SSH tunnel", "Abriendo el túnel SSH", "Abrindo a túnel SSH"),
             (("Probando una peticion", "Testing a minimal chat request"), "Testing chat", "Probando el chat", "Probando o chat"),
@@ -3859,10 +3963,14 @@ class Studio(QWidget):
                    else (detail[0][:190] if detail else self.t("Operation failed.", "Operación fallida.")))
             retry = getattr(self, "_last_job_args", None)
             if job in ("reserve", "up"):
-                self.set_reserved(False)
+                # Solo cambia lo que se muestra; la reserva guardada se borra
+                # cuando Colab confirma que no queda ninguna VM.
+                self.pending = False
+                self._late_assignment = job == "reserve"
                 if not self.cancelled or job == "up":
                     msg += " " + self.t("The GPU might still be active.", "La GPU podría seguir activa.")
                 self.error(msg, retry=retry)
+                self._reservation_error = self.last_error
                 self._probe_reason, self._probe_job = "after_failure", job
                 self.probe()
             elif job == "down":
@@ -3914,6 +4022,7 @@ class Studio(QWidget):
             else:
                 self.poll()
         elif job == "up":
+            self._last_benchmark = None
             self.transcript = []
             self._reset_chat_history()
             speed = re.findall(r"SPEED=([\d.]+)", self.buffer)
@@ -3934,6 +4043,7 @@ class Studio(QWidget):
             self._server_down_notified = False
             self.show_page(2)
         elif job == "down":
+            self._last_benchmark = None
             self.info = None
             self.session_started_at = None
             self.started = None
@@ -4052,6 +4162,7 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     cli.state_dir().mkdir(exist_ok=True, parents=True)
+    models.token_provider = saved_hf_token
     lock = QLockFile(str(cli.state_dir() / "studio.lock"))
     if not lock.tryLock(0):
         QMessageBox.information(None, "Colab Bridge", "Ya hay un asistente abierto. / The assistant is already open.")

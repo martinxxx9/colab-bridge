@@ -52,7 +52,7 @@ try:
 except ImportError:  # ejecucion como script suelto sin el resto del paquete
     backends = None  # type: ignore[assignment]
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 # Si no se conoce la KV real del modelo (p. ej. GGUF externo sin metadatos),
 # margen conservador en KiB/token, alineado con models.UNKNOWN_KV_KIB.
 UNKNOWN_KV_KIB = 512
@@ -158,7 +158,8 @@ CLI_LANG = str(os.environ.get("COLAB_T3_LANG", "es") or "es").lower()
 
 _EN_TEXT = {
     "Solicitando": "Requesting", "no disponible para esta cuenta": "not available for this account",
-    "sin capacidad": "no capacity", "Esperando disponibilidad en Colab": "Waiting for Colab capacity",
+    "sin capacidad": "no capacity", "sin cupo temporal (limite de sesiones": "temporarily out of quota (session limit",
+    "fallo con --high-mem": "failed with --high-mem", "reintentando forma estandar...": "retrying the standard shape...", "Esperando disponibilidad en Colab": "Waiting for Colab capacity",
     "Preparando la VM de Colab": "Preparing the Colab VM", "Esto puede tardar varios minutos la primera vez.": "This may take several minutes the first time.",
     "GPU conseguida": "GPU acquired", "sesion": "session", "Sesion": "Session",
     "Iniciando sesion en Colab (si ya tienes token, se reutiliza)...": "Starting the Colab session (an existing token is reused)...",
@@ -592,23 +593,29 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
     started = time.monotonic()
     timed_out = False
     rc = None
-    while True:
-        try:
-            rc = proc.wait(timeout=0.25)
-            break
-        except subprocess.TimeoutExpired:
-            now = time.monotonic()
-            if interactive[0]:
-                if now >= interactive_until[0]:
+    try:
+        while True:
+            try:
+                rc = proc.wait(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                now = time.monotonic()
+                if interactive[0]:
+                    if now >= interactive_until[0]:
+                        timed_out = True
+                        break
+                    continue
+                if timeout is not None and now - started >= timeout:
                     timed_out = True
                     break
-                continue
-            if timeout is not None and now - started >= timeout:
-                timed_out = True
-                break
-            if idle_timeout is not None and now - last_activity[0] >= idle_timeout:
-                timed_out = True
-                break
+                if idle_timeout is not None and now - last_activity[0] >= idle_timeout:
+                    timed_out = True
+                    break
+    except BaseException:
+        # El hijo vive en su propio grupo: sin esto, cancelar dejaria
+        # `colab new` pidiendo una GPU en segundo plano.
+        kill_process_tree(proc.pid)
+        raise
     if timed_out:
         kill_process_tree(proc.pid)
         try:
@@ -1218,12 +1225,13 @@ _STATE_FLOAT_BOUNDS = {
     "top_p": (0.0, 1.0),
     "min_p": (0.0, 1.0),
 }
+KV_CACHE_CHOICES = ("auto", "f16", "q8_0", "q4_0", "fp8")
 _STATE_INT_KEYS = set(_STATE_INT_BOUNDS)
 _STATE_FLOAT_KEYS = set(_STATE_FLOAT_BOUNDS)
 _STATE_BOOL_KEYS = {
     "high_mem", "secure", "active", "vision", "configured", "tools_ok",
     "chat_ok", "tools_supported", "kv_known", "reasoning", "vision_ok",
-    "cpu_offload",
+    "cpu_offload", "drive",
 }
 _STATE_STR_KEYS = {
     "session", "repo", "quant", "model_file", "mmproj_file", "alias",
@@ -4070,15 +4078,22 @@ def resolve_up_options(args, previous):
             raw = base.get(key)
         value = _state_int(raw, 0) or 0
         sliding[key] = value if value > 0 else 0
+    same_repo = repo == base.get("repo")
     raw_kv_cache = getattr(args, "kv_cache", None)
     if raw_kv_cache is None:
-        kv_cache = str(base.get("kv_cache") if repo == base.get("repo") else "auto") or "auto"
+        kv_cache = str((base.get("kv_cache") if same_repo else "") or "auto").strip().lower()
+        if kv_cache not in KV_CACHE_CHOICES:
+            kv_cache = "auto"
     else:
-        kv_cache = str(raw_kv_cache)
-    kv_cache = kv_cache.strip().lower()
-    if kv_cache not in ("auto", "f16", "q8_0", "q4_0", "fp8"):
-        raise ToolError(f"--kv-cache no valido: {kv_cache!r}.")
-    cpu_offload = bool(getattr(args, "cpu_offload", False))
+        kv_cache = str(raw_kv_cache).strip().lower()
+        if kv_cache not in KV_CACHE_CHOICES:
+            raise ToolError(f"--kv-cache no valido: {kv_cache!r}.")
+    inherited_flags = {}
+    # `vision` solo describe modelos Safetensors; en GGUF decide el mmproj.
+    for key, applies in (("cpu_offload", True), ("vision", fmt == "safetensors")):
+        raw = getattr(args, key, None)
+        inherited_flags[key] = bool(raw if raw is not None
+                                    else applies and same_repo and _state_bool(base.get(key)))
     return {
         "session": session,
         "repo": repo,
@@ -4114,7 +4129,7 @@ def resolve_up_options(args, previous):
         "kv_kib": kv_kib,
         "kv_known": kv_known,
         "kv_cache": kv_cache,
-        "cpu_offload": cpu_offload,
+        "cpu_offload": inherited_flags["cpu_offload"],
         "kv_full_kib": sliding["kv_full_kib"],
         "kv_sliding_kib": sliding["kv_sliding_kib"],
         "kv_window": sliding["kv_window"],
@@ -4124,7 +4139,7 @@ def resolve_up_options(args, previous):
         "download_gib": (_state_float(getattr(args, "download_gib", None), None)
                          if getattr(args, "download_gib", None) is not None
                          else _state_float(base.get("download_gib"), 0.0)) or 0.0,
-        "vision": bool(getattr(args, "vision", False)),
+        "vision": inherited_flags["vision"],
         "gated": gated,
         "needs_hf_token": bool(getattr(args, "needs_hf_token", False) or gated),
         "force_ssh": bool(getattr(args, "force_ssh", False)),
@@ -4539,6 +4554,7 @@ def _cmd_up_locked(args):
 
         secure_requested = bool(getattr(args, "secure", False))
         state = _provisional_state(opts, previous)
+        state["drive"] = bool(getattr(args, "drive", False))
         secure = secure_requested
         prev_same = isinstance(previous, dict) and previous.get("session") == session
         exposure_changed = False
@@ -4677,7 +4693,7 @@ def _cmd_up_locked(args):
         raise ToolError(
             "Fallo la preparacion remota: " + detail
             + f"\nLa sesion '{session}' sigue activa (si no la necesitas: colab-t3 down). "
-              "Puedes reintentar `colab-t3 up` (reanuda descargas) o ver logs con `colab-t3 logs`."
+              "Puedes reintentar `colab-t3 up` (no repite los archivos ya descargados) o ver logs con `colab-t3 logs`."
             + extra
         )
 
@@ -5334,10 +5350,10 @@ def add_up_arguments(parser):
                         help="KV por token de las capas sliding-window (como maximo su ventana).")
     parser.add_argument("--kv-window", type=int, default=None,
                         help="Ventana maxima en tokens de las capas sliding-window.")
-    parser.add_argument("--kv-cache", dest="kv_cache", default="auto",
-                        choices=("auto", "f16", "q8_0", "q4_0", "fp8"),
-                        help="Cuantizacion de KV cache (GGUF: q8_0/q4_0; Safetensors: fp8; defecto auto).")
-    parser.add_argument("--cpu-offload", dest="cpu_offload", action="store_true",
+    parser.add_argument("--kv-cache", dest="kv_cache", default=None,
+                        choices=KV_CACHE_CHOICES,
+                        help="Cuantizacion de KV cache (GGUF: q8_0/q4_0; Safetensors: fp8; defecto: la guardada para ese repo o auto).")
+    parser.add_argument("--cpu-offload", dest="cpu_offload", action=argparse.BooleanOptionalAction, default=None,
                         help="Permitir offload automatico de expertos MoE a CPU/RAM en llama.cpp.")
     parser.add_argument("--projection-gib", type=float, default=None,
                         help="Tamano del proyector mmproj en GiB (reserva de VRAM en GGUF).")
@@ -5345,7 +5361,7 @@ def add_up_arguments(parser):
                         help="Contexto maximo del modelo en tokens (GGUF y Safetensors).")
     parser.add_argument("--download-gib", type=float, default=None,
                         help="Descarga total estimada en GiB, incluidos shards adicionales.")
-    parser.add_argument("--vision", action="store_true",
+    parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None,
                         help="El modelo Safetensors acepta imagenes.")
     parser.add_argument("--temperature", type=float, default=None,
                         help="Temperatura de muestreo recomendada por el perfil del modelo.")
@@ -5437,7 +5453,14 @@ def build_parser():
     return parser
 
 
+def _interrupt_on_sigterm(signum, frame):
+    raise KeyboardInterrupt
+
+
 def main(argv=None):
+    if os.name != "nt" and threading.current_thread() is threading.main_thread():
+        # La UI cancela con SIGTERM: se trata como Ctrl+C para cerrar los hijos.
+        signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):

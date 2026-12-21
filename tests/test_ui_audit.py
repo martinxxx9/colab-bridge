@@ -52,7 +52,7 @@ class DesktopRegression(unittest.TestCase):
 
     def test_chat_submission_history_and_errors(self):
         w = self.window()
-        w.connection = {"resolved_model_id": "test"}
+        w.connection = {"resolved_model_id": "test", "tunnel_url": "http://127.0.0.1:1/v1"}
         w.transcript = [{"role": "user", "content": "<previous>"}]
         with patch.object(studio.QDialog, "exec", return_value=0):
             w.chat()

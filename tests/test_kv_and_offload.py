@@ -105,7 +105,9 @@ class ModelArgsAndOffloadTests(unittest.TestCase):
     def test_model_args_kv_cache_and_cpu_offload(self):
         gguf = make_gguf_model(requires_offload=False)
         default_args = gguf.args(8192, False)
-        self.assertNotIn("--kv-cache", default_args)
+        # Siempre explicito: lo que falta se hereda del `up` anterior.
+        self.assertEqual(default_args[default_args.index("--kv-cache") + 1], "f16")
+        self.assertIn("--no-cpu-offload", default_args)
         self.assertNotIn("--cpu-offload", default_args)
 
         q8_args = gguf.args(8192, False, kv_cache="q8_0")
@@ -116,7 +118,8 @@ class ModelArgsAndOffloadTests(unittest.TestCase):
         self.assertEqual(q4_args[q4_args.index("--kv-cache") + 1], "q4_0")
 
         # fp8 does not apply to GGUF
-        self.assertNotIn("--kv-cache", gguf.args(8192, False, kv_cache="fp8"))
+        fallback = gguf.args(8192, False, kv_cache="fp8")
+        self.assertEqual(fallback[fallback.index("--kv-cache") + 1], "auto")
 
         offload_model = make_gguf_model(requires_offload=True, size=75.0)
         offload_args = offload_model.args(4096, False, kv_cache="q8_0")
@@ -124,8 +127,9 @@ class ModelArgsAndOffloadTests(unittest.TestCase):
         self.assertEqual(offload_args[offload_args.index("--kv-cache") + 1], "q8_0")
 
         st = make_st_model()
-        self.assertNotIn("--kv-cache", st.args(8192, False))
-        self.assertNotIn("--kv-cache", st.args(8192, False, kv_cache="q8_0"))
+        for kv in ("f16", "q8_0"):
+            st_args = st.args(8192, False, kv_cache=kv)
+            self.assertEqual(st_args[st_args.index("--kv-cache") + 1], "auto")
         fp8_args = st.args(8192, False, kv_cache="fp8")
         self.assertEqual(fp8_args[fp8_args.index("--kv-cache") + 1], "fp8")
 
@@ -390,8 +394,11 @@ class CliParsingTests(unittest.TestCase):
     def test_up_parser_accepts_kv_cache_and_cpu_offload(self):
         parser = cli.build_parser()
         default_args = parser.parse_args(["up"])
-        self.assertEqual(default_args.kv_cache, "auto")
-        self.assertFalse(default_args.cpu_offload)
+        self.assertIsNone(default_args.kv_cache)
+        self.assertIsNone(default_args.cpu_offload)
+        opts = cli.resolve_up_options(default_args, {})
+        self.assertEqual(opts["kv_cache"], "auto")
+        self.assertFalse(opts["cpu_offload"])
         args = parser.parse_args(["up", "--kv-cache", "q8_0", "--cpu-offload"])
         self.assertEqual(args.kv_cache, "q8_0")
         self.assertTrue(args.cpu_offload)

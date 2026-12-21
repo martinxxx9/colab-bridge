@@ -456,7 +456,8 @@ class RemoteAgentTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 agent.ensure_safetensors("org/model", ["a.safetensors"], 0.01,
                                          [2 * 1024 * 1024], ["0" * 64])
-            (Path(tmp) / "org" / "model" / "a.safetensors").unlink()
+            # Se descarta: el cliente de HF lo daria por bueno en cada reintento.
+            self.assertFalse((Path(tmp) / "org" / "model" / "a.safetensors").exists())
             agent.ensure_safetensors("org/model", ["a.safetensors"], 0.01,
                                      [2 * 1024 * 1024],
                                      [__import__("hashlib").sha256(b"x" * (2 * 1024 * 1024)).hexdigest()])

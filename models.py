@@ -496,8 +496,9 @@ class Model:
         if self.format == "gguf":
             extra = [*(["--quant", self.quant] if self.quant else []),
                      *kv_arg, *sliding,
-                     *(["--kv-cache", kv_mode] if kv_mode in ("q8_0", "q4_0") else []),
-                     *(["--cpu-offload"] if self.requires_offload else []),
+                     # Explicito siempre: `up` hereda del estado lo que no se indica.
+                     "--kv-cache", kv_mode if kv_mode in ("f16", "q8_0", "q4_0") else "auto",
+                     "--cpu-offload" if self.requires_offload else "--no-cpu-offload",
                      *(["--projection-gib", f"{self._projection_memory():g}"]
                        if vision and self.projection else []),
                      "--context-limit", str(self.limit),
@@ -526,11 +527,11 @@ class Model:
                  *(["--model-type", self.model_type] if self.model_type else []),
                  "--model-files", ",".join(self.files),
                  *kv_arg, *sliding,
-                 *(["--kv-cache", kv_mode] if kv_mode == "fp8" else []),
+                 "--kv-cache", kv_mode if kv_mode == "fp8" else "auto",
                  "--context-limit", str(self.limit),
                  "--download-gib", str(self.download_gib or self.size),
                  *sampling, *reasoning,
-                 *(["--vision"] if vision and self.vision else []), "--no-mmproj"]
+                 "--vision" if vision and self.vision else "--no-vision", "--no-mmproj"]
         if self.file_sizes:
             extra += ["--model-sizes", ",".join(str(int(n)) for n in self.file_sizes)]
         if self.file_hashes:
@@ -1033,9 +1034,24 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def hf_token():
+# La UI registra aqui como leer el token guardado en el llavero del sistema.
+token_provider = None
+
+
+def env_hf_token():
     return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
             or "").strip()
+
+
+def hf_token():
+    """Token del entorno o, si no hay, el que aporte `token_provider`."""
+    token = env_hf_token()
+    if token or token_provider is None:
+        return token
+    try:
+        return str(token_provider() or "").strip()
+    except Exception:
+        return ""
 
 
 def _hf_headers(extra=None):
