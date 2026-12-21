@@ -16,8 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPoint, QLockFile, QProcess
-from PySide6.QtGui import (QColor, QDesktopServices, QTextCursor, QIcon,
-                           QPixmap, QTextCharFormat, QActionGroup, QAccessible, QAccessibleEvent)
+from PySide6.QtGui import (QColor, QDesktopServices, QTextCursor, QIcon,  # noqa: F401
+                           QImage, QPixmap, QTextCharFormat, QActionGroup, QAccessible, QAccessibleEvent)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFrame, QGridLayout,
     QVBoxLayout, QHBoxLayout, QCheckBox, QLineEdit, QPlainTextEdit, QTextEdit, QProgressBar,
     QScrollArea, QMessageBox, QFileDialog, QSizePolicy, QDialog, QTextBrowser, QMenu, QWidgetAction)
