@@ -256,6 +256,8 @@ _SAMPLING_QWEN3_TYPES = _SAMPLING_QWEN_TYPES - _SAMPLING_QWEN2_TYPES
 _SAMPLING_LLAMA_ARCHS = frozenset({"llamaforcausallm"})
 _SAMPLING_NEMOTRON_ARCHS = frozenset({"nemotronhforcausallm", "nemotronforcausallm"})
 _SAMPLING_NEMOTRON_TYPES = frozenset({"nemotron_h", "nemotron", "nemotronh"})
+_SAMPLING_MUSE_GLIMMER_TYPES = frozenset({"muse-glimmer", "muse_glimmer"})
+_MUSE_GLIMMER_RE = re.compile(r"(?:^|[/\s_-])muse[-_ ]?glimmer(?:[/\s_.:-]|$)")
 _QWEN3_FAMILY_RE = re.compile(
     r"(?:^|[/\s_-])qwen3(?:\.[0-9]+)?(?:[/\s_.:-]|$)")
 _QWEN2_FAMILY_RE = re.compile(
@@ -299,6 +301,8 @@ def _sampling_profile(repo, name, category, architecture="", model_type="", back
         # y el repo solo desempata variante/version dentro de esa familia.
         if arch in _SAMPLING_NEMOTRON_ARCHS or kind in _SAMPLING_NEMOTRON_TYPES:
             family = "nemotron"
+        elif arch in _SAMPLING_MUSE_GLIMMER_TYPES or kind in _SAMPLING_MUSE_GLIMMER_TYPES:
+            family = "muse_glimmer"
         elif arch in _SAMPLING_QWEN3_ARCHS or kind in _SAMPLING_QWEN3_TYPES:
             family = "qwen3"
         elif arch in _SAMPLING_QWEN2_ARCHS or kind in _SAMPLING_QWEN2_TYPES:
@@ -315,6 +319,8 @@ def _sampling_profile(repo, name, category, architecture="", model_type="", back
         # con config/metadatos usan la rama exacta de arriba.
         if _CASCADE3_RE.search(blob):
             family = "nemotron"
+        elif _MUSE_GLIMMER_RE.search(blob):
+            family = "muse_glimmer"
         elif _QWEN3_FAMILY_RE.search(blob):
             family = "qwen3"
         elif _QWEN2_FAMILY_RE.search(blob):
@@ -324,6 +330,9 @@ def _sampling_profile(repo, name, category, architecture="", model_type="", back
     if family == "nemotron":
         # Defaults publicados por NVIDIA/Jpluethe: top_k desactivado (0).
         return {"temperature": 1.0, "top_p": 0.95, "top_k": 0}
+    if family == "muse_glimmer":
+        # Defaults publicados por Meta/sergiogmn y en la cabecera GGUF.
+        return {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
     if family in ("qwen3", "qwen2") and _CODER_RE.search(blob):
         return {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
     if family == "qwen3" and _QWEN3_4B_INSTRUCT_RE.search(blob):

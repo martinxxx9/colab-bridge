@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.7 — 2026-12-21
+
+Catálogo con Muse Glimmer 1.5 30B Cyber (`Q3_K_M`, 3 bits) y muestreo recomendado de Muse Glimmer.
+
+### Catálogo
+
+- Se añade «Muse Glimmer 1.5 30B Cyber» (`sergiogmn/Muse-Glimmer-1.5-30B-Cyber-GGUF`, archivo `Muse-Glimmer-1.5-30B-Cyber-Q3_K_M.gguf`, 16.26 GiB / 17.46 GB, `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` de 1.91 GiB, KV conservadora de 52 KiB/token, contexto de 1 048 576 tokens, licencia Apache-2.0, no gated) y el perfil de muestreo recomendado de Muse Glimmer (`temperature=1.0`, `top_p=0.95`, `top_k=64`).
+
 ## 1.5.6 — 2026-12-20
 
 Correcciones de la auditoría 1.5.5 (PRs #37, #38, #39, #40 y #41). Pendiente de verificación en VM real para los casos señalados.
