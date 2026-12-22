@@ -3886,6 +3886,10 @@ def resolve_up_options(args, previous):
     # modelo: arrastrarlos a otro repo o archivo descarga shards ajenos o falla.
     # Un estado sin `repo` (editado o antiguo) no permite saber si es otro modelo.
     other_repo = bool(base.get("repo")) and repo != base.get("repo")
+    asked_format = getattr(args, "format", None)
+    if base.get("format") == "safetensors" and (asked_format == "gguf" or (
+            not asked_format and str(args.model_file or "").lower().endswith(".gguf"))):
+        other_repo = True  # mismo repo, pero se pasa de Safetensors a GGUF
     other_gguf = base.get("format") != "safetensors" and (
         (args.model_file and args.model_file not in base_files)
         or (args.quant and bval("quant") and args.quant != bval("quant")))

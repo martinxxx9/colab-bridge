@@ -130,6 +130,23 @@ class ConfigureAndStatusTests(unittest.TestCase):
         self.assertNotIn(state["tunnel_url"], output.getvalue())
 
 
+class SameRepoFormatChangeTests(unittest.TestCase):
+    def test_safetensors_to_gguf_in_the_same_repo(self):
+        previous = {"session": ct.DEFAULT_SESSION, "repo": "org/m", "format": "safetensors",
+                    "backend": "vllm", "architecture": "Qwen3ForCausalLM",
+                    "model_files": ["config.json", "model.safetensors"]}
+        for argv, files in (
+                (["--model-file", "m.gguf"], []),
+                (["--format", "gguf", "--model-files", "m-1.gguf,m-2.gguf",
+                  "--model-file", "m-1.gguf"], ["m-1.gguf", "m-2.gguf"])):
+            args = ct.build_parser().parse_args(
+                ["up", "--opencode-config", "x.json", "--repo", "org/m", *argv])
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, BRIDGE_OFFLINE="1"):
+                opts = ct.resolve_up_options(args, previous)
+                self.assertEqual((opts["format"], opts["backend"]), ("gguf", "llamacpp"))
+                self.assertEqual(list(opts["model_files"]), files)
+
+
 class SessionAgeTests(unittest.TestCase):
     """La antiguedad de una VM no se arrastra a la siguiente con el mismo nombre."""
 

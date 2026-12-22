@@ -94,7 +94,7 @@ class CatalogSearchAuditTests(unittest.TestCase):
         files = [("gpt-oss-20b-Q4_K_M.gguf", 12 * 2**30)]
         with mock.patch.object(models, "hf_json", return_value=siblings(files)), \
                 mock.patch.object(models, "_gguf_metadata",
-                                  return_value={"general.architecture": "gpt_oss"}):
+                                  return_value={"general.architecture": "gpt-oss"}):
             gpt = models.search("org/gpt-oss-20b-GGUF")[0]
         self.assertTrue(gpt.reasoning)
         self.assertEqual(gpt.reasoning_parser, "openai_gptoss")
@@ -110,6 +110,13 @@ class CatalogSearchAuditTests(unittest.TestCase):
         self.assertAlmostEqual(qwen.top_p, 0.95)
         self.assertEqual(qwen.top_k, 20)
         self.assertIn("0.6", qwen.args(8192, False))
+        # llama.cpp escribe qwen3moe; Hugging Face, qwen3_moe.
+        with mock.patch.object(models, "hf_json", return_value=siblings(files)), \
+                mock.patch.object(models, "_gguf_metadata",
+                                  return_value={"general.architecture": "qwen3moe"}):
+            moe = models.search("org/Qwen3-30B-A3B-GGUF")[0]
+        self.assertEqual(moe.model_type, "qwen3_moe")
+        self.assertAlmostEqual(moe.temperature, 0.6)
         # Un metadato de arquitectura con espacios no bloquea la CLI/agente.
         with mock.patch.object(models, "hf_json", return_value=siblings(files)), \
                 mock.patch.object(models, "_gguf_metadata",

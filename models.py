@@ -1415,6 +1415,13 @@ def _sibling_hash(item):
 
 
 _MODEL_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# llama.cpp nombra algunas arquitecturas distinto que el model_type de Hugging
+# Face, que es el que usan los perfiles de aqui y los parsers del agente.
+_GGUF_ARCH_TO_MODEL_TYPE = {
+    "gpt-oss": "gpt_oss", "deepseek2": "deepseek_v2",
+    "qwen2moe": "qwen2_moe", "qwen2vl": "qwen2_vl",
+    "qwen3moe": "qwen3_moe", "qwen3vl": "qwen3_vl", "qwen3vlmoe": "qwen3_vl_moe",
+}
 
 
 def _gguf_model_type(meta):
@@ -1424,7 +1431,8 @@ def _gguf_model_type(meta):
     value = value.strip()
     # Mismo contrato que aceptan la CLI y el agente; si no, se omite para no
     # bloquear la instalacion por un metadato raro.
-    return value if _MODEL_TYPE_RE.fullmatch(value) else ""
+    value = value if _MODEL_TYPE_RE.fullmatch(value) else ""
+    return _GGUF_ARCH_TO_MODEL_TYPE.get(value.lower(), value)
 
 
 def _external_gguf_fields(repo, name, meta):
