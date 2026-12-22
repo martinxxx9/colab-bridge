@@ -80,7 +80,11 @@ TASK_DEADLINE = 300
 # Multiplicadores por kind: una tarea colgada caduca y libera su kind.
 TASK_DEADLINE_SCALE = {
     "catalog": 0.2, "catalog-health": 0.2, "version": 0.2, "probe": 0.2,
-    "recover": 0.2, "state": 0.2, "connection-key": 0.2, "orphan": 0.4,
+    # recover encadena sessions (30 s), status remoto (hasta 75 s) y el endpoint.
+    "recover": 0.6, "connection-key": 0.2, "orphan": 0.4,
+    # state no caduca: puede esperar a que se desbloquee el llavero, nadie lo
+    # relanza y descartar su resultado dejaria la UI cargando para siempre.
+    "state": math.inf,
     "chat": 1.2, "benchmark": 0.4, "download": 4.0,
 }
 # Kinds con efectos externos: no se liberan mientras su hilo siga vivo.
@@ -629,6 +633,8 @@ def _process_info(pid):
         if cli.run_capture is cli._ORIG_RUN_CAPTURE and not cli._win32_pid_alive(pid):
             return None
         script = (
+            # Sin esto la salida usa la pagina OEM y una ruta con acentos no casa.
+            "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; "
             f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; "
             "if ($p) { Write-Output ([DateTimeOffset]$p.CreationDate).ToUnixTimeSeconds(); "
             "Write-Output $p.CommandLine }"
@@ -636,12 +642,10 @@ def _process_info(pid):
         try:
             res = cli.run_capture(["powershell.exe", "-NoProfile", "-Command", script], timeout=10)
             lines = [line for line in (res.stdout or "").splitlines() if line.strip()]
-            if not lines:
+            # stderr llega mezclado en stdout: un error no se lee como datos.
+            if not lines or getattr(res, "returncode", 0) != 0:
                 return None
-            try:
-                created = float(lines[0].strip())
-            except ValueError:
-                created = None
+            created = float(lines[0].strip())
             cmdline = "\n".join(lines[1:]).strip()
             if not cmdline:
                 return None
@@ -734,8 +738,10 @@ def reap_orphan_job():
     path = job_pid_path()
     if not path.is_file():
         return False
+    raw = None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
         pid = int(data.get("pid"))
         job = str(data.get("job") or "")
     except (OSError, ValueError, TypeError, AttributeError):
@@ -745,7 +751,13 @@ def reap_orphan_job():
     if job and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", job) and is_colab_job_pid(pid, data):
         cli.kill_process_tree(pid)
         killed = True
-    clear_job_pid()
+    # La comprobacion tarda: si entretanto se lanzo otro trabajo, su registro se queda.
+    try:
+        current = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        current = raw
+    if current == raw:
+        clear_job_pid()
     return killed
 
 
@@ -1847,6 +1859,11 @@ class Studio(QWidget):
         elif kind == "benchmark" and hasattr(self, "benchmark_btn"):
             self.benchmark_btn.setEnabled(True)
             self.benchmark_label.setText(self.t("Benchmark failed.", "Error al medir la velocidad."))
+        elif kind == "recover":
+            # Sin respuesta es un fallo mas: se comprueba la VM y se avisa.
+            self.result(kind, TimeoutError(self.t(
+                "Could not confirm the previous session. Check Status in Options.",
+                "No se pudo confirmar la sesión anterior. Comprueba Estado en Opciones.")))
         return True
 
     def _task_completed(self, kind, generation, data):
