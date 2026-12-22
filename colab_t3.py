@@ -358,28 +358,36 @@ def _upload_hf_token(colab, session, token):
 
 
 def _start_bounded_reader(stream, limit):
-    """Drena el pipe en segundo plano reteniendo solo los ultimos `limit` chars."""
+    """Drena el pipe en segundo plano reteniendo solo los ultimos `limit` chars.
+
+    Devuelve (leer, hilo): `leer()` da lo retenido aunque el hilo siga vivo. El
+    hilo es el unico que cierra el pipe.
+    """
     chunks = deque()
     total = [0]
+    lock = threading.Lock()
 
     def remember(text):
         if not text:
             return
-        chunks.append(text)
-        total[0] += len(text)
-        excess = total[0] - limit
-        while excess > 0 and chunks:
-            head = chunks[0]
-            if len(head) <= excess:
-                excess -= len(head)
-                total[0] -= len(head)
-                chunks.popleft()
-            else:
-                chunks[0] = head[excess:]
-                total[0] -= excess
-                excess = 0
+        with lock:
+            chunks.append(text)
+            total[0] += len(text)
+            excess = total[0] - limit
+            while excess > 0 and chunks:
+                head = chunks[0]
+                if len(head) <= excess:
+                    excess -= len(head)
+                    total[0] -= len(head)
+                    chunks.popleft()
+                else:
+                    chunks[0] = head[excess:]
+                    total[0] -= excess
+                    excess = 0
 
-    result = [""]
+    def snapshot():
+        with lock:
+            return "".join(chunks)
 
     def worker():
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -403,11 +411,12 @@ def _start_bounded_reader(stream, limit):
         except Exception:
             pass
         finally:
-            result[0] = "".join(chunks)
+            with contextlib.suppress(Exception):
+                stream.close()
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
-    return result, thread
+    return snapshot, thread
 
 
 def run_capture(cmd, timeout=None, env=None, cwd=None):
@@ -432,7 +441,7 @@ def run_capture(cmd, timeout=None, env=None, cwd=None):
         creationflags=_child_process_flags(new_group=True),
         start_new_session=(os.name != "nt"),
     )
-    holder, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
+    output, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -442,18 +451,12 @@ def run_capture(cmd, timeout=None, env=None, cwd=None):
         except Exception:
             pass
         reader.join(timeout=5)
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
         raise
+    # Un nieto puede heredar el pipe y mantenerlo abierto: no se cierra desde
+    # aqui, porque en Windows close() espera a la lectura en curso y colgaria.
     reader.join(timeout=5)
-    try:
-        proc.stdout.close()
-    except Exception:
-        pass
     return subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode,
-                                       holder[0] or "", None)
+                                       output(), None)
 
 
 def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=None,
@@ -512,6 +515,8 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
     pending = ""
     pending_over = False
 
+    abandoned = threading.Event()
+
     def show_line(line):
         clean = ANSI_RE.sub("", line)
         if hidden and any(clean.startswith(prefix) for prefix in hidden):
@@ -564,7 +569,7 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
                         interactive[0] = True
                         interactive_until[0] = time.monotonic() + OAUTH_WINDOW
                     remember(text)
-                    if echo:
+                    if echo and not abandoned.is_set():
                         if hidden:
                             feed_pending(text)
                         else:
@@ -580,13 +585,17 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
                     else:
                         sys.stdout.write(_clean(tail))
                         sys.stdout.flush()
-            if echo and hidden and (pending or pending_over):
+            if echo and not abandoned.is_set() and hidden and (pending or pending_over):
                 if pending_over:
                     pending += "... [linea larga omitida]"
                 show_line(pending)
                 pending = ""
         except Exception:
             pass
+        finally:
+            if abandoned.is_set():
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
 
     thread = threading.Thread(target=reader, daemon=True)
     thread.start()
@@ -626,11 +635,16 @@ def run_stream(cmd, env=None, cwd=None, echo=True, timeout=None, idle_timeout=No
             emit()
             warn("Tiempo de espera agotado; comando terminado.")
     thread.join(timeout=5)
-    try:
-        if proc.stdout is not None:
-            proc.stdout.close()
-    except OSError:
-        pass
+    if thread.is_alive():
+        # Un nieto conserva el pipe: en Windows close() esperaria a la lectura
+        # en curso. El lector lo cierra cuando llegue el EOF.
+        abandoned.set()
+    else:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
     if timed_out:
         rc = 124
     with output_lock:
@@ -647,7 +661,11 @@ def _starttime_key(value):
 def _ps_starttime(pid):
     """Inicio estable via ps (macOS/POSIX sin /proc); se normaliza sin ':'."""
     try:
-        out = run_capture(["ps", "-p", str(int(pid)), "-o", "lstart="], timeout=5).stdout or ""
+        # lstart depende del idioma y la zona horaria del proceso que pregunta:
+        # la app abierta desde Finder y una terminal deben obtener el mismo token.
+        env = dict(colab_env(), LC_ALL="C", TZ="UTC0")
+        out = run_capture(["ps", "-p", str(int(pid)), "-o", "lstart="], timeout=5,
+                          env=env).stdout or ""
     except Exception:
         return None
     value = " ".join(out.split())
@@ -735,6 +753,14 @@ def pid_alive(pid, starttime=None):
                     return False
             except (OSError, IndexError):
                 pass
+        elif sys.platform == "darwin":
+            # Sin /proc, un zombi sigue aceptando la senal 0: preguntar a ps.
+            try:
+                state = run_capture(["ps", "-p", str(pid), "-o", "stat="], timeout=5).stdout
+            except Exception:
+                state = ""
+            if str(state or "").strip().startswith("Z"):
+                return False
     if starttime:
         current = _process_starttime(pid)
         if current is not None and _starttime_key(current) != str(starttime):
@@ -1563,12 +1589,25 @@ def _restore_claimed_lock(claim, path):
     return True
 
 
+def _unlink_lock_file(path):
+    """Borra un lock insistiendo si Windows lo niega porque otro lo esta leyendo."""
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            path.unlink()
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def _release_lock_file(path, token):
     """Libera solo el token propio, aunque un breaker lo haya movido a un claim."""
     path = Path(path)
     try:
         if path.read_text(encoding="ascii", errors="ignore").strip() == token:
-            path.unlink()
+            _unlink_lock_file(path)
     except OSError:
         pass
     # Un intento de romper un lock caducado pudo renombrar este lock recien
@@ -1583,7 +1622,7 @@ def _release_lock_file(path, token):
     # Un breaker pudo restaurar el claim como hardlink mientras se borraba.
     try:
         if path.read_text(encoding="ascii", errors="ignore").strip() == token:
-            path.unlink()
+            _unlink_lock_file(path)
     except OSError:
         pass
 
@@ -1656,6 +1695,11 @@ def file_lock(path, timeout=15.0):
                 raise ToolError(
                     "Otra operacion de colab-t3 (up/down/configure/reconnect) esta en curso; "
                     f"espera a que termine o revisa el bloqueo {path}.")
+            time.sleep(0.05)
+        except PermissionError:
+            # Windows: el lock anterior esta pendiente de borrado.
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
             time.sleep(0.05)
     depths[key] = 1
     try:
@@ -1754,7 +1798,8 @@ def _apply_stored_credential(data):
 
 def _load_state_locked(path, resolve_credentials):
     try:
-        raw = path.read_text(encoding="utf-8")
+        # utf-8-sig: un editor de Windows puede anadir BOM al retocarlo a mano.
+        raw = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return {}
     except UnicodeError:
@@ -1844,7 +1889,7 @@ def save_state(state, *, persist_secret=True):
         path = state_path()
         if path.is_file():
             try:
-                existing = json.loads(path.read_text(encoding="utf-8"))
+                existing = json.loads(path.read_text(encoding="utf-8-sig"))
             except FileNotFoundError:
                 existing = None
             except (UnicodeError, ValueError):
@@ -2031,7 +2076,7 @@ def load_opencode_doc(path):
         return {"$schema": "https://opencode.ai/config.json"}
     try:
         raw = path.read_text(encoding="utf-8-sig")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise ToolError(f"No se pudo leer {path}: {exc}") from exc
     if not raw.strip():
         return {"$schema": "https://opencode.ai/config.json"}
@@ -2098,6 +2143,8 @@ def _sanitize_existing_backup(backup_path):
         raw = backup_path.read_text(encoding="utf-8-sig")
     except OSError:
         return
+    except UnicodeError:
+        raw = ""  # p. ej. UTF-16: no verificable, se elimina mas abajo.
     doc = None
     try:
         doc = json.loads(raw)
@@ -2455,6 +2502,9 @@ def _open_with_deadline(opener, req, deadline, max_timeout=None):
 def _read_http_body(resp, deadline):
     chunks = []
     total = 0
+    # read1 vuelve tras cada recepcion; read(n) esperaria a juntar n bytes y un
+    # servidor que gotea renovaria el timeout del socket sin fin.
+    read = getattr(resp, "read1", None) or resp.read
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -2465,7 +2515,7 @@ def _read_http_body(resp, deadline):
         except Exception:
             pass
         try:
-            chunk = resp.read(65536)
+            chunk = read(65536)
         except Exception as exc:
             if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
                 raise TimeoutError("tiempo total agotado") from None
@@ -2476,6 +2526,10 @@ def _read_http_body(resp, deadline):
         if total > MAX_HTTP_RESPONSE:
             raise ValueError("respuesta HTTP demasiado grande")
         chunks.append(chunk)
+    # read1 no avisa de un cuerpo cortado antes de Content-Length; read si.
+    missing = getattr(resp, "length", None)
+    if isinstance(missing, int) and missing > 0:
+        raise http.client.IncompleteRead(b"".join(chunks), missing)
     return b"".join(chunks).decode("utf-8", "replace")
 
 
@@ -3017,7 +3071,8 @@ def _ssh_key_acl_ok(key):
         return False
     if res.returncode != 0:
         return False
-    text = (res.stdout or "").lower()
+    # icacls repite la ruta: una carpeta "metodos" no es el grupo "Todos".
+    text = (res.stdout or "").lower().replace(str(key).lower(), "")
     broad = ("everyone", "todos", "builtin\\users", "usuarios",
              "authenticated users", "usuarios autenticados",
              "s-1-1-0", "s-1-5-11", "s-1-5-32-545")
