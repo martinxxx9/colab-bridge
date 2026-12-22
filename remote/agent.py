@@ -235,10 +235,16 @@ def _consume_hf_token_file(path=None):
                 pass
             raise RuntimeError("El archivo temporal del token HF debe tener permisos 0600.")
     try:
-        raw = path.read_text(encoding="utf-8")[:1024].strip()
-    except OSError as exc:
-        raise RuntimeError("No se pudo leer el archivo temporal del token HF en la VM.") from exc
-    try:
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                raw = stream.read(1025)
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError("No se pudo leer el archivo temporal del token HF en la VM.") from exc
+        if len(raw) > 1024:
+            raise RuntimeError("Token de Hugging Face no valido.")
+        raw = raw.strip()
+        if not raw:
+            raise RuntimeError("Token de Hugging Face no valido.")
         return set_hf_download_token(raw)
     finally:
         try:
@@ -573,47 +579,62 @@ def file_lock(path, timeout=5.0):
     owner_start = _proc_starttime(os.getpid()) or ""
     token = (f"{os.getpid()}:{threading.get_ident()}:{secrets.token_hex(8)}:"
              f"{time.time():.6f}:{LOCK_RUN_ID}:{owner_start}")
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                os.write(fd, token.encode("ascii"))
-            finally:
-                os.close(fd)
-            # Registrar el token antes de exponer el lock permite que un
-            # breaker concurrente lo reconozca como vivo de este proceso.
-            with _ACTIVE_LOCK_GUARD:
-                _ACTIVE_LOCK_TOKENS.add(token)
-            break
-        except FileExistsError:
-            if _try_break_stale_lock(path):
-                continue
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    "Otra operacion remota en curso; reintenta cuando termine. "
-                    f"Bloqueo: {path}")
-            time.sleep(0.05)
-    depths[key] = 1
-    stop_beat = threading.Event()
-
-    def heartbeat():
-        while not stop_beat.wait(LOCK_HEARTBEAT_INTERVAL):
-            try:
-                if path.read_text(encoding="ascii", errors="ignore").strip() == token:
-                    os.utime(str(path), None)
-            except OSError:
-                pass
-
-    beat_thread = threading.Thread(target=heartbeat, daemon=True)
-    beat_thread.start()
+    # Registrar el token antes de exponer el lock permite que un breaker
+    # concurrente lo reconozca como vivo de este proceso.
+    with _ACTIVE_LOCK_GUARD:
+        _ACTIVE_LOCK_TOKENS.add(token)
     try:
-        yield
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if _try_break_stale_lock(path):
+                    continue
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "Otra operacion remota en curso; reintenta cuando termine. "
+                        f"Bloqueo: {path}")
+                time.sleep(0.05)
+                continue
+            try:
+                try:
+                    os.write(fd, token.encode("ascii"))
+                finally:
+                    os.close(fd)
+            except BaseException:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            break
+        depths[key] = 1
+        stop_beat = threading.Event()
+
+        def heartbeat():
+            while not stop_beat.wait(LOCK_HEARTBEAT_INTERVAL):
+                try:
+                    if path.read_text(encoding="ascii", errors="ignore").strip() == token:
+                        os.utime(str(path), None)
+                except OSError:
+                    pass
+
+        beat_thread = threading.Thread(target=heartbeat, daemon=True)
+        try:
+            beat_thread.start()
+        except BaseException:
+            depths.pop(key, None)
+            _release_lock_file(path, token)
+            raise
+        try:
+            yield
+        finally:
+            stop_beat.set()
+            beat_thread.join(timeout=1)
+            depths.pop(key, None)
+            _release_lock_file(path, token)
     finally:
-        stop_beat.set()
-        beat_thread.join(timeout=1)
-        depths.pop(key, None)
-        _release_lock_file(path, token)
         with _ACTIVE_LOCK_GUARD:
             _ACTIVE_LOCK_TOKENS.discard(token)
 
@@ -1552,7 +1573,7 @@ def _open_with_deadline(opener, req, deadline, max_timeout=None):
         _OPEN_STATE.state = None
 
 
-def _read_bounded(resp, deadline):
+def _read_bounded_bytes(resp, deadline, max_bytes=MAX_HTTP_RESPONSE):
     chunks = []
     total = 0
     while True:
@@ -1564,8 +1585,9 @@ def _read_bounded(resp, deadline):
             sock.settimeout(max(0.001, remaining))
         except Exception:
             pass
+        read_one = getattr(resp, "read1", None)
         try:
-            chunk = resp.read(65536)
+            chunk = read_one(65536) if read_one is not None else resp.read(65536)
         except Exception as exc:
             if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
                 raise TimeoutError("tiempo total agotado") from None
@@ -1573,10 +1595,14 @@ def _read_bounded(resp, deadline):
         if not chunk:
             break
         total += len(chunk)
-        if total > MAX_HTTP_RESPONSE:
+        if total > max_bytes:
             raise ValueError("respuesta HTTP demasiado grande")
         chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8", "replace")
+    return b"".join(chunks)
+
+
+def _read_bounded(resp, deadline):
+    return _read_bounded_bytes(resp, deadline).decode("utf-8", "replace")
 
 
 def http_json(url, api_key=None, timeout=6, method="GET", payload=None):
@@ -1852,6 +1878,13 @@ def terminate_pid(pid, label, identity=None, markers=(), grace=15, port=None):
             return TERMINATE_FAILED
         return TERMINATE_STOPPED
     if not pid_matches(pid, identity, markers):
+        if not pid_alive(pid):
+            # El proceso pudo terminar entre la primera comprobacion y la
+            # verificacion de identidad: ya no hay nada que detener.
+            if port is not None and port_in_use(port):
+                log(f"{label}: el PID {pid} ya no existe pero el puerto {port} sigue ocupado.")
+                return TERMINATE_FAILED
+            return TERMINATE_STOPPED
         log(f"No se detiene {label} (PID {pid}): la identidad del proceso no coincide.")
         return TERMINATE_NOT_OURS
     pgid = _leader_pgid(pid)
@@ -2416,10 +2449,8 @@ def _hf_sibling_expected(repo, filename):
     deadline = time.monotonic() + 15
     try:
         with _open_with_deadline(opener, request, deadline, 15) as response:
-            raw = response.read(2 * 1024 * 1024 + 1)
+            raw = _read_bounded_bytes(response, deadline, 2 * 1024 * 1024)
     except Exception:
-        return None, ""
-    if len(raw) > 2 * 1024 * 1024:
         return None, ""
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -2489,11 +2520,6 @@ def ensure_model(repo, filename, expected_size=None, expected_hash=None):
     expected_hash = str(expected_hash or "").lower()
     if expected_hash and not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
         raise RuntimeError("Hash esperado GGUF no valido.")
-    hub = ensure_hf_hub()
-    try:
-        hub.utils.disable_progress_bars()
-    except Exception:
-        pass
     folder = MODELS / repo
     cached = folder / filename
     verify_size, verify_hash = expected_size, expected_hash
@@ -2524,6 +2550,11 @@ def ensure_model(repo, filename, expected_size=None, expected_hash=None):
                 cached.unlink()
             except OSError:
                 pass
+    hub = ensure_hf_hub()
+    try:
+        hub.utils.disable_progress_bars()
+    except Exception:
+        pass
     folder.mkdir(parents=True, exist_ok=True)
     _drop_stale_incompletes(folder, [filename])
 
