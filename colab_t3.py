@@ -3553,17 +3553,25 @@ def _orphan_proxy_pids(session):
         pattern = "(?<!\\S)-s\\s+" + re.escape(session).replace("'", "''") + "(?!\\S)"
         script = (
             "Get-CimInstance Win32_Process | Where-Object { "
+            # CommandLine es nulo en procesos elevados o que acaban de terminar.
+            "$_.CommandLine -and "
             "$_.ProcessId -ne $PID -and $_.Name -match '^(python|py)' -and "
             "$_.CommandLine.Contains('colab_cli') -and "
             "$_.CommandLine.Contains('--proxy-mode') -and "
             f"$_.CommandLine -match '{pattern}' }} | "
-            "ForEach-Object { $_.ProcessId }"
+            "ForEach-Object { 'COLAT3_PID=' + $_.ProcessId }"
         )
         try:
             res = run_capture(["powershell", "-NoProfile", "-Command", script], timeout=15)
-            return [int(token) for token in (res.stdout or "").split() if token.isdigit()]
         except Exception:
             return []
+        # La salida mezcla stderr: un mensaje de error trae numeros de linea y
+        # columna que no son PIDs. Solo valen las lineas con prefijo propio.
+        if res.returncode != 0:
+            return []
+        matches = (re.fullmatch(r"COLAT3_PID=(\d+)", line.strip())
+                   for line in (res.stdout or "").splitlines())
+        return [int(match.group(1)) for match in matches if match]
     pids = []
     proc = Path("/proc")
     try:
@@ -3874,14 +3882,23 @@ def resolve_up_options(args, previous):
                   or (bval("model_type") if same_repo else "") or "")
     if model_type and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(model_type)):
         raise ToolError(f"--model-type no valido: {model_type!r}")
-    fmt = getattr(args, "format", None) or bval("format") or (
+    # El manifiesto, el formato y el motor guardados solo valen para el mismo
+    # modelo: arrastrarlos a otro repo o archivo descarga shards ajenos o falla.
+    # Un estado sin `repo` (editado o antiguo) no permite saber si es otro modelo.
+    other_repo = bool(base.get("repo")) and repo != base.get("repo")
+    other_gguf = base.get("format") != "safetensors" and (
+        (args.model_file and args.model_file not in base_files)
+        or (args.quant and bval("quant") and args.quant != bval("quant")))
+    if not raw_files and (other_repo or other_gguf):
+        model_files = base_files = []
+    fmt = getattr(args, "format", None) or ("" if other_repo else bval("format")) or (
         "safetensors" if model_files and any(not f.lower().endswith(".gguf") for f in model_files)
         else "gguf")
     if fmt not in ("gguf", "safetensors"):
         raise ToolError(f"--format no valido: {fmt!r}")
     for filename in model_files:
         _validate_remote_filename(filename, fmt)
-    backend = getattr(args, "backend", None) or bval("backend") or "auto"
+    backend = getattr(args, "backend", None) or ("" if other_repo else bval("backend")) or "auto"
     if backend == "auto":
         if backends is not None:
             backend, reason = backends.choose_backend(
@@ -4973,6 +4990,9 @@ def cmd_configure(args):
         state = load_state()
         if not state or not state.get("tunnel_url"):
             raise ToolError("No hay ningun endpoint guardado. Ejecuta `colab-t3 up` primero.")
+        if state.get("credential_error"):
+            # Sin la clave se escribiria apiKey nula sobre una configuracion valida.
+            raise ToolError(f"Llavero: {state['credential_error']}")
         if not _trusted_endpoint_url(state["tunnel_url"]):
             raise ToolError("El endpoint guardado no es una URL permitida.")
         if args.opencode_config:
@@ -5000,7 +5020,9 @@ def cmd_status(args):
     orphans = state.get("orphaned_credentials")
     if isinstance(orphans, list) and orphans:
         warn("Credenciales huerfanas en el llavero: " + ", ".join(map(str, orphans)))
-    if not state or not state.get("tunnel_url"):
+    # El endpoint guardado es de su sesion, no de la pedida con --session.
+    other = bool(state.get("session")) and session != state.get("session")
+    if not state or other or not state.get("tunnel_url"):
         sessions = get_sessions(ensure_colab_cli())
         if session in sessions:
             ok(f"Sesion activa: {session}. Aun no hay un tunel configurado.")
