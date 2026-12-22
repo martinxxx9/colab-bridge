@@ -1,9 +1,11 @@
 """Auditoria 1.6.3: proxys huerfanos, herencia de opciones de `up`, configure y status."""
 import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -126,6 +128,66 @@ class ConfigureAndStatusTests(unittest.TestCase):
             ct.cmd_status(mock.Mock(session="dos"))
         check.assert_not_called()
         self.assertNotIn(state["tunnel_url"], output.getvalue())
+
+
+class SessionAgeTests(unittest.TestCase):
+    """La antiguedad de una VM no se arrastra a la siguiente con el mismo nombre."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="colab-t3-age-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(self.home), "BRIDGE_OFFLINE": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def save(self, started):
+        ct.state_path().write_text(json.dumps({
+            "session": "s", "active": True, "api_key": "k" * 32, "tunnel_mode": "ssh",
+            "tunnel_url": "http://127.0.0.1:18080/v1", "session_started_at": started,
+        }), encoding="utf-8")
+
+    def saved(self):
+        return json.loads(ct.state_path().read_text(encoding="utf-8")).get("session_started_at")
+
+    def up_on_existing_vm(self, uptime):
+        args = ct.build_parser().parse_args(
+            ["up", "--session", "s", "--existing", "--no-configure"])
+        result = {"ok": True, "gpu_name": "T4", "vram_gib": 15.0, "context": 32768,
+                  "output": 4096, "port": 8090, "uptime_seconds": uptime,
+                  "alias": "m", "served_model_id": "m"}
+        with mock.patch.object(ct, "ensure_colab_cli", return_value=Path("colab")), \
+                mock.patch.object(ct, "get_sessions", return_value={"s": {"hardware": "T4"}}), \
+                mock.patch.object(ct, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(ct, "run_remote", return_value=(0, "", result)), \
+                mock.patch.object(ct, "stop_local_tunnel", return_value=True), \
+                mock.patch.object(ct, "open_ssh_tunnel",
+                                  return_value=("http://127.0.0.1:18080/v1", 4321)), \
+                mock.patch.object(ct, "check_endpoint", return_value={"ok": True, "models": ["m"]}), \
+                mock.patch.object(ct, "smoke_chat", return_value=(True, "ok")), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(ct.cmd_up(args), 0)
+
+    def test_up_discards_the_mark_of_a_previous_vm(self):
+        self.save(time.time() - 9 * 3600)
+        self.up_on_existing_vm(120)
+        self.assertLess(time.time() - self.saved(), 600)
+
+    def test_up_keeps_the_mark_of_the_same_vm(self):
+        started = time.time() - 3600
+        self.save(started)
+        self.up_on_existing_vm(3700)
+        self.assertAlmostEqual(self.saved(), started, delta=1)
+
+    def test_down_forgets_the_mark(self):
+        self.save(time.time() - 3600)
+        args = ct.build_parser().parse_args(["down", "--session", "s"])
+        with mock.patch.object(ct, "colab_exe", return_value=Path(__file__)), \
+                mock.patch.object(ct, "_classify_colab_stop", return_value=(ct.STOP_CONFIRMED, "")), \
+                mock.patch.object(ct, "stop_local_tunnel", return_value=True), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(ct.cmd_down(args), 0)
+        self.assertIsNone(self.saved())
 
 
 if __name__ == "__main__":

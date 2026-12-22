@@ -4779,9 +4779,12 @@ def _cmd_up_locked(args):
     state["api_key"] = opts["api_key"]
     if secure_requested:
         state["secure"] = True
-    if not had_started and not new_vm and res.get("uptime_seconds"):
+    if not new_vm and res.get("uptime_seconds"):
         try:
-            state["session_started_at"] = time.time() - float(res["uptime_seconds"])
+            vm_start = time.time() - float(res["uptime_seconds"])
+            # Una marca mucho mas vieja que la VM es de una sesion anterior.
+            if not had_started or float(state.get("session_started_at") or 0) < vm_start - 600:
+                state["session_started_at"] = vm_start
         except (TypeError, ValueError):
             pass
     state.update({
@@ -5300,6 +5303,8 @@ def cmd_down(args):
                 state.pop("credential", None)
                 state.pop("api_key", None)
         state.update({"tunnel_url": None, "active": False, "updated_at": _utc_now()})
+        # La proxima VM con este nombre no debe heredar la antiguedad de esta.
+        state.pop("session_started_at", None)
         if tunnel_stopped:
             state["tunnel_pid"] = None
             state.pop("tunnel_identity", None)

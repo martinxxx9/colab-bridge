@@ -2080,7 +2080,7 @@ class Studio(QWidget):
         try:
             answer = QMessageBox.question(self, self.t("New version", "Nueva versión"),
                                           self.t(f"Install {data['tag_name']} automatically and restart?",
-                                                 f"Instalar {data['tag_name']} automáticamente y reiniciar?",
+                                                 f"¿Instalar {data['tag_name']} automáticamente y reiniciar?",
                                                  f"¿Instalar {data['tag_name']} automaticamente e reiniciar?"))
         finally:
             self._update_prompt_open = False
