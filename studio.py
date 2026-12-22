@@ -80,7 +80,11 @@ TASK_DEADLINE = 300
 # Multiplicadores por kind: una tarea colgada caduca y libera su kind.
 TASK_DEADLINE_SCALE = {
     "catalog": 0.2, "catalog-health": 0.2, "version": 0.2, "probe": 0.2,
-    "recover": 0.2, "state": 0.2, "connection-key": 0.2, "orphan": 0.4,
+    # recover encadena sessions (30 s), status remoto (hasta 75 s) y el endpoint.
+    "recover": 0.6, "connection-key": 0.2, "orphan": 0.4,
+    # state no caduca: puede esperar a que se desbloquee el llavero, nadie lo
+    # relanza y descartar su resultado dejaria la UI cargando para siempre.
+    "state": math.inf,
     "chat": 1.2, "benchmark": 0.4, "download": 4.0,
 }
 # Kinds con efectos externos: no se liberan mientras su hilo siga vivo.
@@ -629,6 +633,8 @@ def _process_info(pid):
         if cli.run_capture is cli._ORIG_RUN_CAPTURE and not cli._win32_pid_alive(pid):
             return None
         script = (
+            # Sin esto la salida usa la pagina OEM y una ruta con acentos no casa.
+            "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; "
             f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; "
             "if ($p) { Write-Output ([DateTimeOffset]$p.CreationDate).ToUnixTimeSeconds(); "
             "Write-Output $p.CommandLine }"
@@ -636,12 +642,10 @@ def _process_info(pid):
         try:
             res = cli.run_capture(["powershell.exe", "-NoProfile", "-Command", script], timeout=10)
             lines = [line for line in (res.stdout or "").splitlines() if line.strip()]
-            if not lines:
+            # stderr llega mezclado en stdout: un error no se lee como datos.
+            if not lines or getattr(res, "returncode", 0) != 0:
                 return None
-            try:
-                created = float(lines[0].strip())
-            except ValueError:
-                created = None
+            created = float(lines[0].strip())
             cmdline = "\n".join(lines[1:]).strip()
             if not cmdline:
                 return None
@@ -734,8 +738,10 @@ def reap_orphan_job():
     path = job_pid_path()
     if not path.is_file():
         return False
+    raw = None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
         pid = int(data.get("pid"))
         job = str(data.get("job") or "")
     except (OSError, ValueError, TypeError, AttributeError):
@@ -745,7 +751,13 @@ def reap_orphan_job():
     if job and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", job) and is_colab_job_pid(pid, data):
         cli.kill_process_tree(pid)
         killed = True
-    clear_job_pid()
+    # La comprobacion tarda: si entretanto se lanzo otro trabajo, su registro se queda.
+    try:
+        current = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        current = raw
+    if current == raw:
+        clear_job_pid()
     return killed
 
 
@@ -1847,6 +1859,11 @@ class Studio(QWidget):
         elif kind == "benchmark" and hasattr(self, "benchmark_btn"):
             self.benchmark_btn.setEnabled(True)
             self.benchmark_label.setText(self.t("Benchmark failed.", "Error al medir la velocidad."))
+        elif kind == "recover":
+            # Sin respuesta es un fallo mas: se comprueba la VM y se avisa.
+            self.result(kind, TimeoutError(self.t(
+                "Could not confirm the previous session. Check Status in Options.",
+                "No se pudo confirmar la sesión anterior. Comprueba Estado en Opciones.")))
         return True
 
     def _task_completed(self, kind, generation, data):
@@ -2063,7 +2080,7 @@ class Studio(QWidget):
         try:
             answer = QMessageBox.question(self, self.t("New version", "Nueva versión"),
                                           self.t(f"Install {data['tag_name']} automatically and restart?",
-                                                 f"Instalar {data['tag_name']} automáticamente y reiniciar?",
+                                                 f"¿Instalar {data['tag_name']} automáticamente y reiniciar?",
                                                  f"¿Instalar {data['tag_name']} automaticamente e reiniciar?"))
         finally:
             self._update_prompt_open = False
@@ -2087,6 +2104,13 @@ class Studio(QWidget):
                 self.connection = data
             return
         if self._closing and kind in ("download", "version", "version-manual", "chat", "benchmark"):
+            return
+        epoch = getattr(self, "_session_epoch", 0)
+        if kind in ("chat", "benchmark") and getattr(self, f"_{kind}_epoch", epoch) != epoch:
+            # Pedido a otro modelo o a una VM ya liberada: no se mezcla con la sesion actual.
+            control = getattr(self, "chat_send" if kind == "chat" else "benchmark_btn", None)
+            if control is not None:
+                control.setEnabled(True)
             return
         if kind == "recover":
             if self.recovery_superseded or self.job or self.page != 0:
@@ -2293,7 +2317,8 @@ class Studio(QWidget):
     def _mark_vm_lost(self):
         """Limpia una sesion/VM muerta y vuelve a la pagina de busqueda de GPU."""
         try:
-            st = cli.load_state()
+            # Sin tocar el llavero: se esta en el hilo UI y la clave no cambia.
+            st = cli.load_state(resolve_credentials=False)
             if isinstance(st, dict) and st.get("session") == self.session:
                 if st.get("tunnel_mode") == "ssh":
                     try:
@@ -2302,12 +2327,16 @@ class Studio(QWidget):
                         pass
                 st.update({"active": False, "tunnel_url": None, "tunnel_pid": None,
                            "updated_at": cli._utc_now()})
-                cli.save_state(st)
+                # La proxima VM no debe heredar la antiguedad de esta.
+                st.pop("session_started_at", None)
+                cli.save_state(st, persist_secret=False)
         except Exception:
             pass
         self.info = None
         self.pending = False
         self._last_benchmark = None
+        self.session_started_at = self.started = None
+        self._new_session_epoch()
         self.connection = {}
         self.set_reserved(False)
         self.status_failures = 0
@@ -2324,6 +2353,10 @@ class Studio(QWidget):
             "The Colab VM is no longer active. Search for a GPU again.",
             "La VM de Colab ya no está activa. Vuelve a buscar una GPU."))
         self.controls()
+
+    def _new_session_epoch(self):
+        """Invalida chats y benchmarks en vuelo al cambiar de modelo o de VM."""
+        self._session_epoch = getattr(self, "_session_epoch", 0) + 1
 
     def _clear_reservation_error(self):
         # Una consulta repetida no debe borrar un error posterior sin relacion.
@@ -2443,6 +2476,7 @@ class Studio(QWidget):
                                                     "Dato de conexión no disponible."))
                 return
             self.last_question = question.text().strip()
+            self._chat_epoch = getattr(self, "_session_epoch", 0)
             self.mark_activity()
             self.history.appendPlainText(self.t("You", "Tú") + " · " + self.last_question)
             question.clear()
@@ -2517,6 +2551,9 @@ class Studio(QWidget):
         self.update_vm(self.info or {})
         self.tiles = []
         self.opt_panel = None
+        # Se destruyen con el cuerpo anterior; un benchmark en vuelo no debe tocarlos.
+        for name in ("benchmark_btn", "benchmark_label"):
+            self.__dict__.pop(name, None)
         self.clear_alert()
         self.body = QWidget()
         self.body.setObjectName("body")
@@ -2569,6 +2606,10 @@ class Studio(QWidget):
         self.controls()
         self.reflow()
         self.scroll.verticalScrollBar().setValue(0)
+        if page == 2 and self._server_down_notified:
+            # Repintar (idioma, tunel recuperado) no puede llevarse el aviso ni el reintento.
+            self._server_down_notified = False
+            self._show_server_down()
 
     def gpu_page(self):
         self.box.addLayout(self.grid)
@@ -3102,7 +3143,7 @@ class Studio(QWidget):
         for n, t in enumerate(self.tiles):
             t.setChecked(n == i)
         hint = (f"{m.name}   ·   {m.format_label}   ·   {m.backend_label}   ·   "
-                f"{m.memory(ctx, self.vision.isChecked()):.1f} GiB " +
+                f"{m.memory(ctx, self.vision.isChecked(), kv_cache=self._effective_kv_cache(m)):.1f} GiB " +
                 self.t("estimated with context", "estimados con contexto"))
         if m.gated:
             if self._has_hf_token():
@@ -3293,6 +3334,7 @@ class Studio(QWidget):
         if not base_url or not model:
             return self.error(self.t("Connection data not available.", "Dato de conexión no disponible."))
         self.mark_activity()
+        self._benchmark_epoch = getattr(self, "_session_epoch", 0)
         if hasattr(self, "benchmark_btn"):
             self.benchmark_btn.setEnabled(False)
         if hasattr(self, "benchmark_label"):
@@ -4001,11 +4043,14 @@ class Studio(QWidget):
             ts = st.get("session_started_at") if isinstance(st, dict) and st.get("session") == self.session else None
             if not ts:
                 ts = self.session_started_at
-            if not ts and self.info.get("uptime_seconds") is not None:
+            if self.info.get("uptime_seconds") is not None:
                 try:
-                    ts = time.time() - max(0.0, float(self.info["uptime_seconds"]))
+                    uptime = max(0.0, float(self.info["uptime_seconds"]))
+                    # Una marca mucho mas vieja que la VM es de una sesion anterior.
+                    if not ts or time.time() - float(ts) > uptime + 600:
+                        ts = time.time() - uptime
                 except (TypeError, ValueError):
-                    ts = None
+                    pass
             if ts:
                 self.session_started_at = ts
                 try:
@@ -4025,6 +4070,7 @@ class Studio(QWidget):
             else:
                 self.poll()
         elif job == "up":
+            self._new_session_epoch()
             self._last_benchmark = None
             self.transcript = []
             self._reset_chat_history()
@@ -4046,6 +4092,7 @@ class Studio(QWidget):
             self._server_down_notified = False
             self.show_page(2)
         elif job == "down":
+            self._new_session_epoch()
             self._last_benchmark = None
             self.info = None
             self.session_started_at = None
@@ -4069,6 +4116,11 @@ class Studio(QWidget):
         elif job == "reconnect":
             self.offline_streak = 0
             self.status_failures = 0
+            if self.page == 2:
+                url = cli.load_state(resolve_credentials=False).get("tunnel_url")
+                if url and url != (self.connection or {}).get("tunnel_url"):
+                    # Cloudflare cambia de URL: copiar, chat y benchmark usaban la antigua.
+                    self.show_page(2)
             self.hint.setText(self.t("Tunnel restored.", "Túnel recuperado."))
             self.poll()
         elif job == "login":

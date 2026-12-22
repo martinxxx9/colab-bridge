@@ -1,5 +1,33 @@
 # Changelog
 
+## Sin publicar
+
+Correcciones de una auditoría completa de 1.6.3.
+
+### Sesión y procesos
+
+- En un Windows en español, un error de PowerShell al buscar túneles huérfanos ya no se interpreta como números de proceso que cerrar.
+- Un trabajo huérfano se detecta también cuando la ruta de instalación lleva acentos, para no dejar la GPU reservada.
+- El bloqueo de operaciones ya no se queda puesto en Windows si otro proceso lo estaba leyendo, y un subproceso que hereda la salida no cuelga la aplicación.
+- Una VM nueva no hereda la antigüedad de la anterior.
+- La recuperación de una sesión lenta, o un llavero que tarda en desbloquearse, ya no se descartan en silencio.
+- Un `state.json` guardado con BOM se lee con normalidad.
+
+### Modelos y servidor
+
+- Instalar otro modelo ya no arrastra los archivos, el formato ni el motor del anterior.
+- Los GGUF externos reciben el muestreo y el razonamiento de su arquitectura.
+- Un Safetensors con shards ausentes se marca incompatible antes de reservar GPU, y un archivo truncado se descarta para volver a bajarlo.
+- Antes de abrir un túnel de Cloudflare se cierran los huérfanos que apuntan al mismo puerto.
+- Corregida una carrera en los bloqueos del agente remoto y la clave API se escribe sin seguir enlaces simbólicos.
+
+### Aplicación
+
+- Los resultados de chat y benchmark de un modelo anterior no se mezclan con la sesión actual, y salir del panel durante un benchmark no da error.
+- Tras reconectar, el panel usa la URL nueva del túnel.
+- `configure` no escribe una clave vacía si el llavero está bloqueado.
+- Textos corregidos en español, inglés y gallego.
+
 ## 1.6.3 — 2026-12-21
 
 - El actualizador vuelve a cambiar los accesos directos a la versión nueva cuando hay más de uno en el escritorio o el menú Inicio. Antes fallaba sin avisar y el acceso seguía abriendo la versión anterior.

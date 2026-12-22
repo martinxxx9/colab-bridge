@@ -769,7 +769,8 @@ class StateSafety(unittest.TestCase):
         self.assertEqual(opts["model_sizes"], [])
         self.assertEqual(opts["model_hashes"], [])
         args_other_repo = ct.build_parser().parse_args([
-            "up", "--opencode-config", "x.json", "--repo", "org/y-GGUF"])
+            "up", "--opencode-config", "x.json", "--repo", "org/y-GGUF",
+            "--model-file", "y.gguf"])
         opts = ct.resolve_up_options(args_other_repo, prev)
         self.assertEqual(opts["model_sizes"], [])
         self.assertEqual(opts["model_hashes"], [])

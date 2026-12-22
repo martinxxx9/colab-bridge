@@ -1290,6 +1290,7 @@ class TestCloudflaredAndTunnelResilience(unittest.TestCase):
                 mock.patch.object(ct, "kill_process_tree") as kill, \
                 mock.patch.object(ct, "port_in_use", return_value=False), \
                 mock.patch.object(ct, "_ssh_exe", return_value=None), \
+                mock.patch.object(ct, "_orphan_proxy_pids", return_value=[]), \
                 mock.patch.object(ct.time, "sleep"):
             with self.assertRaises(ct.ToolError):
                 ct.open_ssh_tunnel(state, Path("colab"), "s", Path("key"), 18080, 8090, "k", "m")

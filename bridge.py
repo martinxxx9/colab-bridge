@@ -126,9 +126,9 @@ CLIENTS = {
         "gl": "Settings → Providers → activa/actualiza OpenCode. Escolle Colab e proba 17 × 3.",
     },
     "API compatible with OpenAI": {
-        "en": "Use OpenAI Compatible with the URL, model and key from Session. The model's real context/output limits are shown in Connection.",
+        "en": "Use OpenAI Compatible with the URL, model and key from Connection. The model's real context/output limits are shown in Connection.",
         "es": "Usa OpenAI Compatible con URL, modelo y clave de Conexión. El contexto y la salida reales del modelo se muestran en Conexión.",
-        "gl": "Usa OpenAI Compatible co URL, modelo e clave de Sesión. O contexto e a saída reais do modelo amósanse en Conexión.",
+        "gl": "Usa OpenAI Compatible co URL, modelo e clave de Conexión. O contexto e a saída reais do modelo amósanse en Conexión.",
     },
     "OpenCode": {
         "en": "Run opencode in your project; /models → Colab.",
@@ -151,14 +151,14 @@ CLIENTS = {
         "gl": "Admin → Settings → Connections → OpenAI con URL e clave. Se Open WebUI usa /v1/models do motor, axusta manualmente o contexto e as capacidades (visión/ferramentas) segundo Conexión; a listaxe do motor non as anuncia.",
     },
     "Python": {
-        "en": "Run runtime\\python.exe examples\\chat.py. Read context/output/vision from Session.",
+        "en": "Run runtime\\python.exe examples\\chat.py. Read context/output/vision from Connection.",
         "es": "Ejecuta runtime\\python.exe examples\\chat.py. Toma contexto/salida/visión de Conexión.",
-        "gl": "Executa runtime\\python.exe examples\\chat.py. Toma contexto/saída/visión de Sesión.",
+        "gl": "Executa runtime\\python.exe examples\\chat.py. Toma contexto/saída/visión de Conexión.",
     },
     "curl": {
-        "en": "Run bash examples/chat.sh (port 18080). Use the context/output and vision flags from Session.",
+        "en": "Run bash examples/chat.sh (port 18080). Use the context/output and vision flags from Connection.",
         "es": "Ejecuta bash examples/chat.sh (puerto 18080). Usa el contexto/salida y la visión de Conexión.",
-        "gl": "Executa bash examples/chat.sh (porto 18080). Usa o contexto/saída e a visión de Sesión.",
+        "gl": "Executa bash examples/chat.sh (porto 18080). Usa o contexto/saída e a visión de Conexión.",
     },
 }
 
@@ -750,15 +750,21 @@ def _ps_quote(value):
 
 def _version_folders(root):
     """Return managed semantic-version folders, excluding temporary staging."""
-    if not root.is_dir():
-        return []
     try:
+        if not root.is_dir():
+            return []
         folders = list(root.iterdir())
     except OSError:
         return []
-    return [folder for folder in folders
-            if folder.is_dir() and not folder.is_symlink()
-            and re.fullmatch(r"\d+\.\d+\.\d+", folder.name)]
+    result = []
+    for folder in folders:
+        try:
+            if (folder.is_dir() and not folder.is_symlink()
+                    and re.fullmatch(r"\d+\.\d+\.\d+", folder.name)):
+                result.append(folder)
+        except OSError:
+            continue
+    return result
 
 
 def _running_install_version(root):
@@ -849,14 +855,17 @@ def _previous_version(root, current):
 def _recognizable_install_dir(install, version=None):
     """True solo si la carpeta es una instalacion reconocible de Colab Bridge."""
     install = Path(install)
-    if not install.is_dir() or install.is_symlink():
+    try:
+        if not install.is_dir() or install.is_symlink():
+            return False
+        if not (install / "Colab-Bridge.exe").is_file():
+            return False
+        found = _version_from_install(install)
+        if not found or (version is not None and found != version):
+            return False
+        return (install / "studio.py").is_file()
+    except OSError:
         return False
-    if not (install / "Colab-Bridge.exe").is_file():
-        return False
-    found = _version_from_install(install)
-    if not found or (version is not None and found != version):
-        return False
-    return (install / "studio.py").is_file()
 
 
 def _recognizable_install(folder):
