@@ -83,6 +83,14 @@ _VISION_MODEL_TYPES = frozenset({
 })
 
 
+def _config_architecture(config):
+    """Primera arquitectura de config.json solo si es una lista de cadenas."""
+    archs = config.get("architectures") if isinstance(config, dict) else None
+    if isinstance(archs, (list, tuple)) and archs:
+        return str(archs[0] or "")
+    return ""
+
+
 def config_vision(config, architecture="", model_type=""):
     """Vision solo por vision_config/vision_tower no vacios, arquitectura VL
     conocida o model_type VL exacto.
@@ -104,7 +112,7 @@ def config_vision(config, architecture="", model_type=""):
                     return True
             elif value:
                 return True
-    arch = str(architecture or ((config.get("architectures") or [""])[0]) or "").lower()
+    arch = str(architecture or _config_architecture(config) or "").lower()
     if arch in _VISION_ARCHITECTURES:
         return True
     kind = str(model_type or config.get("model_type") or "").strip().lower()
@@ -523,7 +531,7 @@ class Model:
         # Safetensors: la cuantizacion Q4/Q6 no aplica; motor automatico ya
         # resuelto y archivos exactos a descargar en la VM.
         extra = ["--backend", self.backend, "--format", self.format,
-                 "--architecture", self.architecture,
+                 "--architecture", str(self.architecture or ""),
                  *(["--model-type", self.model_type] if self.model_type else []),
                  "--model-files", ",".join(self.files),
                  *kv_arg, *sliding,
@@ -567,8 +575,8 @@ def _safetensors_models(source, mtime_ns, size, inode):
                 continue
             category = normalize_category(row.get("category", "General"))
             backend = row.get("backend", "vllm")
-            architecture = row.get("architecture", "")
-            model_type = row.get("model_type", "")
+            architecture = str(row.get("architecture") or "")
+            model_type = str(row.get("model_type") or "")
             repo = row["repo"]
             name = row["name"]
             reasoning, parser = _reasoning_profile(repo, name, category, architecture,
@@ -582,13 +590,13 @@ def _safetensors_models(source, mtime_ns, size, inode):
                 float(row["size_gib"]), int(row["kv_kib"]),
                 int(row.get("context", 32768)),
                 format="safetensors", backend=backend,
-                architecture=architecture, model_type=str(model_type or ""),
+                architecture=architecture, model_type=model_type,
                 params_total_b=float(row.get("params_total_b", 0)),
                 params_active_b=float(row.get("params_active_b", 0)),
-                quant_label=row.get("quant", ""),
+                quant_label=str(row.get("quant") or ""),
                 download_gib=float(row.get("download_gib", row["size_gib"])),
-                files=files, gpu_requirement=row.get("gpu_requirement", ""),
-                vision=bool(row.get("vision")), note=row.get("note", ""),
+                files=files, gpu_requirement=str(row.get("gpu_requirement") or ""),
+                vision=bool(row.get("vision")), note=str(row.get("note") or ""),
                 license=str(row.get("license") or ""),
                 gated=bool(row.get("gated")),
                 requires_offload=bool(row.get("requires_offload", False)),
@@ -926,6 +934,7 @@ def valid_safetensors_row(row):
             and _REPO_RE.fullmatch(repo)
             and isinstance(files, list) and 1 <= len(files) <= 200
             and all(_safe_model_filename(f) and SAFE_FILE_RE.fullmatch(f) for f in files)
+            and len(set(files)) == len(files)
             and any(f.lower().endswith(".safetensors") for f in files)
             and _finite_number(row.get("size_gib"), 0.0, 4096.0)
             and row.get("size_gib") > 0):
@@ -1405,9 +1414,26 @@ def _sibling_hash(item):
     return oid.lower() if isinstance(oid, str) and re.fullmatch(r"[0-9a-fA-F]{64}", oid) else ""
 
 
+_MODEL_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
 def _gguf_model_type(meta):
     value = meta.get("general.architecture") if isinstance(meta, dict) else ""
-    return value.strip() if isinstance(value, str) and len(value) <= 128 else ""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    # Mismo contrato que aceptan la CLI y el agente; si no, se omite para no
+    # bloquear la instalacion por un metadato raro.
+    return value if _MODEL_TYPE_RE.fullmatch(value) else ""
+
+
+def _external_gguf_fields(repo, name, meta):
+    """Perfil de muestreo/razonamiento derivado de los metadatos GGUF."""
+    model_type = _gguf_model_type(meta)
+    reasoning, parser = _reasoning_profile(repo, name, "Externo", "", model_type, "llamacpp")
+    sampling = _sampling_profile(repo, name, "Externo", "", model_type, "llamacpp")
+    return {"model_type": model_type, "reasoning": reasoning,
+            "reasoning_parser": parser, **sampling}
 
 
 def _gguf_results(repo, siblings, *, license_id="", gated=False):
@@ -1510,14 +1536,15 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
         meta = _gguf_metadata(repo, names[0])
         kv, limit, kv_known = _gguf_profile(meta)
         projection, projection_gib = projection_for(names[0])
-        results.append(Model(prefix.rsplit("/", 1)[-1], repo, names[0], "Externo",
+        name = prefix.rsplit("/", 1)[-1]
+        results.append(Model(name, repo, names[0], "Externo",
                              size / 2**30, kv, limit, files=names,
                              file_sizes=sizes, file_hashes=hashes,
                              projection=projection, vision=bool(projection),
                              projection_gib=projection_gib,
                              download_gib=size / 2**30,
                              license=license_id, gated=gated, kv_known=kv_known,
-                             model_type=_gguf_model_type(meta),
+                             **_external_gguf_fields(repo, name, meta),
                              note=base_note()))
     if repo == ABIRAY_GSQ_REPO:
         # Esta publicacion entrega el backbone como 00001 y la tabla PLE
@@ -1544,8 +1571,9 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                 sizes = (int(main["size"]), int(ngram["size"]))
                 hashes = (_sibling_hash(main), _sibling_hash(ngram))
                 download = (main["size"] + ngram["size"]) / 2**30
+                name = f"{prefix.rsplit('/', 1)[-1]} · {ngram_quant} engram"
                 results.append(Model(
-                    f"{prefix.rsplit('/', 1)[-1]} · {ngram_quant} engram",
+                    name,
                     repo, names[0], "Externo", main["size"] / 2**30, kv, limit,
                     projection=projection, projection_gib=projection_gib,
                     params_total_b=35, params_active_b=3,
@@ -1553,7 +1581,7 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                     download_gib=download, files=names,
                     file_sizes=sizes, file_hashes=hashes, vision=bool(projection),
                     license=license_id, gated=gated, kv_known=kv_known,
-                    model_type=_gguf_model_type(meta),
+                    **_external_gguf_fields(repo, name, meta),
                     note=base_note("El shard ngram se carga en RAM; se pasa como shard adicional.")))
 
     for item in standalone:
@@ -1567,9 +1595,10 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
         projection, projection_gib = projection_for(f)
         item_sizes = (int(item["size"]),)
         item_hashes = (_sibling_hash(item),)
+        name = f[:-5]
         if repo == ABIRAY_I1_REPO:
             quant = f.rsplit("-", 1)[-1].removesuffix(".gguf")
-            results.append(Model(f[:-5], repo, f, "Externo", item["size"] / 2**30,
+            results.append(Model(name, repo, f, "Externo", item["size"] / 2**30,
                                  kv, min(meta_limit, 131072), projection=projection,
                                  projection_gib=projection_gib, params_total_b=35,
                                  params_active_b=3, quant_label=quant,
@@ -1577,17 +1606,17 @@ def _gguf_results(repo, siblings, *, license_id="", gated=False):
                                  file_sizes=item_sizes, file_hashes=item_hashes,
                                  download_gib=item["size"] / 2**30,
                                  license=license_id, gated=gated, kv_known=kv_known,
-                                 model_type=_gguf_model_type(meta),
+                                 **_external_gguf_fields(repo, name, meta),
                                  note=base_note()))
         else:
             results.append(Model(
-                f[:-5], repo, f, "Externo", item["size"] / 2**30, kv, meta_limit,
+                name, repo, f, "Externo", item["size"] / 2**30, kv, meta_limit,
                 projection=projection, projection_gib=projection_gib,
                 vision=bool(projection),
                 file_sizes=item_sizes, file_hashes=item_hashes,
                 download_gib=item["size"] / 2**30,
                 license=license_id, gated=gated, kv_known=kv_known,
-                model_type=_gguf_model_type(meta),
+                **_external_gguf_fields(repo, name, meta),
                 note=base_note()))
     return results
 
@@ -1599,7 +1628,10 @@ def inspect_repo(repo, data):
     remoto devuelve un Model con backend vacio y la nota del motivo: la UI
     lo muestra incompatible y no se descarga nada.
     """
-    siblings = [i for i in data.get("siblings", []) if isinstance(i, dict)]
+    data = data if isinstance(data, dict) else {}
+    raw_siblings = data.get("siblings")
+    siblings = [i for i in raw_siblings if isinstance(i, dict)] \
+        if isinstance(raw_siblings, list) else []
     license_id, gated = _repo_metadata(data)
     results = _gguf_results(repo, siblings, license_id=license_id, gated=gated)
     safe = [i for i in siblings if _safe_sibling(i)]
@@ -1666,7 +1698,7 @@ def inspect_repo(repo, data):
         # Un juego estándar y completo prefix-00001-of-NNNNN.safetensors es
         # determinista aunque falte el índice; cualquier mezcla ambigua se rechaza.
         shard_names = sorted(i["rfilename"] for i in root_shards)
-        matches = [re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.safetensors", name)
+        matches = [re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.safetensors", name, re.I)
                    for name in shard_names]
         complete_set = False
         if all(matches):
@@ -1679,7 +1711,13 @@ def inspect_repo(repo, data):
             problem_note = "Varios .safetensors sin índice; no se puede validar qué archivos forman el modelo."
         selected = shard_names
     elif len(root_shards) == 1:
-        selected = [root_shards[0]["rfilename"]]
+        name = root_shards[0]["rfilename"]
+        match = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.safetensors", name, re.I)
+        if match and (int(match.group(2)) != 1 or int(match.group(3)) != 1):
+            problem_note = ("Falta un shard del conjunto Safetensors; "
+                            "el modelo no es instalable.")
+        else:
+            selected = [name]
     elif shards:
         problem_note = ("Los pesos Safetensors están en una subcarpeta; el conjunto "
                         "debe estar en la raíz del repositorio.")
@@ -1702,11 +1740,8 @@ def inspect_repo(repo, data):
     download = sum(needed_map[name]["size"] for name in files) / 2**30
     weights = sum(size_by_name.get(name, 0) for name in selected) / 2**30
     config = dict(data.get("config") or {}) if isinstance(data.get("config"), dict) else {}
-    architecture = ""
+    architecture = _config_architecture(config)
     model_type = str(config.get("model_type") or "")
-    archs = config.get("architectures") or []
-    if archs:
-        architecture = str(archs[0])
     raw_config = None
     offline = bool(os.environ.get("BRIDGE_OFFLINE"))
     if "config.json" in root_names:
@@ -1730,7 +1765,7 @@ def inspect_repo(repo, data):
         config = merged
         model_type = model_type or str(config.get("model_type") or "")
         if not architecture:
-            architecture = str((config.get("architectures") or [""])[0])
+            architecture = _config_architecture(config)
         if config.get("auto_map"):
             architecture = architecture or "auto_map"
     if mistral_native:
@@ -1812,19 +1847,23 @@ def search(query):
             # sin necesidad de adivinar el propietario desde el nombre.
             for candidate in (ABIRAY_GSQ_REPO, ABIRAY_I1_REPO):
                 data = hf_json("/" + candidate + "?blobs=true")
-                if data.get("private"):
+                if not isinstance(data, dict) or data.get("private"):
                     continue
-                if any(isinstance(i, dict) and i.get("rfilename") == repo
-                       for i in data.get("siblings", [])):
+                raw_siblings = data.get("siblings")
+                if isinstance(raw_siblings, list) and any(
+                        isinstance(i, dict) and i.get("rfilename") == repo
+                        for i in raw_siblings):
                     results = inspect_repo(candidate, data)
                     return [m for m in results if m.file == repo or repo in m.files]
         hits = hf_json("?limit=18&search=" + quote(repo))
+        if not isinstance(hits, list):
+            return []
         return [r["id"] for r in hits
                 if isinstance(r, dict) and r.get("id") and not r.get("private")]
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or ".." in repo:
         raise ValueError("Repositorio no válido")
     data = hf_json("/" + repo + "?blobs=true")
-    if data.get("private"):
+    if not isinstance(data, dict) or data.get("private"):
         return []
     results = inspect_repo(repo, data)
     if filename:

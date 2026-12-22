@@ -31,7 +31,8 @@ APP_FILES = ["bridge.py", "galician.py", "studio.py", "ui_theme.py", "ui_widgets
              "requirements-win.txt", "build_windows.py"]
 APP_FILES.extend(["licenses/GPL-3.0.txt", "licenses/LGPL-3.0.txt", "licenses/colab-grab.txt",
                   "examples/chat.py", "examples/chat.sh", "docs/bridge.png",
-                  "docs/bridge-light.png", "docs/guide.png"])
+                  "docs/bridge-light.png", "docs/models.png", "docs/dashboard.png",
+                  "docs/guide.png", "docs/multimotor.md"])
 
 
 def needed_for_widgets(path):

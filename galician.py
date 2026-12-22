@@ -268,6 +268,7 @@ TEXT = {
     'Loading…': 'Cargando…',
     'Loading saved state…': 'Cargando estado gardado…',
     'La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo.': 'A operación fallou e non hai ningunha VM activa en Colab. Corrixe o problema e téntao de novo.',
+    'No queda ninguna VM activa en Colab. Puedes volver a buscar cuando quieras.': 'Non queda ningunha VM activa en Colab. Podes volver buscar cando queiras.',
     'Cerca del límite de sesión de Colab': 'Perto do límite de sesión de Colab',
     'Llavero no disponible: la sesión anterior no se pudo recuperar automáticamente.': 'Chaveiro non dispoñible: a sesión anterior non se puido recuperar automaticamente.',
     'La VM de Colab ya no está activa. Vuelve a buscar una GPU.': 'A VM de Colab xa non está activa. Volve buscar unha GPU.',
