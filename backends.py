@@ -125,6 +125,7 @@ VLLM_ARCHITECTURES = frozenset({
     "Qwen2ForCausalLM", "Qwen2MoeForCausalLM", "Qwen2VLForConditionalGeneration",
     "Qwen2_5_VLForConditionalGeneration", "Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM", "Qwen3VLForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration",
     "GemmaForCausalLM", "Gemma2ForCausalLM", "Gemma3ForCausalLM",
     "Gemma3ForConditionalGeneration", "Phi3ForCausalLM", "Phi4ForCausalLM",
     "DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM", "DeepseekV32ForCausalLM",
@@ -133,9 +134,11 @@ VLLM_ARCHITECTURES = frozenset({
     "GraniteForCausalLM", "Starcoder2ForCausalLM", "FalconForCausalLM",
 })
 VLLM_MODEL_TYPES = frozenset({
-    "llama", "mistral", "mixtral", "qwen2", "qwen2_moe", "qwen3", "qwen3_moe",
+    "llama", "mistral", "mistral3", "pixtral", "mixtral", "qwen2", "qwen2_moe",
+    "qwen2_vl", "qwen2_5_vl", "qwen3", "qwen3_moe", "qwen3_vl", "qwen3_vl_moe",
     "gemma", "gemma2", "gemma3", "phi3", "phi4", "deepseek_v2", "deepseek_v3",
-    "gpt_oss", "cohere", "internlm2", "glm4", "granite", "starcoder2", "falcon",
+    "deepseek_v32", "gpt_oss", "cohere", "internlm2", "glm4", "granite",
+    "starcoder2", "falcon",
 })
 
 # GPU conocidas de Colab: nombre -> (compute capability, VRAM GiB aprox.)
