@@ -1,6 +1,6 @@
 # Changelog
 
-## Sin publicar
+## 1.6.4 — 2026-12-22
 
 Correcciones de una auditoría completa de 1.6.3.
 
