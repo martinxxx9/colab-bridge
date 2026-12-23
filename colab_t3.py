@@ -3866,8 +3866,11 @@ def saved_up_flags(state, session):
         value = _state_bool(state.get(key))
         if value is not None:
             flags[key] = value
-    if "configure" not in flags:
-        # Antes de guardar `configure` solo quedaba el resultado en `configured`.
+    if "configure" not in flags and (
+            flags.get("secure") or (_state_bool(state.get("active")) and state.get("tunnel_url"))):
+        # Hasta 1.6.4 solo quedaba `configured`, que sin --secure se escribia al
+        # terminar bien: tras un `up` fallido es el de otro anterior. `active` no
+        # basta: un `down` sin confirmar lo repone, pero sin URL.
         configured = _state_bool(state.get("configured"))
         if configured is not None:
             flags["configure"] = configured
@@ -4589,6 +4592,10 @@ def _cmd_up_locked(args):
         if prev_same_early and (previous.get("active") or previous.get("tunnel_url")):
             early = dict(previous)
             early.update(active=False, tunnel_url=None, updated_at=_utc_now())
+            saved_flags = saved_up_flags(previous, session)
+            if "configure" in saved_flags:
+                # Sin `active` ya no se podria deducir de un estado antiguo.
+                early["configure"] = saved_flags["configure"]
             try:
                 if early.get("secure"):
                     save_state(early, persist_secret=False)

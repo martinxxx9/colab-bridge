@@ -19,6 +19,7 @@ if find_spec("PySide6"):
     import studio
 
 KEY = "clave-guardada"
+URL = "http://127.0.0.1:18080/v1"
 
 
 class Vault:
@@ -196,8 +197,37 @@ class HerenciaCliTests(UpCase):
         self.opencode.assert_called_once()
         self.assertEqual(self.disk()["client"], "T3 Code")
 
-    def test_old_state_infers_no_configure_from_configured(self):
-        self.write_state(api_key=KEY, configured=False)
+    def test_old_state_infers_no_configure_from_a_finished_up(self):
+        for extra in ({"active": True, "tunnel_url": URL}, {"secure": True, "credential": "s"}):
+            with self.subTest(extra=extra):
+                self.write_state(**{"api_key": KEY, "configured": False, **extra})
+                self.up()
+                self.opencode.assert_not_called()
+                self.assertIs(self.disk()["configure"], False)
+
+    def test_old_state_with_stale_configured_uses_the_default(self):
+        # 1.6.4: `up --no-configure` correcto y despues un `up` pelado que falla,
+        # un `down`, o un `down` sin confirmar (repone `active`, pero no la URL).
+        for active in (False, True):
+            with self.subTest(active=active):
+                self.write_state(api_key=KEY, secure=False, configured=False,
+                                 active=active, tunnel_url=None)
+                self.up()
+                self.opencode.assert_called_once()
+                self.assertIs(self.disk()["configure"], True)
+
+    def test_old_no_configure_survives_a_failed_gpu_search(self):
+        self.write_state(api_key=KEY, configured=False, active=True, tunnel_url=URL)
+        args = cli.build_parser().parse_args(["up"])
+        with mock.patch.object(cli, "ensure_colab_cli", return_value=Path("colab")), \
+                mock.patch.object(cli, "ensure_ssh_identity", return_value=Path("key")), \
+                mock.patch.object(cli, "port_in_use", return_value=False), \
+                mock.patch.object(cli, "get_sessions", return_value={}), \
+                mock.patch.object(cli, "grab_gpu", side_effect=cli.ToolError("sin gpu")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(cli.ToolError):
+                cli.cmd_up(args)
+        self.assertFalse(self.disk()["active"])
         self.up()
         self.opencode.assert_not_called()
 
@@ -286,6 +316,17 @@ class ReintentoUiTests(UpCase):
         self.assertEqual(self.w._existing_vm_args(), expected)
         with mock.patch.object(cli, "load_state", side_effect=OSError("bloqueado")):
             self.assertEqual(self.w._existing_vm_args(), expected)
+
+    def test_retry_only_trusts_configured_from_a_finished_up(self):
+        old = {"api_key": KEY, "secure": False, "configured": False}
+        self.write_state(**old, active=True, tunnel_url=URL)
+        self.assertIn("--no-configure", self.w._existing_vm_args())
+        self.write_state(**old, active=False, tunnel_url=None)
+        args = self.w._existing_vm_args()
+        self.assertNotIn("--no-configure", args)
+        with mock.patch.object(cli, "test_tools", return_value=True):
+            self.up(*args[1:], "--session", "s")
+        self.opencode.assert_called_once()
 
     def test_new_install_does_not_inherit_what_the_ui_turned_off(self):
         self.full_state()
