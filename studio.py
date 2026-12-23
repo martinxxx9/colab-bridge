@@ -293,6 +293,11 @@ SESSION_WARNING_SECONDS = 11 * 3600
 CATALOG_HEALTH_INTERVAL = 6 * 3600
 # Cada cuanto se vuelve a consultar una reserva fallida que no se pudo confirmar.
 RESERVATION_RECHECK_SECONDS = 60
+# Tras un fallo Colab aun puede asignar la VM: esperas entre negativas hasta darla
+# por inexistente (cinco consultas repartidas en 7,5 minutos).
+RESERVATION_RECHECK_DELAYS = (30, 60, 120, 240)
+# Consultas seguidas sin respuesta antes de dejar de insistir (el aviso se queda).
+RESERVATION_MAX_UNANSWERED = 12
 CATALOG_HEAD_TIMEOUT = 8
 
 
@@ -991,7 +996,11 @@ class Studio(QWidget):
         self.pending = False
         self._recheck_at = 0.0
         self._late_assignment = False
+        self._recheck_negatives = 0
+        self._recheck_unanswered = 0
+        self._recheck_exhausted = False
         self._reservation_error = ""
+        self._reservation_retry = None
         self._server_down_retry = None
         self.recovery_superseded = False
         self.started = None
@@ -1238,6 +1247,7 @@ class Studio(QWidget):
     def _handle_startup_state(self, data):
         previous = data if isinstance(data, dict) else {}
         self._state_loaded = True
+        self._cancel_reservation_check()
         self.session = previous.get("session") or cli.DEFAULT_SESSION
         self.pending = bool(previous.get("active"))
         self._log_secrets = [previous["api_key"]] if previous.get("api_key") else []
@@ -2035,18 +2045,117 @@ class Studio(QWidget):
         self.hint.setText(self.t("Update installed. Restarting…", "Actualización instalada. Reiniciando…"))
         QApplication.quit()
 
-    def _schedule_recheck(self):
-        self._recheck_at = time.monotonic() + RESERVATION_RECHECK_SECONDS
+    def _schedule_recheck(self, delay=None):
+        if delay is None:
+            delay = min(RESERVATION_RECHECK_DELAYS[-1],
+                        RESERVATION_RECHECK_SECONDS * 2 ** self._recheck_unanswered)
+        self._recheck_at = time.monotonic() + delay
+
+    def _cancel_reservation_check(self):
+        """Termina la serie y descarta la consulta en vuelo, que ya no dice como queda la VM."""
+        self._recheck_at = 0.0
+        self._late_assignment = False
+        self._recheck_exhausted = False
+        self._recheck_negatives = self._recheck_unanswered = 0
+        self._expire_task("probe")
+        self._probe_reason = ""
+
+    def _resume_reservation_check(self):
+        """Reanuda desde cero una serie que se agoto sin respuesta de Colab."""
+        self._late_assignment = True
+        self._recheck_negatives = self._recheck_unanswered = 0
+        # Por si la consulta que sigue se pierde.
+        self._schedule_recheck()
+
+    def _probe_after_action(self):
+        """Colab acaba de responder a otra accion: aclara una reserva guardada sin GPU."""
+        if self._late_assignment or not pref_bool(self.prefs, "reserved", False):
+            return
+        if self._recheck_exhausted:
+            self._resume_reservation_check()
+        elif self.has_gpu():
+            return
+        self._probe_reason = "recheck"
+        self.probe()
+
+    def _discard_poll(self):
+        """Un sondeo lanzado antes de aparecer la VM diria que no existe."""
+        self.poll_generation += 1
+        self.poll_serial += 1
+        self.polling = False
+        self.poll_started = 0.0
+        self.next_poll = 0
 
     def _check_unconfirmed_reservation(self, now):
         """Repite en silencio la consulta mientras no se sepa si queda una VM activa."""
-        if (not self._recheck_at or now < self._recheck_at or self.page != 0 or self.job
-                or self._closing or "probe" in self.tasks):
+        if self.job or self._closing:
             return
+        if ((self._late_assignment or self._recheck_exhausted)
+                and not self.last_error and self._reservation_error):
+            # Cambiar de pagina, de idioma o lanzar otra accion borra las alertas.
+            self.error(self._reservation_error, retry=self._reservation_retry)
+        if (not self._recheck_at or now < self._recheck_at or "probe" in self.tasks
+                or (self.page != 0 and not self._late_assignment)):
+            return
+        if self._late_assignment:
+            if self._recheck_unanswered >= RESERVATION_MAX_UNANSWERED:
+                # Nada confirmado: siguen el aviso y la reserva guardada, que se
+                # vuelve a comprobar al abrir la aplicacion.
+                self._cancel_reservation_check()
+                self._recheck_exhausted = True
+                self.hint.setText(self.t(
+                    "Colab does not answer. Once the connection is back, use Options → Status to check again for an active VM.",
+                    "Colab no responde. Cuando vuelva la conexión, pulsa Opciones → Estado para comprobar otra vez si queda una VM activa."))
+                return
+            self._recheck_unanswered += 1
         # Se reprograma antes de lanzar: si la consulta caduca no se pierde el aviso.
         self._schedule_recheck()
         self._probe_reason = "recheck"
         self.probe()
+
+    def _late_vm_found(self):
+        """Colab asigno la VM despues de fallar o cancelar: esta consumiendo unidades."""
+        unrelated = bool(self.last_error) and self.last_error != self._reservation_error
+        self._cancel_reservation_check()
+        self._reservation_error = ""
+        # Lo que se sabia era de la VM anterior; el siguiente sondeo lee la nueva.
+        self.info = None if self.page == 0 else {}
+        self.update_vm({})
+        self.session_started_at = self.started = None
+        self.status_failures = 0
+        self._discard_poll()
+        self.mark_activity()
+        self.set_reserved(True)
+        text = self.t(
+            f"Colab assigned VM '{self.session}' late: it is active and may be using units. Release GPU stops it.",
+            f"Colab asignó tarde la VM '{self.session}': está activa y puede consumir unidades. Liberar GPU la detiene.",
+            f"Colab asignou tarde a VM '{self.session}': está activa e pode consumir unidades. Liberar GPU detena.")
+        self.append_log(f"[vm] {text}\n")
+        self.hint.setText(text)
+        if not unrelated:
+            self.error(text)
+        QApplication.alert(self, 0)
+
+    def _confirm_no_vm(self, job):
+        """Ultima negativa de la serie: ya se puede olvidar la reserva."""
+        self._cancel_reservation_check()
+        other = ((self.last_error, self._retry_args)
+                 if self.last_error and self.last_error != self._reservation_error else None)
+        if self.page != 0 or self.info:
+            self._mark_vm_lost()
+        else:
+            self.set_reserved(False)
+        self._clear_reservation_error()
+        if other and not self.last_error:
+            self.error(other[0], retry=other[1])
+        self._no_vm_hint(job)
+
+    def _no_vm_hint(self, job):
+        self.hint.setText(self.t(
+            "No active Colab VM remains. You can search again whenever you want." if job != "up" else
+            "The operation failed and no Colab VM is active. Fix the issue and try again.",
+            "No queda ninguna VM activa en Colab. Puedes volver a buscar cuando quieras." if job != "up" else
+            "La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo."))
 
     def probe(self):
         """Comprueba en segundo plano si la sesión existe de verdad en Colab."""
@@ -2502,13 +2611,13 @@ class Studio(QWidget):
         reason, job = self._probe_reason, self._probe_job
         self._probe_reason = ""
         if sessions is None:
-            if self.page != 0 or self.info:
+            if (self.page != 0 or self.info) and not self._late_assignment:
                 if reason in ("status_failures", "dead_vm"):
                     self._mark_vm_lost()
                 return
             # Sin respuesta no se sabe si queda una VM consumiendo unidades: se
             # conservan la reserva guardada y el aviso, y se vuelve a consultar.
-            if self.pending or pref_bool(self.prefs, "reserved", False):
+            if self._late_assignment or self.pending or pref_bool(self.prefs, "reserved", False):
                 self._schedule_recheck()
             if reason != "recheck":
                 self.hint.setText(self.t("Could not check sessions. Open Options → Status.",
@@ -2516,8 +2625,12 @@ class Studio(QWidget):
             return
         active = self.session in sessions
         if active:
-            self._recheck_at = 0.0
-            self._late_assignment = False
+            if self._recheck_exhausted or (self._late_assignment and self._recheck_negatives):
+                self._late_vm_found()
+                return
+            if self._late_assignment:
+                self._discard_poll()
+            self._cancel_reservation_check()
             if self.page == 0:
                 self.set_reserved(True)
                 if not self.info:
@@ -2533,6 +2646,22 @@ class Studio(QWidget):
                 self.set_reserved(True)
                 self.status_failures = 0
             return
+        if self._late_assignment:
+            # Colab puede terminar de asignar la VM despues de cortar la peticion:
+            # el aviso, el reintento y la reserva guardada siguen hasta la ultima negativa.
+            self._recheck_unanswered = 0
+            if self._recheck_negatives >= len(RESERVATION_RECHECK_DELAYS):
+                self._confirm_no_vm(job)
+                return
+            self._schedule_recheck(RESERVATION_RECHECK_DELAYS[self._recheck_negatives])
+            self._recheck_negatives += 1
+            self.pending = False
+            if self._recheck_negatives == 1:
+                self.hint.setText(self.t(
+                    "No VM on Colab yet, but it could still be assigned. Checking for a few minutes…",
+                    "Aún no hay ninguna VM en Colab, pero podría asignarse tarde. Se comprobará durante unos minutos…"))
+            self.controls()
+            return
         if self.page != 0 or self.info:
             self._mark_vm_lost()
             if reason == "after_failure" and job == "up":
@@ -2540,26 +2669,14 @@ class Studio(QWidget):
                     "The operation failed and no Colab VM is active. Fix the issue and try again.",
                     "La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo."))
             return
-        if self._late_assignment and reason == "after_failure":
-            # Colab puede terminar de asignar la VM despues de cortar la peticion:
-            # se conserva la reserva guardada hasta una segunda consulta.
-            self._schedule_recheck()
-            self.pending = False
-            self.controls()
-        else:
-            self._recheck_at = 0.0
-            self.set_reserved(False)
-        self._late_assignment = False
+        self._recheck_at = 0.0
+        self.set_reserved(False)
         if reason == "recheck":
             self._clear_reservation_error()
         else:
             self.clear_alert()
         if reason == "after_failure":
-            self.hint.setText(self.t(
-                "No active Colab VM remains. You can search again whenever you want." if job != "up" else
-                "The operation failed and no Colab VM is active. Fix the issue and try again.",
-                "No queda ninguna VM activa en Colab. Puedes volver a buscar cuando quieras." if job != "up" else
-                "La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo."))
+            self._no_vm_hint(job)
         else:
             self.hint.setText(self.intro_hint())
 
@@ -3570,6 +3687,8 @@ class Studio(QWidget):
             status_ok = data.get("status_ok")
             if not self.job:
                 if status_ok:
+                    if self._recheck_exhausted or (self._late_assignment and self._recheck_negatives):
+                        self._late_vm_found()
                     self.status_failures = 0
                     if self.has_gpu() and info:
                         self.update_vm(info)
@@ -3583,9 +3702,13 @@ class Studio(QWidget):
                 elif "status_ok" in data:
                     # Solo una ausencia confirmada por `colab sessions` demuestra
                     # que la VM se perdio; un fallo de red/status no la mata.
+                    # Con una reserva sin confirmar decide la serie de consultas.
                     if data.get("session_exists") is False:
-                        self._mark_vm_lost()
-                        return
+                        if self._recheck_exhausted and not self._late_assignment:
+                            self._resume_reservation_check()
+                        if not self._late_assignment:
+                            self._mark_vm_lost()
+                            return
                     self.status_failures += 1
                     if data.get("session_exists") is True and page == 2:
                         self.hint.setText(self.t(
@@ -3890,11 +4013,7 @@ class Studio(QWidget):
         job_name = self.job
         if self.job in ("reserve", "up", "down"):
             self.recovery_superseded = True
-            self._recheck_at = 0.0
-            self._late_assignment = False
-            # Una consulta lanzada antes de este trabajo ya no dice como queda la VM.
-            self._expire_task("probe")
-            self._probe_reason = ""
+            self._cancel_reservation_check()
         if self.job in ("reserve", "up"):
             # Queda guardado antes de lanzar el CLI: si la UI muere, se comprueba al abrir.
             self.save_preference("reserved", True)
@@ -4145,11 +4264,14 @@ class Studio(QWidget):
                 # Solo cambia lo que se muestra; la reserva guardada se borra
                 # cuando Colab confirma que no queda ninguna VM.
                 self.pending = False
-                self._late_assignment = job == "reserve"
-                if not self.cancelled or job == "up":
-                    msg += " " + self.t("The GPU might still be active.", "La GPU podría seguir activa.")
+                # `up` sin --existing tambien reserva VM; con --existing no pide ninguna.
+                self._late_assignment = job == "reserve" or bool(retry and "--existing" not in retry)
+                msg += " " + self.t("The GPU might still be active.", "La GPU podría seguir activa.")
                 self.error(msg, retry=retry)
-                self._reservation_error = self.last_error
+                self._reservation_error, self._reservation_retry = self.last_error, retry
+                if self._late_assignment:
+                    # Por si la primera consulta se pierde (caduca o la pisa otro trabajo).
+                    self._schedule_recheck()
                 self._probe_reason, self._probe_job = "after_failure", job
                 self.probe()
             elif job == "down":
@@ -4264,6 +4386,8 @@ class Studio(QWidget):
             self.poll()
         else:
             self.hint.setText(self.t("Operation completed. Check the activity.", "Operación completada. Consulta la actividad."))
+        if job in ("status", "login"):
+            self._probe_after_action()
         self.controls()
 
     def down(self):
@@ -4344,6 +4468,8 @@ class Studio(QWidget):
                            "¿Cerrar y mantener la sesión activa? Puede consumir unidades. Elige No para volver y liberarla.")) != QMessageBox.Yes:
                 event.ignore()
                 return
+        # La reserva sin confirmar queda guardada: se comprueba al volver a abrir.
+        self._cancel_reservation_check()
         event.accept()
 
 

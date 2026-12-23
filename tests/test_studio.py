@@ -551,6 +551,11 @@ class Desktop(unittest.TestCase):
             w.probe.assert_called_once()
             self.assertEqual(w._probe_reason, "after_failure")
             w.handle_probe({})
+            # Colab puede asignar tarde: una sola negativa no quita el aviso.
+            self.assertFalse(w.alert.isHidden())
+            self.assertFalse(w.release.isEnabled())
+            for _ in studio.RESERVATION_RECHECK_DELAYS:
+                w.handle_probe({})
             self.assertTrue(w.alert.isHidden())
             self.assertFalse(w.release.isEnabled())
             self.assertIn("No active Colab VM", w.hint.text())

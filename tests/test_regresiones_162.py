@@ -105,14 +105,16 @@ class ReservaSinConfirmarTests(StudioCase):
         self.assertTrue(self.reserved(w))
         self.assertGreater(w._recheck_at, 0)
 
-    def test_late_assignment_is_checked_once_more(self):
+    def test_late_assignment_is_checked_again_before_forgetting_it(self):
         w = self.window()
         self.failed(w, "reserve", cancelled=True)
         w.handle_probe({})
+        self.assertFalse(w.alert.isHidden())
+        for _ in studio.RESERVATION_RECHECK_DELAYS:
+            self.assertTrue(self.reserved(w))
+            w._check_unconfirmed_reservation(w._recheck_at + 1)
+            w.handle_probe({})
         self.assertTrue(w.alert.isHidden())
-        self.assertTrue(self.reserved(w))
-        w._check_unconfirmed_reservation(w._recheck_at + 1)
-        w.handle_probe({})
         self.assertFalse(self.reserved(w))
         self.assertEqual(w._recheck_at, 0)
 
@@ -121,8 +123,9 @@ class ReservaSinConfirmarTests(StudioCase):
         self.failed(w, "reserve")
         w.handle_probe(None)
         w.error("otro error")
-        w._probe_reason = "recheck"
-        w.handle_probe({})
+        for _ in range(len(studio.RESERVATION_RECHECK_DELAYS) + 1):
+            w._probe_reason = "recheck"
+            w.handle_probe({})
         self.assertFalse(w.alert.isHidden())
         self.assertFalse(self.reserved(w))
 
