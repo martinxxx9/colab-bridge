@@ -441,20 +441,32 @@ def run_capture(cmd, timeout=None, env=None, cwd=None):
         creationflags=_child_process_flags(new_group=True),
         start_new_session=(os.name != "nt"),
     )
-    output, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc.pid)
+        output, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
         try:
-            proc.wait(timeout=10)
-        except Exception:
-            pass
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+            reader.join(timeout=5)
+            raise
+        # Un nieto puede heredar el pipe y mantenerlo abierto: no se cierra desde
+        # aqui, porque en Windows close() espera a la lectura en curso y colgaria.
         reader.join(timeout=5)
+    except subprocess.TimeoutExpired:
+        raise  # el arbol ya se termino arriba
+    except BaseException:
+        # Como en run_stream: el hijo vive en su propio grupo y cancelar lo dejaria
+        # huerfano (p. ej. `colab upload` enviando el token HF tras la limpieza).
+        # Con returncode ya esta recogido y su PID puede ser de otro: no se toca.
+        if proc.returncode is None:
+            with contextlib.suppress(Exception):
+                kill_process_tree(proc.pid)
+                proc.wait(timeout=10)
         raise
-    # Un nieto puede heredar el pipe y mantenerlo abierto: no se cierra desde
-    # aqui, porque en Windows close() espera a la lectura en curso y colgaria.
-    reader.join(timeout=5)
     return subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode,
                                        output(), None)
 
