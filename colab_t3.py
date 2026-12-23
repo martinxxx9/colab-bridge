@@ -70,6 +70,12 @@ LEGACY_DEFAULT_EVERY = 90
 # Tope de la base del backoff, antes del jitter: la espera real llega a 1,5 veces
 # la base (120-180 s). Un --every mayor que este valor pasa a ser la base.
 MAX_GRAB_BACKOFF = 120
+# Pausa entre dos `colab new` de una misma ronda (tambien entre --high-mem y su
+# reintento estandar), para no lanzar rafagas de peticiones.
+GRAB_REQUEST_SPACING = 15
+# Tras un HTTP 429 la espera base es la maxima del backoff normal multiplicada
+# por 2, 4 y, como tope, 6 (240, 480 y 720 s con el --every por defecto).
+RATE_LIMIT_MAX_FACTOR = 6
 VALID_GPUS = ("T4", "L4", "G4", "H100", "A100")
 # Aceleradores de forma unica en Colab (google-colab-cli 0.8.1 solo omite
 # shape=hm en L4/V5E1/V6E1 y deja pasar shape=hm en G4/H100 -> HTTP 400).
@@ -159,7 +165,7 @@ CLI_LANG = str(os.environ.get("COLAB_T3_LANG", "es") or "es").lower()
 
 _EN_TEXT = {
     "Solicitando": "Requesting", "no disponible para esta cuenta": "not available for this account",
-    "sin capacidad": "no capacity", "sin cupo temporal (limite de sesiones": "temporarily out of quota (session limit",
+    "sin capacidad": "no capacity", "Colab limita el ritmo de peticiones": "Colab is rate limiting requests", "sin cupo temporal (limite de sesiones": "temporarily out of quota (session limit",
     "fallo con --high-mem": "failed with --high-mem", "reintentando forma estandar...": "retrying the standard shape...", "Esperando disponibilidad en Colab": "Waiting for Colab capacity",
     "Preparando la VM de Colab": "Preparing the Colab VM", "Esto puede tardar varios minutos la primera vez.": "This may take several minutes the first time.",
     "GPU conseguida": "GPU acquired", "sesion": "session", "Sesion": "Session",
@@ -442,20 +448,32 @@ def run_capture(cmd, timeout=None, env=None, cwd=None):
         creationflags=_child_process_flags(new_group=True),
         start_new_session=(os.name != "nt"),
     )
-    output, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc.pid)
+        output, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
         try:
-            proc.wait(timeout=10)
-        except Exception:
-            pass
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+            reader.join(timeout=5)
+            raise
+        # Un nieto puede heredar el pipe y mantenerlo abierto: no se cierra desde
+        # aqui, porque en Windows close() espera a la lectura en curso y colgaria.
         reader.join(timeout=5)
+    except subprocess.TimeoutExpired:
+        raise  # el arbol ya se termino arriba
+    except BaseException:
+        # Como en run_stream: el hijo vive en su propio grupo y cancelar lo dejaria
+        # huerfano (p. ej. `colab upload` enviando el token HF tras la limpieza).
+        # Con returncode ya esta recogido y su PID puede ser de otro: no se toca.
+        if proc.returncode is None:
+            with contextlib.suppress(Exception):
+                kill_process_tree(proc.pid)
+                proc.wait(timeout=10)
         raise
-    # Un nieto puede heredar el pipe y mantenerlo abierto: no se cierra desde
-    # aqui, porque en Windows close() espera a la lectura en curso y colgaria.
-    reader.join(timeout=5)
     return subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode,
                                        output(), None)
 
@@ -3201,18 +3219,28 @@ def expand_gpu_fallback(gpus):
     return ",".join(ordered)
 
 
+# El CLI no imprime "HTTP 429" al reservar: deja escapar una excepcion que acaba
+# en "Too Many Requests", a veces partida en varias lineas.
+RATE_LIMIT_RE = re.compile(
+    r"\bHTTP\s*429\b|\b429\s+Client\s+Error\b|\btoo\s+many\s+(?:429|requests)\b", re.I)
+
+
 # Adapted from GodGMN/colab-grab (MIT, (c) 2026 Sergio) -- see licenses/colab-grab.txt
 def _gpu_failure_kind(out):
-    """Clasifica el fallo de `colab new --gpu`: cuota, auth, limite, capacidad u otro."""
+    """Clasifica el fallo de `colab new --gpu`: cuota, auth, limite, ritmo, capacidad u otro."""
     text = ANSI_RE.sub("", str(out or ""))
     low = text.lower()
     if re.search(r"\bHTTP\s*40[13]\b", text) or "invalid_grant" in low:
         return "auth"
     if "Backend rejected accelerator" in text or re.search(r"\bHTTP\s*400\b", text):
         return "quota"
-    if re.search(r"\bHTTP\s*412\b", text) or "too many" in low or "precondition failed" in low:
+    if re.search(r"\bHTTP\s*412\b", text):
         return "limit"
-    if re.search(r"\bHTTP\s*(?:429|50[234])\b", text) or any(marker in text for marker in (
+    if RATE_LIMIT_RE.search(text):
+        return "rate"
+    if "too many" in low or "precondition failed" in low:
+        return "limit"
+    if re.search(r"\bHTTP\s*50[234]\b", text) or any(marker in text for marker in (
             "ReadTimeout", "ConnectTimeout", "timed out", "Timeout", "ConnectionError",
             "Connection refused", "Connection aborted", "ConnectionReset",
             "RemoteDisconnected", "Max retries exceeded", "Temporary failure",
@@ -3238,6 +3266,8 @@ def _gpu_failure_detail(out, *, local_timeout=False, used_high_mem=False):
     match = re.search(r"\bHTTP\s*(\d{3})\b", text)
     if match:
         reason = f"HTTP {match.group(1)}"
+    elif not local_timeout and RATE_LIMIT_RE.search(text):
+        reason = "HTTP 429"
     elif local_timeout or any(m in text for m in ("ReadTimeout", "ConnectTimeout", "timed out", "Timeout", "Tiempo de espera agotado")):
         reason = "timeout"
     elif "Backend rejected accelerator" in text:
@@ -3251,6 +3281,14 @@ def _gpu_failure_detail(out, *, local_timeout=False, used_high_mem=False):
     return reason
 
 
+def _grab_pause(deadline):
+    """Espacia dos `colab new` seguidos; False (sin esperar) si la pausa no cabe en el plazo."""
+    if deadline - time.monotonic() <= GRAB_REQUEST_SPACING:
+        return False
+    time.sleep(GRAB_REQUEST_SPACING)
+    return True
+
+
 # Adapted from GodGMN/colab-grab (MIT, (c) 2026 Sergio) -- see licenses/colab-grab.txt
 def portable_grab(session, gpus, every, max_wait, high_mem):
     """Reserva integrada (adaptacion de GodGMN/colab-grab; ver THIRD_PARTY.md)."""
@@ -3260,13 +3298,21 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
     candidates = gpus.split(",")
     # GPUs en las que --high-mem fue rechazado con HTTP 400 (no repetir shape=hm).
     high_mem_disabled = set()
+    # GPUs cuyo reintento estandar ya se gasto en esta busqueda.
+    standard_tried = set()
     # Sin reintentos internos del CLI (cada ronda la marca el backoff) y con
     # un timeout acotado para que una peticion colgada no bloquee la busqueda.
     env = dict(colab_env(), COLAB_CLI_ASSIGN_RETRIES="0")
     env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "90")
     fail_streak = 0
+    rate_streak = 0
     while candidates:
-        for gpu in candidates.copy():
+        rate_limited = False
+        for index, gpu in enumerate(candidates.copy()):
+            if index:
+                if not _grab_pause(deadline):
+                    break
+                now = time.monotonic()
             remaining = deadline - now
             if remaining <= 0:
                 break
@@ -3296,13 +3342,17 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
                     "Ejecuta `colab-t3 login`."
                 )
             # Fallback automatico de --high-mem a forma estandar si fallo por
-            # rechazo (HTTP 400) o falta de capacidad (503/429) no ambiguo.
-            if use_high_mem and not ambiguous and kind in ("quota", "capacity"):
+            # rechazo (HTTP 400) o falta de capacidad (503) no ambiguo. Por falta de
+            # capacidad, una sola vez por GPU y busqueda; tras un 400 la forma
+            # estandar es la unica que queda.
+            if use_high_mem and not ambiguous and (
+                    kind == "quota" or (kind == "capacity" and gpu not in standard_tried)):
                 detail = _gpu_failure_detail(out, local_timeout=local_timeout, used_high_mem=True)
                 if kind == "quota":
                     high_mem_disabled.add(gpu)
-                remaining = deadline - time.monotonic()
+                remaining = deadline - time.monotonic() if _grab_pause(deadline) else 0
                 if remaining > 0:
+                    standard_tried.add(gpu)
                     step(f"{gpu} fallo con --high-mem ({detail}); reintentando forma estandar...")
                     use_high_mem = False
                     cmd_std = colab_command(colab_exe(), "new", "-s", session, "--gpu", gpu)
@@ -3344,16 +3394,25 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
                     step(f"{gpu} asignada tras un timeout; se adopta la sesion existente.")
                     return gpu
             detail = _gpu_failure_detail(out, local_timeout=local_timeout, used_high_mem=use_high_mem)
-            if kind == "quota":
+            if kind == "quota" and use_high_mem:
+                # Sin plazo para probar la forma estandar: el 400 no descarta la GPU.
+                step(f"{gpu} sin capacidad ({detail}).")
+            elif kind == "quota":
                 candidates.remove(gpu)
                 warn(f"{gpu} no disponible para esta cuenta ({detail}).")
             elif kind == "limit":
                 step(f"{gpu} sin cupo temporal (limite de sesiones; {detail}).")
+            elif kind == "rate":
+                step(f"{gpu}: Colab limita el ritmo de peticiones ({detail}).")
+                rate_limited = True
             elif kind == "capacity":
                 step(f"{gpu} sin capacidad ({detail}).")
             else:
                 raise ToolError(_tail(out))
             now = time.monotonic()
+            if rate_limited:
+                # Pedir otra GPU ahora solo alargaria el limite.
+                break
         remaining = deadline - now
         if not candidates:
             raise ToolError("Ninguna GPU de la lista tiene cuota.")
@@ -3361,7 +3420,12 @@ def portable_grab(session, gpus, every, max_wait, high_mem):
             break
         # Backoff acotado tras rondas fallidas: 60 s -> 120 s (max. 2-3 min con jitter).
         cap = max(every, MAX_GRAB_BACKOFF)
-        base = min(cap, every * (2 ** min(fail_streak, 4)))
+        if rate_limited:
+            rate_streak += 1
+            base = cap * min(RATE_LIMIT_MAX_FACTOR, 2 ** min(rate_streak, 4))
+        else:
+            rate_streak = 0
+            base = min(cap, every * (2 ** min(fail_streak, 4)))
         delay = min(remaining, base + secrets.randbelow(base // 2 + 1))
         fail_streak += 1
         event = "GPU_RETRY" if delay < remaining else "GPU_TIMEOUT"
