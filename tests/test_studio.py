@@ -36,7 +36,8 @@ class Logic(unittest.TestCase):
 
     def test_portable(self):
         with patch.object(cli, "PORTABLE", True), patch.object(cli, "run_stream", side_effect=[
-                (1, "Backend rejected accelerator"), (1, "HTTP 503"), (0, "ok")]) as run:
+                (1, "Backend rejected accelerator"), (1, "HTTP 503"), (0, "ok")]) as run, \
+             patch.object(cli.time, "sleep"):
             self.assertEqual(cli.portable_grab("test", "A100,H100,G4", 90, "3h", False), "G4")
             self.assertEqual(run.call_args.args[0][1:3], ["-m", "colab_cli.cli"])
 

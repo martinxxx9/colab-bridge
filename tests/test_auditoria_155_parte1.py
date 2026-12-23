@@ -735,10 +735,13 @@ class GrabOrderTests(unittest.TestCase):
         with mock.patch.object(ct, "colab_exe", return_value=Path("colab.exe")), \
                 mock.patch.object(ct, "colab_command", return_value=["colab"]), \
                 mock.patch.object(ct.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(ct.time, "sleep",
+                                  side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
                 mock.patch.object(ct, "run_stream", side_effect=fake_stream):
             with self.assertRaisesRegex(ct.ToolError, "agotado"):
-                ct.portable_grab("s", "A100,H100", 60, "30s", False)
-        self.assertEqual(calls, [30, 10])
+                ct.portable_grab("s", "A100,H100", 60, "50s", False)
+        # 50 s menos los 20 de la primera peticion y la pausa entre peticiones.
+        self.assertEqual(calls, [50, 30 - ct.GRAB_REQUEST_SPACING])
 
     def test_ambiguous_grab_does_not_request_another_gpu_if_sessions_fails(self):
         with mock.patch.object(ct, "colab_exe", return_value=Path("colab.exe")), \
