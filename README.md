@@ -127,7 +127,7 @@ When Colab assigns the GPU, the assistant plays the system notification sound, f
 
 #### Terminal client (advanced)
 
-The source also includes the `colab-t3` command-line client in `colab_t3.py` for scripted or headless use. From a source checkout run `python colab_t3.py --help` (on Windows with the development environment, `.\.venv\Scripts\python.exe colab_t3.py --help`). Common commands are `login`, `up`, `reserve`, `status`, `logs`, `reconnect`, and `down`. Use `--tunnel ssh` (the default `auto` stays on SSH) to restrict the connection to the private local tunnel; `--tunnel cloudflared` must be requested explicitly and rotates the API key on each `up`; `--secure` keeps the API key in the system keyring. The graphical assistant is the recommended option for most users.
+The source also includes the `colab-t3` command-line client in `colab_t3.py` for scripted or headless use. From a source checkout run `python colab_t3.py --help` (on Windows with the development environment, `.\.venv\Scripts\python.exe colab_t3.py --help`). Common commands are `login`, `up`, `reserve`, `status`, `logs`, `reconnect`, and `down`. Use `--tunnel ssh` (the default `auto` stays on SSH) to restrict the connection to the private local tunnel; `--tunnel cloudflared` must be requested explicitly and rotates the API key on each `up`; `--secure` keeps the API key in the system keyring. A plain `up` on the same session keeps its `--secure`, `--drive`, `--client`, and `--no-configure` choices; use `--no-secure`, `--no-drive`, or `--configure` to undo them. The graphical assistant is the recommended option for most users.
 
 ### Session and options
 
@@ -300,7 +300,7 @@ Cuando Colab asigna la GPU, el asistente reproduce el sonido de notificación de
 
 #### Cliente de terminal (avanzado)
 
-El código fuente también incluye el cliente de línea de comandos `colab-t3` en `colab_t3.py` para uso con scripts o sin interfaz gráfica. Desde una copia del código ejecuta `python colab_t3.py --help` (en Windows con el entorno de desarrollo, `.\.venv\Scripts\python.exe colab_t3.py --help`). Los comandos habituales son `login`, `up`, `reserve`, `status`, `logs`, `reconnect` y `down`. Usa `--tunnel ssh` (el valor por defecto `auto` se queda en SSH) para limitar la conexión al túnel local privado; `--tunnel cloudflared` debe pedirse explícitamente y rota la clave de API en cada `up`; `--secure` guarda la clave de API en el llavero del sistema. El asistente gráfico es la opción recomendada para la mayoría de usuarios.
+El código fuente también incluye el cliente de línea de comandos `colab-t3` en `colab_t3.py` para uso con scripts o sin interfaz gráfica. Desde una copia del código ejecuta `python colab_t3.py --help` (en Windows con el entorno de desarrollo, `.\.venv\Scripts\python.exe colab_t3.py --help`). Los comandos habituales son `login`, `up`, `reserve`, `status`, `logs`, `reconnect` y `down`. Usa `--tunnel ssh` (el valor por defecto `auto` se queda en SSH) para limitar la conexión al túnel local privado; `--tunnel cloudflared` debe pedirse explícitamente y rota la clave de API en cada `up`; `--secure` guarda la clave de API en el llavero del sistema. Un `up` sin opciones sobre la misma sesión conserva lo elegido con `--secure`, `--drive`, `--client` y `--no-configure`; usa `--no-secure`, `--no-drive` o `--configure` para deshacerlo. El asistente gráfico es la opción recomendada para la mayoría de usuarios.
 
 ### Sesión y opciones
 

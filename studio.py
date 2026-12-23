@@ -16,7 +16,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal, QSettings, QPoint, QLockFile, QProcess
+from PySide6.QtCore import Qt, QEvent, QSize, QTimer, QUrl, Signal, QSettings, QPoint, QLockFile, QProcess
 from PySide6.QtGui import (QColor, QDesktopServices, QTextCursor, QIcon,  # noqa: F401
                            QImage, QPixmap, QTextCharFormat, QActionGroup, QAccessible, QAccessibleEvent)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QFrame, QGridLayout,
@@ -81,7 +81,7 @@ TASK_DEADLINE = 300
 TASK_DEADLINE_SCALE = {
     "catalog": 0.2, "catalog-health": 0.2, "version": 0.2, "probe": 0.2,
     # recover encadena sessions (30 s), status remoto (hasta 75 s) y el endpoint.
-    "recover": 0.6, "connection-key": 0.2, "orphan": 0.4,
+    "recover": 0.6, "connection-key": 0.2, "idle-probe": 0.2, "orphan": 0.4,
     # state no caduca: puede esperar a que se desbloquee el llavero, nadie lo
     # relanza y descartar su resultado dejaria la UI cargando para siempre.
     "state": math.inf,
@@ -94,7 +94,16 @@ IDLE_SHUTDOWN_OPTIONS = (0, 30, 60, 120)
 # ninguna se espera un margen y se libera igual, para no facturar sin limite.
 IDLE_READING_MAX_AGE = 180
 IDLE_BLIND_GRACE = 900
+# A ciegas se pregunta al motor cada IDLE_PROBE_INTERVAL si ha atendido peticiones,
+# y otra vez con el margen ya vencido. Si responde pero no permite saberlo, el
+# margen crece hasta IDLE_BLIND_MAX, nunca sin limite.
+IDLE_BLIND_MAX = 3600
+IDLE_PROBE_INTERVAL = 300
 IDLE_RETRY_DELAY = 300
+# Entrada real del usuario; mover el raton, repintar o un temporizador no cuentan.
+INPUT_EVENTS = frozenset({QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress,
+                          QEvent.Type.MouseButtonDblClick, QEvent.Type.Wheel,
+                          QEvent.Type.TouchBegin})
 BENCHMARK_PROMPT = "Count from 1 to 20 separated by spaces. Output only the numbers."
 
 
@@ -290,6 +299,47 @@ RESERVATION_RECHECK_DELAYS = (30, 60, 120, 240)
 # Consultas seguidas sin respuesta antes de dejar de insistir (el aviso se queda).
 RESERVATION_MAX_UNANSWERED = 12
 CATALOG_HEAD_TIMEOUT = 8
+
+
+def valid_utilization(value):
+    """Uso de la GPU en % (0-100) o None si la lectura no es valida."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if 0 <= value <= 100 else None
+
+
+def endpoint_activity(session):
+    """Huella del trabajo hecho por el motor: ("down"|"unknown"|"ok", huella).
+
+    Dos huellas distintas prueban que hubo peticiones entre ambas. /health solo
+    indica que responde. Las consultas propias no alteran la huella:
+    - llama-server: /slots (activo por defecto; /metrics exige --metrics) da por
+      slot la ultima tarea de inferencia y su avance.
+    - vLLM: /metrics publica los contadores de tokens y las peticiones en curso.
+    """
+    st = cli.load_state()
+    url = str(st.get("tunnel_url") or "")
+    if not url or st.get("session") != session:
+        return "down", None
+    root = cli._root_from_v1(url)
+    if cli.http_json(root + "/health", timeout=5)[0] != 200:
+        return "down", None
+    path = "/slots" if st.get("backend", "llamacpp") == "llamacpp" else "/metrics"
+    status, body, raw = cli.http_json(root + path, st.get("api_key"), timeout=8)
+    if status != 200:
+        return "unknown", None
+    if path == "/slots":
+        rows = [slot for slot in body if isinstance(slot, dict)] if isinstance(body, list) else []
+        mark = [json.dumps([slot.get(key) for key in (
+            "id", "id_task", "n_prompt_tokens_processed", "next_token")]) for slot in rows
+            if "is_processing" in slot]
+    else:
+        mark = [line for line in raw.splitlines() if line.startswith(
+            ("vllm:prompt_tokens_total", "vllm:generation_tokens_total",
+             "vllm:num_requests_running", "vllm:num_requests_waiting"))]
+    return ("ok", tuple(sorted(mark))) if mark else ("unknown", None)
 
 
 def remote_status_note(rc=1, out=""):
@@ -912,6 +962,7 @@ class Studio(QWidget):
             saved_idle = 0
         self.idle_shutdown_min = saved_idle if saved_idle in IDLE_SHUTDOWN_OPTIONS else 0
         self.gpu_read_at = None
+        self._reset_idle_probe()
         self.mark_activity()
         self._last_benchmark = None
         self.retry_at = 0
@@ -921,6 +972,7 @@ class Studio(QWidget):
         self.task_finished = {}
         self.task_generations = {}
         self.task_threads = {}
+        QApplication.instance().focusWindowChanged.connect(self._watch_input)
         self.completed.connect(self.result)
         self.task_completed.connect(self._task_completed)
         self.catalog_path = cli.state_dir() / "catalog.json"
@@ -1397,7 +1449,9 @@ class Studio(QWidget):
             name = self.t("Local disk", "Disco local") if key == "Disk" else key
             try:
                 if key == "GPU":
-                    used, total = float(info["utilization"]), 100
+                    used, total = valid_utilization(info["utilization"]), 100
+                    if used is None:
+                        raise ValueError("utilization")
                     detail = f"{used:g} %"
                 else:
                     if key == "VRAM":
@@ -1678,20 +1732,64 @@ class Studio(QWidget):
         self._idle_retry_at = 0.0
         self._idle_blind_since = None
 
+    def _reset_idle_probe(self):
+        self._idle_mark = self._idle_probe_at = None
+        self._idle_verdict = ""
+
+    def _watch_input(self, window):
+        """Vigila la entrada en las ventanas de la app (principal y dialogos)."""
+        if window is not None:
+            window.installEventFilter(self)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._watch_input(self.windowHandle())
+
+    def eventFilter(self, _watched, event):
+        # spontaneous(): llega del sistema, no lo ha generado la propia app.
+        if event.type() in INPUT_EVENTS and event.spontaneous():
+            self.mark_activity()
+        return False
+
     def _idle_watch(self):
         return self.idle_shutdown_min > 0 and self.has_gpu()
 
     def _note_gpu_reading(self, info):
-        """Anota una lectura valida de uso; es la unica senal del uso externo."""
-        try:
-            value = float(info.get("utilization"))
-        except (TypeError, ValueError):
-            return
-        if not math.isfinite(value):
+        """Anota una lectura valida de uso: la senal habitual del uso externo."""
+        value = valid_utilization(info.get("utilization"))
+        if value is None:
             return
         self.gpu_read_at = time.monotonic()
         if value > 5.0:
             self.mark_activity()
+
+    def _probe_idle_endpoint(self, now):
+        """Pregunta en segundo plano si el endpoint ha trabajado (solo a ciegas)."""
+        self._idle_probe_at = now
+        self._idle_verdict = ""
+        session = self.session
+        token = (session, getattr(self, "_session_epoch", 0))
+        def read():
+            try:
+                return token, endpoint_activity(session)
+            except Exception:
+                return token, ("unknown", None)
+        self.background("idle-probe", read)
+
+    def _note_idle_probe(self, data):
+        if not isinstance(data, tuple) or self.job:
+            return
+        token, (verdict, mark) = data
+        if token != (self.session, getattr(self, "_session_epoch", 0)):
+            return  # De otra sesion.
+        previous = self._idle_mark
+        if verdict == "ok" and previous is None:
+            verdict = "unknown"  # Sin huella anterior no se sabe si hubo peticiones.
+        elif verdict == "ok" and mark != previous:
+            self.mark_activity()
+        if mark is not None:
+            self._idle_mark = mark
+        self._idle_verdict = verdict
 
     def _check_idle_shutdown(self, now=None):
         minutes = getattr(self, "idle_shutdown_min", 0)
@@ -1703,15 +1801,28 @@ class Studio(QWidget):
             return False
         if now is None:
             now = time.monotonic()
+        blind = self.gpu_read_at is None or now - self.gpu_read_at > IDLE_READING_MAX_AGE
+        if not blind:
+            self._idle_blind_since = None
+            self._reset_idle_probe()
+        elif "idle-probe" in self.tasks:
+            return False
+        elif self._idle_probe_at is None or now - self._idle_probe_at >= IDLE_PROBE_INTERVAL:
+            # Durante toda la espera: una peticion externa la reinicia al ocurrir.
+            self._probe_idle_endpoint(now)
+            return False
         last = getattr(self, "last_activity_at", now)
         if now - last < minutes * 60 or now < self._idle_retry_at:
             return False
-        if self.gpu_read_at is not None and now - self.gpu_read_at <= IDLE_READING_MAX_AGE:
-            self._idle_blind_since = None
-        else:
+        if blind:
             if self._idle_blind_since is None:
                 self._idle_blind_since = now
-            if now - self._idle_blind_since < IDLE_BLIND_GRACE:
+            grace = IDLE_BLIND_MAX if self._idle_verdict == "unknown" else IDLE_BLIND_GRACE
+            if now - self._idle_blind_since < grace:
+                return False
+            if self._idle_probe_at - self._idle_blind_since < grace:
+                # Ultima consulta, siempre posterior al fin del margen.
+                self._probe_idle_endpoint(now)
                 return False
         self._idle_shutdown_triggered = True
         msg = self.t(
@@ -2205,6 +2316,9 @@ class Studio(QWidget):
         getattr(self, "task_threads", {}).pop(kind, None)
         if kind in ("orphan", "catalog-warm"):
             return
+        if kind == "idle-probe":
+            self._note_idle_probe(data)
+            return
         if kind == "state":
             self._handle_startup_state(data)
             return
@@ -2403,18 +2517,35 @@ class Studio(QWidget):
                 retry=self._server_down_retry)
             self.controls()
 
-    def _session_args(self):
-        """Opciones de la sesion actual que `up` no recupera del estado guardado."""
-        args = ["--secure", "--client", self.client]
-        if getattr(self, "use_drive", False):
+    def _session_args(self, saved=None):
+        """Llavero, cliente, Drive y OpenCode: lo elegido en la UI o, al reintentar, `saved`.
+
+        `up` hereda de la sesion lo que no se le indica: una instalacion nueva
+        (`saved=None`) pasa tambien los valores negativos de la UI.
+        """
+        flags = {"secure": True, "client": self.client,
+                 "drive": bool(getattr(self, "use_drive", False)),
+                 "configure": not self.api_only, **(saved or {})}
+        args = ["--secure" if flags["secure"] else "--no-secure", "--client", flags["client"]]
+        if flags["drive"]:
             args.append("--drive")
-        if self.api_only:
+        elif saved is None:
+            args.append("--no-drive")
+        if not flags["configure"]:
             args.append("--no-configure")
+        elif saved is None:
+            args.append("--configure")
         return args
 
     def _existing_vm_args(self):
         """`up` sobre la misma VM y el mismo modelo, conservando clave, cliente y Drive."""
-        return ["up", "--existing", "--test-tools", *self._session_args()]
+        try:
+            # Sin tocar el llavero: se esta en el hilo UI y solo hacen falta las opciones.
+            st = cli.load_state(resolve_credentials=False)
+        except Exception:
+            st = {}
+        saved = cli.saved_up_flags(st, self.session)
+        return ["up", "--existing", "--test-tools", *self._session_args(saved)]
 
     def _clear_server_down_state(self):
         if self._server_down_notified:
@@ -2466,6 +2597,7 @@ class Studio(QWidget):
     def _new_session_epoch(self):
         """Invalida chats y benchmarks en vuelo al cambiar de modelo o de VM."""
         self._session_epoch = getattr(self, "_session_epoch", 0) + 1
+        self._reset_idle_probe()
 
     def _clear_reservation_error(self):
         # Una consulta repetida no debe borrar un error posterior sin relacion.
@@ -3632,7 +3764,9 @@ class Studio(QWidget):
                 self.run(["reconnect"])
             if status_ok is not False:
                 if info.get("temperature") is not None:
-                    self.hardware.setText(f"{self.t('Temperature', 'Temperatura')}  {info['temperature']} °C     ·     GPU  {info['utilization']} %")
+                    load = valid_utilization(info.get("utilization"))
+                    load = "—" if load is None else f"{load:g}"
+                    self.hardware.setText(f"{self.t('Temperature', 'Temperatura')}  {info['temperature']} °C     ·     GPU  {load} %")
                 if info.get("vram_gib") and info.get("free_gib") is not None:
                     self.info = info
                     total = info["vram_gib"]

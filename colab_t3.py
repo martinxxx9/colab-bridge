@@ -101,6 +101,7 @@ DEFAULT_MMPROJ_FILE = "mmproj-Qwen4-35B-A3B-BF16.gguf"
 DEFAULT_ALIAS = "qwen4-35b-a3b-cyber"
 DEFAULT_DISPLAY_NAME = "Qwen4 35B A3B Cyber Q4_K_M (Colab A100)"
 DEFAULT_PROVIDER = "colab"
+DEFAULT_CLIENT = "T3 Code"
 DEFAULT_LOCAL_PORT = 18080
 # En las VM de Colab el puerto 8080 lo ocupa un proceso `node` de la propia
 # plataforma (comprobado en una sesion T4 real); 8090 esta libre.
@@ -447,20 +448,32 @@ def run_capture(cmd, timeout=None, env=None, cwd=None):
         creationflags=_child_process_flags(new_group=True),
         start_new_session=(os.name != "nt"),
     )
-    output, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc.pid)
+        output, reader = _start_bounded_reader(proc.stdout, CAPTURE_OUTPUT_LIMIT)
         try:
-            proc.wait(timeout=10)
-        except Exception:
-            pass
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+            reader.join(timeout=5)
+            raise
+        # Un nieto puede heredar el pipe y mantenerlo abierto: no se cierra desde
+        # aqui, porque en Windows close() espera a la lectura en curso y colgaria.
         reader.join(timeout=5)
+    except subprocess.TimeoutExpired:
+        raise  # el arbol ya se termino arriba
+    except BaseException:
+        # Como en run_stream: el hijo vive en su propio grupo y cancelar lo dejaria
+        # huerfano (p. ej. `colab upload` enviando el token HF tras la limpieza).
+        # Con returncode ya esta recogido y su PID puede ser de otro: no se toca.
+        if proc.returncode is None:
+            with contextlib.suppress(Exception):
+                kill_process_tree(proc.pid)
+                proc.wait(timeout=10)
         raise
-    # Un nieto puede heredar el pipe y mantenerlo abierto: no se cierra desde
-    # aqui, porque en Windows close() espera a la lectura en curso y colgaria.
-    reader.join(timeout=5)
     return subprocess.CompletedProcess([str(c) for c in cmd], proc.returncode,
                                        output(), None)
 
@@ -1263,7 +1276,7 @@ _STATE_FLOAT_KEYS = set(_STATE_FLOAT_BOUNDS)
 _STATE_BOOL_KEYS = {
     "high_mem", "secure", "active", "vision", "configured", "tools_ok",
     "chat_ok", "tools_supported", "kv_known", "reasoning", "vision_ok",
-    "cpu_offload", "drive",
+    "cpu_offload", "drive", "configure", "secure_pending",
 }
 _STATE_STR_KEYS = {
     "session", "repo", "quant", "model_file", "mmproj_file", "alias",
@@ -3904,6 +3917,36 @@ def _valid_saved_opencode_config(value):
     return path.is_absolute() and path.is_file()
 
 
+def saved_up_flags(state, session):
+    """secure, drive, configure y client guardados por esa misma sesion.
+
+    Solo devuelve lo que el estado sabe: los de versiones anteriores pueden no
+    tener alguna clave y cada llamador aplica entonces su valor por defecto.
+    """
+    if not isinstance(state, dict) or not session or state.get("session") != session:
+        return {}
+    flags = {}
+    for key in ("secure", "drive", "configure"):
+        value = _state_bool(state.get(key))
+        if value is not None:
+            flags[key] = value
+    if "configure" not in flags and (
+            flags.get("secure") or (_state_bool(state.get("active")) and state.get("tunnel_url"))):
+        # Hasta 1.6.4 solo quedaba `configured`, que sin --secure se escribia al
+        # terminar bien: tras un `up` fallido es el de otro anterior. `active` no
+        # basta: un `down` sin confirmar lo repone, pero sin URL.
+        configured = _state_bool(state.get("configured"))
+        if configured is not None:
+            flags["configure"] = configured
+    if _state_bool(state.get("secure_pending")):
+        # Migracion a --secure a medias: la clave sigue en disco, no la intencion.
+        flags["secure"] = True
+    client = state.get("client")
+    if isinstance(client, str) and client:
+        flags["client"] = client
+    return flags
+
+
 def resolve_up_options(args, previous):
     st = previous if isinstance(previous, dict) else {}
 
@@ -4222,6 +4265,12 @@ def resolve_up_options(args, previous):
         raw = getattr(args, key, None)
         inherited_flags[key] = bool(raw if raw is not None
                                     else applies and same_repo and _state_bool(base.get(key)))
+    session_flags = {"secure": False, "drive": False, "configure": True,
+                     "client": DEFAULT_CLIENT, **saved_up_flags(st, session)}
+    for key in session_flags:
+        asked = getattr(args, key, None)
+        if asked is not None:
+            session_flags[key] = asked
     return {
         "session": session,
         "repo": repo,
@@ -4244,7 +4293,7 @@ def resolve_up_options(args, previous):
         "opencode_config": opencode_config,
         "api_key": api_key,
         "identity": identity,
-        "configure": not args.no_configure,
+        **session_flags,
         "smoke": not args.no_smoke,
         "restart": bool(args.restart),
         "backend": backend,
@@ -4279,7 +4328,7 @@ def resolve_up_options(args, previous):
 
 def _provisional_state(opts, previous):
     st = dict(previous) if isinstance(previous, dict) and previous.get("session") == opts["session"] else {}
-    for key in ("credential_error", "credential_missing"):
+    for key in ("credential_error", "credential_missing", "secure_pending"):
         st.pop(key, None)
     st.update({
         "session": opts["session"],
@@ -4601,12 +4650,16 @@ def _cmd_up_locked(args):
 
     # Invalidar cuanto antes el estado activo anterior: si falla la reserva o
     # el montaje de Drive no debe quedar active=True con una URL muerta.
-    secure_requested = bool(getattr(args, "secure", False))
+    secure_requested = bool(opts["secure"])
     if args.command != "reserve":
         prev_same_early = isinstance(previous, dict) and previous.get("session") == session
         if prev_same_early and (previous.get("active") or previous.get("tunnel_url")):
             early = dict(previous)
             early.update(active=False, tunnel_url=None, updated_at=_utc_now())
+            saved_flags = saved_up_flags(previous, session)
+            if "configure" in saved_flags:
+                # Sin `active` ya no se podria deducir de un estado antiguo.
+                early["configure"] = saved_flags["configure"]
             try:
                 if early.get("secure"):
                     save_state(early, persist_secret=False)
@@ -4674,15 +4727,15 @@ def _cmd_up_locked(args):
                 warn(f"No se pudo borrar la credencial anterior del llavero: {err}")
                 orphaned_credentials.append(old_credential)
 
-        if getattr(args,"drive",False):
+        if opts["drive"]:
             step("Montando Google Drive. Autoriza el acceso solo si confías en esta VM.")
             rc,_=run_stream(colab_command(colab,"drivemount","-s",session),env=colab_env(),timeout=DRIVE_TIMEOUT)
             if rc:
                 raise ToolError("No se pudo montar Drive. Desactiva la caché y vuelve a instalar.")
 
-        secure_requested = bool(getattr(args, "secure", False))
         state = _provisional_state(opts, previous)
-        state["drive"] = bool(getattr(args, "drive", False))
+        # Lo que heredara el proximo `up` de esta sesion si no se indica nada.
+        state.update(drive=opts["drive"], client=opts["client"], configure=opts["configure"])
         secure = secure_requested
         prev_same = isinstance(previous, dict) and previous.get("session") == session
         exposure_changed = False
@@ -4706,7 +4759,7 @@ def _cmd_up_locked(args):
                           or (secure and (new_vm or not (prev_same and previous.get("api_key"))
                                           or exposure_changed)))
         if secure:
-            state.update(secure=True, active=False, tunnel_url=None, client=args.client,
+            state.update(secure=True, active=False, tunnel_url=None,
                          configured=opts["configure"], chat_ok=False, tools_ok=False, vision_ok=False)
         else:
             state.update(active=False, tunnel_url=None, chat_ok=False, tools_ok=False)
@@ -4739,6 +4792,7 @@ def _cmd_up_locked(args):
                 # Migracion de una clave local a --secure: conservar la clave
                 # existente en disco hasta que el bootstrap la confirme.
                 provisional["secure"] = False
+                provisional["secure_pending"] = True
                 provisional["api_key"] = previous["api_key"]
                 save_state(provisional)
             else:
@@ -4753,7 +4807,7 @@ def _cmd_up_locked(args):
             tunnel_param = "ssh"  # el bootstrap no levanta cloudflared; se decide despues
         params = {
             "action": "bootstrap",
-            "drive": getattr(args, "drive", False),
+            "drive": opts["drive"],
             "repo": opts["repo"],
             "model_file": opts["model_file"],
             "mmproj_file": opts["mmproj_file"],
@@ -5065,7 +5119,8 @@ def cmd_configure(args):
             output=_state_int(state.get("output"), DEFAULT_OUTPUT) or DEFAULT_OUTPUT,
             served_model_id=state.get("resolved_model_id") or state.get("alias"),
         )
-        state["configured"] = True
+        # Pedirlo a mano anula un --no-configure anterior para los proximos `up`.
+        state["configured"] = state["configure"] = True
         save_state(state)
         return 0
 
@@ -5530,7 +5585,8 @@ def add_up_arguments(parser):
     parser.add_argument("--identity", default=None, help="Clave privada SSH a usar (por defecto ~/.ssh/id_ed25519 o id_ecdsa).")
     parser.add_argument("--llama-tag", default=None, help=f"Release de llama.cpp (por defecto {DEFAULT_LLAMA_TAG}).")
     parser.add_argument("--opencode-config", default=None, help="Ruta de opencode.jsonc (por defecto ~/.config/opencode/opencode.jsonc).")
-    parser.add_argument("--no-configure", action="store_true", help="No tocar la configuracion de OpenCode.")
+    parser.add_argument("--configure", action=argparse.BooleanOptionalAction, default=None,
+                        help="Escribir (o no tocar) la configuracion de OpenCode (por defecto lo guardado en la sesion, o escribirla).")
     parser.add_argument("--no-smoke", action="store_true", help="Saltar la peticion de chat de prueba.")
     parser.add_argument("--restart", action="store_true", help="Reiniciar el servidor aunque la configuracion coincida.")
     parser.add_argument("--force-ssh", action="store_true",
@@ -5552,9 +5608,12 @@ def build_parser():
     p.add_argument("--existing", action="store_true", help="Exigir que la VM siga activa.")
     p.add_argument("--test-tools", action="store_true")
     p.add_argument("--size-gib", type=float)
-    p.add_argument("--secure", action="store_true")
-    p.add_argument("--drive", action="store_true")
-    p.add_argument("--client", default="T3 Code")
+    p.add_argument("--secure", action=argparse.BooleanOptionalAction, default=None,
+                   help="Guardar la clave en el llavero del sistema (por defecto lo guardado en la sesion, o no).")
+    p.add_argument("--drive", action=argparse.BooleanOptionalAction, default=None,
+                   help="Usar Google Drive como cache de modelos (por defecto lo guardado en la sesion, o no).")
+    p.add_argument("--client", default=None,
+                   help=f"Aplicacion que usara el modelo (por defecto la guardada en la sesion, o {DEFAULT_CLIENT}).")
     p.set_defaults(func=cmd_up)
     sub.add_parser("reconnect").set_defaults(func=cmd_reconnect)
     p = sub.add_parser("reserve", help="Reservar y consultar GPU sin instalar modelos.")
