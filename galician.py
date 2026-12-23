@@ -269,7 +269,7 @@ TEXT = {
     'Loading saved state…': 'Cargando estado gardado…',
     'La operación falló y no hay ninguna VM activa en Colab. Corrige el problema e inténtalo de nuevo.': 'A operación fallou e non hai ningunha VM activa en Colab. Corrixe o problema e téntao de novo.',
     'No queda ninguna VM activa en Colab. Puedes volver a buscar cuando quieras.': 'Non queda ningunha VM activa en Colab. Podes volver buscar cando queiras.',
-    'Colab no responde. Comprueba en Opciones → Estado si queda una VM activa.': 'Colab non responde. Comproba en Opcións → Estado se queda unha VM activa.',
+    'Colab no responde. Cuando vuelva la conexión, pulsa Opciones → Estado para comprobar otra vez si queda una VM activa.': 'Colab non responde. Cando volva a conexión, preme Opcións → Estado para comprobar outra vez se queda unha VM activa.',
     'Aún no hay ninguna VM en Colab, pero podría asignarse tarde. Se comprobará durante unos minutos…': 'Aínda non hai ningunha VM en Colab, pero podería asignarse tarde. Comprobarase durante uns minutos…',
     'Cerca del límite de sesión de Colab': 'Perto do límite de sesión de Colab',
     'Llavero no disponible: la sesión anterior no se pudo recuperar automáticamente.': 'Chaveiro non dispoñible: a sesión anterior non se puido recuperar automaticamente.',

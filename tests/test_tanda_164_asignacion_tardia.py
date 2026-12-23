@@ -338,6 +338,108 @@ class AsignacionTardiaTests(unittest.TestCase):
         self.assertEqual(w.page, 1)
         self.assertEqual(w.info, new)
 
+    def test_old_poll_does_not_lose_the_late_vm(self):
+        # Con y sin negativa previa: la serie se cierra por dos caminos distintos.
+        for first in ({}, None):
+            with self.subTest(first=first):
+                w = self.window()
+                w.info = dict(OLD_GPU)
+                w.show_page(1)
+                self.failed(w, UP_NEW)
+                w.result("probe", first)
+                w.polling, w.poll_serial, w.poll_started = True, 5, time.monotonic()
+                old = self.poll_result(w, poll_serial=5, status_ok=False, session_exists=False)
+                self.recheck(w, {w.session: {}})
+                self.assertFalse(w.polling)
+                self.assertEqual(w.next_poll, 0)
+                w.metrics(old)
+                self.assertEqual(w.page, 1)
+                self.assertTrue(w.pending)
+                self.assertTrue(self.reserved(w))
+                self.assertTrue(w.release.isEnabled())
+                self.assertFalse(w.alert.isHidden())
+
+    def test_poll_that_finds_the_vm_is_still_used(self):
+        w = self.window()
+        w.info = dict(OLD_GPU)
+        w.show_page(1)
+        self.failed(w, UP_NEW)
+        w.result("probe", {})
+        new = {"gpu_name": "A100", "vram_gib": 40, "free_gib": 39}
+        w.polling, w.poll_serial, w.poll_started = True, 5, time.monotonic()
+        w.metrics(self.poll_result(w, poll_serial=5, status_ok=True, info=new))
+        self.assertLateVm(w)
+        self.assertEqual(w.info, new)
+        self.assertFalse(w.polling)
+        self.assertGreater(w.next_poll, time.monotonic())
+        # El siguiente sondeo ya es valido y se procesa con normalidad.
+        w.metrics(self.poll_result(w, status_ok=False, session_exists=False))
+        self.assertEqual(w.page, 0)
+        self.assertFalse(w.has_gpu())
+
+    def exhausted(self, args=RESERVE, page=0):
+        w = self.window()
+        if page:
+            w.info = dict(OLD_GPU)
+            w.show_page(page)
+        self.failed(w, args)
+        w.result("probe", None)
+        for _ in range(studio.RESERVATION_MAX_UNANSWERED):
+            self.recheck(w, None)
+        w._check_unconfirmed_reservation(w._recheck_at + 1)
+        self.assertEqual(w._recheck_at, 0)
+        return w
+
+    def test_status_or_login_checks_again_after_an_unanswered_series(self):
+        for action in ("status", "login"):
+            with self.subTest(action=action, vm=True):
+                w = self.exhausted()
+                before = self.probes()
+                w.run([action])
+                w.done(0)
+                self.assertEqual(self.probes(), before + 1)
+                w.result("probe", {w.session: {}})
+                self.assertLateVm(w)
+                self.assertFalse(w.alert.isHidden())
+            with self.subTest(action=action, vm=False):
+                w = self.exhausted()
+                w.run([action])
+                w.done(0)
+                w.result("probe", {})
+                w.tick()
+                self.assertUnconfirmed(w)
+                self.finish(w)
+                self.assertFinished(w)
+
+    def test_warning_returns_when_the_action_after_the_series_does_not_help(self):
+        w = self.exhausted()
+        w.show_page(0)
+        w.tick()
+        self.assertFalse(w.alert_retry.isHidden())
+        w.run(["status"])
+        w.done(0)
+        w.result("probe", None)
+        w.tick()
+        self.assertUnconfirmed(w)
+
+    def test_page_poll_after_an_unanswered_series(self):
+        w = self.exhausted(UP_NEW, page=1)
+        w.metrics(self.poll_result(w, status_ok=False, session_exists=False))
+        self.assertEqual(w.page, 1)
+        self.assertUnconfirmed(w, UP_NEW)
+        w = self.exhausted(UP_NEW, page=1)
+        w.metrics(self.poll_result(w, status_ok=True, info=dict(OLD_GPU)))
+        self.assertLateVm(w)
+
+    def test_status_does_not_probe_without_a_saved_reservation_or_with_gpu(self):
+        w = self.window()
+        w.run(["status"])
+        w.done(0)
+        w.set_reserved(True)
+        w.run(["status"])
+        w.done(0)
+        self.assertEqual(self.probes(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
