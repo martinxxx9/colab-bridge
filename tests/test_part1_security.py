@@ -1524,7 +1524,7 @@ class TestCmdUpSecurityFlow(unittest.TestCase):
         self.assertEqual(second["_expected_instance_id"], "inst-1")
         self.assertEqual(second["_expected_config_hash"], "hash-1")
 
-    def test_up_without_secure_clears_sticky_secure_flag(self):
+    def test_up_no_secure_clears_sticky_secure_flag(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = mock.patch.dict(os.environ, {"COLAB_T3_HOME": str(tmp / "state")})
         env.start()
@@ -1539,7 +1539,7 @@ class TestCmdUpSecurityFlow(unittest.TestCase):
         cfg.write_text(json.dumps({"providers": {}}), encoding="utf-8")
         args = ct.build_parser().parse_args([
             "up", "--session", "colab-bridge", "--opencode-config", str(cfg),
-            "--no-smoke", "--no-configure",
+            "--no-secure", "--no-smoke", "--no-configure",
         ])
         vault = mock.Mock()
         vault.get_password.side_effect = RuntimeError("locked")
