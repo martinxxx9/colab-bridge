@@ -2294,18 +2294,35 @@ class Studio(QWidget):
                 retry=self._server_down_retry)
             self.controls()
 
-    def _session_args(self):
-        """Opciones de la sesion actual que `up` no recupera del estado guardado."""
-        args = ["--secure", "--client", self.client]
-        if getattr(self, "use_drive", False):
+    def _session_args(self, saved=None):
+        """Llavero, cliente, Drive y OpenCode: lo elegido en la UI o, al reintentar, `saved`.
+
+        `up` hereda de la sesion lo que no se le indica: una instalacion nueva
+        (`saved=None`) pasa tambien los valores negativos de la UI.
+        """
+        flags = {"secure": True, "client": self.client,
+                 "drive": bool(getattr(self, "use_drive", False)),
+                 "configure": not self.api_only, **(saved or {})}
+        args = ["--secure" if flags["secure"] else "--no-secure", "--client", flags["client"]]
+        if flags["drive"]:
             args.append("--drive")
-        if self.api_only:
+        elif saved is None:
+            args.append("--no-drive")
+        if not flags["configure"]:
             args.append("--no-configure")
+        elif saved is None:
+            args.append("--configure")
         return args
 
     def _existing_vm_args(self):
         """`up` sobre la misma VM y el mismo modelo, conservando clave, cliente y Drive."""
-        return ["up", "--existing", "--test-tools", *self._session_args()]
+        try:
+            # Sin tocar el llavero: se esta en el hilo UI y solo hacen falta las opciones.
+            st = cli.load_state(resolve_credentials=False)
+        except Exception:
+            st = {}
+        saved = cli.saved_up_flags(st, self.session)
+        return ["up", "--existing", "--test-tools", *self._session_args(saved)]
 
     def _clear_server_down_state(self):
         if self._server_down_notified:
