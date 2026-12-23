@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 if find_spec("PySide6"):
+    import shiboken6
     import studio
+    from PySide6.QtCore import QCoreApplication, QEvent
 
 RESERVE = ["reserve", "--gpu", "T4", "--max-wait", "3h"]
 UP_NEW = ["up", "--gpu", "T4", "--test-tools"]
@@ -36,17 +38,26 @@ class AsignacionTardiaTests(unittest.TestCase):
         self.background = self.enterContext(mock.patch.object(studio.Studio, "background"))
         self.enterContext(mock.patch.object(studio, "notification_sound"))
         self.enterContext(mock.patch.object(studio.threading, "Thread"))
+        # Cada Studio() reaplica el estilo a todos los widgets vivos del proceso,
+        # tambien los de otros archivos: segundos por ventana, y aqui no se mira el tema.
+        self.enterContext(mock.patch.object(studio.Studio, "apply_theme"))
 
     def window(self):
         w = studio.Studio()
+        self.addCleanup(self.destroy, w)
         w.setAttribute(studio.Qt.WA_DontShowOnScreen)
         w.show()
-        self.addCleanup(w.hide)
-        self.addCleanup(w.timer.stop)
         w.timer.stop()
         w.save_preference("reserved", False)
         w.pending = False
         return w
+
+    def destroy(self, w):
+        """Borra la ventana de verdad: oculta seguiria encareciendo el resto de la suite."""
+        w.hide()
+        w.deleteLater()
+        QCoreApplication.sendPostedEvents(w, QEvent.DeferredDelete)
+        self.assertFalse(shiboken6.isValid(w))
 
     def failed(self, w, args=RESERVE, cancelled=False):
         w.run(args)
