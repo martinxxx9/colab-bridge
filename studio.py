@@ -94,8 +94,9 @@ IDLE_SHUTDOWN_OPTIONS = (0, 30, 60, 120)
 # ninguna se espera un margen y se libera igual, para no facturar sin limite.
 IDLE_READING_MAX_AGE = 180
 IDLE_BLIND_GRACE = 900
-# A ciegas se pregunta al motor si ha atendido peticiones. Si responde pero no
-# permite saberlo, el margen crece hasta IDLE_BLIND_MAX, nunca sin limite.
+# A ciegas se pregunta al motor cada IDLE_PROBE_INTERVAL si ha atendido peticiones,
+# y otra vez con el margen ya vencido. Si responde pero no permite saberlo, el
+# margen crece hasta IDLE_BLIND_MAX, nunca sin limite.
 IDLE_BLIND_MAX = 3600
 IDLE_PROBE_INTERVAL = 300
 IDLE_RETRY_DELAY = 300
@@ -311,7 +312,7 @@ def endpoint_activity(session):
     indica que responde. Las consultas propias no alteran la huella:
     - llama-server: /slots (activo por defecto; /metrics exige --metrics) da por
       slot la ultima tarea de inferencia y su avance.
-    - vLLM: /metrics publica los contadores de tokens.
+    - vLLM: /metrics publica los contadores de tokens y las peticiones en curso.
     """
     st = cli.load_state()
     url = str(st.get("tunnel_url") or "")
@@ -331,7 +332,8 @@ def endpoint_activity(session):
             if "is_processing" in slot]
     else:
         mark = [line for line in raw.splitlines() if line.startswith(
-            ("vllm:prompt_tokens_total", "vllm:generation_tokens_total"))]
+            ("vllm:prompt_tokens_total", "vllm:generation_tokens_total",
+             "vllm:num_requests_running", "vllm:num_requests_waiting"))]
     return ("ok", tuple(sorted(mark))) if mark else ("unknown", None)
 
 
@@ -955,6 +957,7 @@ class Studio(QWidget):
             saved_idle = 0
         self.idle_shutdown_min = saved_idle if saved_idle in IDLE_SHUTDOWN_OPTIONS else 0
         self.gpu_read_at = None
+        self._reset_idle_probe()
         self.mark_activity()
         self._last_benchmark = None
         self.retry_at = 0
@@ -1718,7 +1721,6 @@ class Studio(QWidget):
         self._idle_shutdown_triggered = False
         self._idle_retry_at = 0.0
         self._idle_blind_since = None
-        self._reset_idle_probe()
 
     def _reset_idle_probe(self):
         self._idle_mark = self._idle_probe_at = None
@@ -1756,7 +1758,7 @@ class Studio(QWidget):
         self._idle_probe_at = now
         self._idle_verdict = ""
         session = self.session
-        token = (session, getattr(self, "_session_epoch", 0), self.last_activity_at)
+        token = (session, getattr(self, "_session_epoch", 0))
         def read():
             try:
                 return token, endpoint_activity(session)
@@ -1768,8 +1770,8 @@ class Studio(QWidget):
         if not isinstance(data, tuple) or self.job:
             return
         token, (verdict, mark) = data
-        if token != (self.session, getattr(self, "_session_epoch", 0), self.last_activity_at):
-            return  # De otra sesion, o ya hubo actividad mientras se consultaba.
+        if token != (self.session, getattr(self, "_session_epoch", 0)):
+            return  # De otra sesion.
         previous = self._idle_mark
         if verdict == "ok" and previous is None:
             verdict = "unknown"  # Sin huella anterior no se sabe si hubo peticiones.
@@ -1789,21 +1791,28 @@ class Studio(QWidget):
             return False
         if now is None:
             now = time.monotonic()
+        blind = self.gpu_read_at is None or now - self.gpu_read_at > IDLE_READING_MAX_AGE
+        if not blind:
+            self._idle_blind_since = None
+            self._reset_idle_probe()
+        elif "idle-probe" in self.tasks:
+            return False
+        elif self._idle_probe_at is None or now - self._idle_probe_at >= IDLE_PROBE_INTERVAL:
+            # Durante toda la espera: una peticion externa la reinicia al ocurrir.
+            self._probe_idle_endpoint(now)
+            return False
         last = getattr(self, "last_activity_at", now)
         if now - last < minutes * 60 or now < self._idle_retry_at:
             return False
-        if self.gpu_read_at is not None and now - self.gpu_read_at <= IDLE_READING_MAX_AGE:
-            self._idle_blind_since = None
-        else:
+        if blind:
             if self._idle_blind_since is None:
                 self._idle_blind_since = now
-            if "idle-probe" in self.tasks:
-                return False
-            if self._idle_probe_at is None or now - self._idle_probe_at >= IDLE_PROBE_INTERVAL:
-                self._probe_idle_endpoint(now)
-                return False
             grace = IDLE_BLIND_MAX if self._idle_verdict == "unknown" else IDLE_BLIND_GRACE
             if now - self._idle_blind_since < grace:
+                return False
+            if self._idle_probe_at - self._idle_blind_since < grace:
+                # Ultima consulta, siempre posterior al fin del margen.
+                self._probe_idle_endpoint(now)
                 return False
         self._idle_shutdown_triggered = True
         msg = self.t(
